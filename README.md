@@ -46,6 +46,7 @@ Choose one channel (replace `X.Y.Z` with the published version):
 
 ```sh
 deploy-guard --version
+deploy-guard version --short
 deploy-guard doctor
 ```
 
@@ -56,8 +57,12 @@ deploy-guard doctor
 {"name":"deploy-guard","version":"0.1.0"}
 ```
 
-`deploy-guard doctor` prints a JSON status report with `"status":"ok"` when the
-binary and runtime environment are healthy.
+`deploy-guard version --short` (or `-short`) prints the plain version string
+without JSON (for example, `0.1.0`).
+
+`deploy-guard doctor` prints a JSON status report with `"status":"ok"` along
+with `go_version`, `os`, and `arch` when the binary and runtime environment are
+healthy.
 
 ## Documentation
 

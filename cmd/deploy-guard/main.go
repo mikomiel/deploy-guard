@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"github.com/mikomiel/deploy-guard/internal/buildinfo"
@@ -22,9 +23,12 @@ type versionOutput struct {
 }
 
 type doctorOutput struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	Status  string `json:"status"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Status    string `json:"status"`
+	GoVersion string `json:"go_version"`
+	OS        string `json:"os"`
+	Arch      string `json:"arch"`
 }
 
 func main() {
@@ -67,11 +71,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	switch rest[0] {
 	case "version":
-		if len(rest) != 1 {
-			fmt.Fprintf(stderr, "%s: unexpected arguments for version: %v\n", binaryName, rest[1:])
-			return 2
-		}
-		return writeVersionJSON(stdout, stderr)
+		return versionSubcommand(rest[1:], stdout, stderr)
 	case "doctor":
 		return doctorSubcommand(rest[1:], stdout, stderr)
 	case "help":
@@ -84,6 +84,36 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: unknown command %q\n", binaryName, rest[0])
 		return 2
 	}
+}
+
+func versionSubcommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(binaryName+" version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	short := fs.Bool("short", false, "print plain version string without JSON")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if _, werr := fmt.Fprintf(stdout, "Usage: %s version [-short]\n\nPrint version information as JSON, or plain version with -short.\n", binaryName); werr != nil {
+				fmt.Fprintf(stderr, "%s version: write usage: %v\n", binaryName, werr)
+				return 1
+			}
+			return 0
+		}
+		return 2
+	}
+	if len(fs.Args()) != 0 {
+		fmt.Fprintf(stderr, "%s version: unexpected arguments: %v\n", binaryName, fs.Args())
+		return 2
+	}
+	if *short {
+		if _, err := fmt.Fprintln(stdout, buildinfo.Version()); err != nil {
+			fmt.Fprintf(stderr, "%s: write version output: %v\n", binaryName, err)
+			return 1
+		}
+		return 0
+	}
+	return writeVersionJSON(stdout, stderr)
 }
 
 func doctorSubcommand(args []string, stdout, stderr io.Writer) int {
@@ -107,9 +137,12 @@ func doctorSubcommand(args []string, stdout, stderr io.Writer) int {
 	}
 
 	out := doctorOutput{
-		Name:    binaryName,
-		Version: buildinfo.Version(),
-		Status:  "ok",
+		Name:      binaryName,
+		Version:   buildinfo.Version(),
+		Status:    "ok",
+		GoVersion: runtime.Version(),
+		OS:        runtime.GOOS,
+		Arch:      runtime.GOARCH,
 	}
 	if err := json.NewEncoder(stdout).Encode(out); err != nil {
 		fmt.Fprintf(stderr, "%s: write json output: %v\n", binaryName, err)
@@ -134,7 +167,7 @@ func writeUsage(out, stderr io.Writer) int {
 	usage := fmt.Sprintf(
 		"Usage: %s [options] [command]\n\n"+
 			"Commands:\n"+
-			"  version    Print version information as JSON\n"+
+			"  version    Print version information as JSON (use -short for plain text)\n"+
 			"  doctor     Check local readiness and print JSON status\n"+
 			"  help       Print this usage message\n\n"+
 			"Options:\n"+
