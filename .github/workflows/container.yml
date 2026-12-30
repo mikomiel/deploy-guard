@@ -1,0 +1,43 @@
+name: container
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - internal/buildinfo/**
+      - cmd/**
+      - internal/**
+      - go.mod
+      - go.sum
+      - .github/workflows/container.yml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --platform linux/amd64 --build-arg VERSION=0.0.1 --tag deploy-guard:check .
+      - name: Run the image version and doctor checks
+        env:
+          IMAGE: deploy-guard:check
+        run: |
+          set -euo pipefail
+          printed="$(docker run --rm --network none --read-only --cap-drop=ALL "$IMAGE" --version)"
+          test "$printed" = '{"name":"deploy-guard","version":"0.0.1"}'
+          docker run --rm --network none --read-only --cap-drop=ALL "$IMAGE" doctor | tee /dev/stderr |
+            jq --exit-status '.status == "ok"'

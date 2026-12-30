@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - id: engine
+        name: Read the merge-guard release that merges here
+        run: |
+          echo "sha=$(sed -nE 's/.*uses: mikomiel\/merge-guard@([0-9a-f]{40}).*/\1/p' .github/workflows/merge-guard-merge.yml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: mikomiel/merge-guard
+          ref: ${{ steps.engine.outputs.sha }}
+          path: .policy-engine
+          persist-credentials: false
+      - name: Check approval and protected paths
+        run: |
+          set -euo pipefail
+          python3 -I scripts/check_policy.py
+          rm -rf .policy-engine
+      - name: Test wheel packager
+        run: python3 -I scripts/test_build_wheels.py
+      # No Go test reads root markdown, docs/, examples/, or skills/. Skip Go, govulncheck, and archive steps on docs-only PRs.
+      - id: code-filter
+        name: Decide whether to run code checks and archive builds
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          run_code=true
+          if [ "$EVENT_NAME" = "pull_request" ] &&
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+            [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+            git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null &&
+            git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            diff_file=$(mktemp "$RUNNER_TEMP/changed-files.XXXXXX")
+            trap 'rm -f "$diff_file"' EXIT
+            if git -c core.quotepath=false diff --name-only --no-renames -z "${BASE_SHA}...${HEAD_SHA}" > "$diff_file" &&
+              [ -s "$diff_file" ]; then
+              run_code=false
+              while IFS= read -r -d '' file; do
+                case "$file" in
+                  README.md|CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|CODE_OF_CONDUCT.md|docs/*.md|skills/deploy-guard/SKILL.md|examples/*.yaml)
+                    ;;
+                  *)
+                    run_code=true
+                    break
+                    ;;
+                esac
+              done < "$diff_file"
+            fi
+          fi
+          echo "run_code=$run_code" >> "$GITHUB_OUTPUT"
+      - if: steps.code-filter.outputs.run_code == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: go-cache
+        name: Restore Go caches
+        if: steps.code-filter.outputs.run_code == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
+          restore-keys: ${{ runner.os }}-go-
+      - if: steps.code-filter.outputs.run_code == 'true'
+        uses: mikomiel/merge-guard/actions/go-check@868a63e9eb6cc07bd1389a68809f04a528216805  # v0.23.0
+        with:
+          targets: |
+            linux/amd64
+            linux/arm64
+            darwin/amd64
+            darwin/arm64
+            windows/amd64
+          test-timeout: 5m
+      - name: Check called code for known vulnerabilities
+        if: steps.code-filter.outputs.run_code == 'true'
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --max-time 60 \
+            https://vuln.go.dev/vulndb.zip --output "$RUNNER_TEMP/vulndb.zip"
+          unzip -q "$RUNNER_TEMP/vulndb.zip" -d "$RUNNER_TEMP/vulndb"
+          go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -db "file://$RUNNER_TEMP/vulndb" ./...
+      # Go 1.24+ embeds the checked-out v* Git tag in debug.BuildInfo.Main.Version; release-go verifies it before archiving.
+      # The tag exists only on this runner.
+      - if: steps.code-filter.outputs.run_code == 'true'
+        run: git tag v0.0.1
+      - name: Build release archives
+        if: steps.code-filter.outputs.run_code == 'true'
+        uses: mikomiel/merge-guard/actions/release-go@868a63e9eb6cc07bd1389a68809f04a528216805  # v0.23.0
+        with:
+          version: 0.0.1
+          packages: ./cmd/deploy-guard
+          targets: |
+            linux/amd64
+            linux/arm64
+            darwin/amd64
+            darwin/arm64
+            windows/amd64
+          output: ${{ runner.temp }}/archives
+      - name: Verify version and doctor output from archive
+        if: steps.code-filter.outputs.run_code == 'true'
+        run: |
+          set -euo pipefail
+          tar --extract --gzip --file "$RUNNER_TEMP/archives/deploy-guard_0.0.1_linux_amd64.tar.gz" --directory "$RUNNER_TEMP"
+          "$RUNNER_TEMP/deploy-guard_0.0.1_linux_amd64/deploy-guard" --version | tee /dev/stderr |
+            jq --exit-status '.name == "deploy-guard" and .version == "0.0.1"'
+          "$RUNNER_TEMP/deploy-guard_0.0.1_linux_amd64/deploy-guard" doctor | tee /dev/stderr |
+            jq --exit-status '.status == "ok"'
+      - name: Save Go caches
+        if: steps.code-filter.outputs.run_code == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-${{ hashFiles('**/go.mod', '**/go.sum') }}
+
+  shared-scan:
+    permissions:
+      contents: read
+    uses: mikomiel/merge-guard/.github/workflows/reusable-public-content.yml@868a63e9eb6cc07bd1389a68809f04a528216805  # v0.23.0
+    with:
+      check-identifiers: true
+      allow-go-sum-blob-grammar: true
+
+  public-content:
+    needs: shared-scan
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require the shared scan to succeed
+        env:
+          SCAN_RESULT: ${{ needs.shared-scan.result }}
+        run: test "$SCAN_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check tracked files and commit history for private identifiers
+        run: |
+          set -euo pipefail
+          git ls-files -z | xargs -0 cat | python3 -I scripts/check_public.py
+          git log -p | python3 -I scripts/check_public.py
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec  # v5.0.1
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: never
