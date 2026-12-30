@@ -42,6 +42,24 @@ func TestRun(t *testing.T) {
 			wantStdout: `{"name":"deploy-guard","version":"` + wantVersion + `"}` + "\n",
 		},
 		{
+			name:       "version double dash short flag",
+			args:       []string{"version", "--short"},
+			wantCode:   0,
+			wantStdout: wantVersion + "\n",
+		},
+		{
+			name:       "version single dash short flag",
+			args:       []string{"version", "-short"},
+			wantCode:   0,
+			wantStdout: wantVersion + "\n",
+		},
+		{
+			name:       "version help flag",
+			args:       []string{"version", "--help"},
+			wantCode:   0,
+			wantStdout: "Usage: deploy-guard version [-short]\n\nPrint version information as JSON, or plain version with -short.\n",
+		},
+		{
 			name:       "double dash version flag",
 			args:       []string{"--version"},
 			wantCode:   0,
@@ -57,7 +75,7 @@ func TestRun(t *testing.T) {
 			name:       "doctor subcommand",
 			args:       []string{"doctor"},
 			wantCode:   0,
-			wantStdout: `{"name":"deploy-guard","version":"` + wantVersion + `","status":"ok"}` + "\n",
+			wantStdout: `{"name":"deploy-guard","version":"` + wantVersion + `","status":"ok","go_version":"` + runtime.Version() + `","os":"` + runtime.GOOS + `","arch":"` + runtime.GOARCH + `"}` + "\n",
 		},
 		{
 			name:       "doctor help flag",
@@ -102,6 +120,12 @@ func TestRun(t *testing.T) {
 			wantErrOut: true,
 		},
 		{
+			name:       "unknown version flag",
+			args:       []string{"version", "--unknown"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
 			name:       "unknown doctor flag",
 			args:       []string{"doctor", "--unknown"},
 			wantCode:   2,
@@ -116,6 +140,12 @@ func TestRun(t *testing.T) {
 		{
 			name:       "version subcommand with extra args",
 			args:       []string{"version", "extra"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "version short flag with extra args",
+			args:       []string{"version", "--short", "extra"},
 			wantCode:   2,
 			wantErrOut: true,
 		},
@@ -185,7 +215,7 @@ func TestRunCanceledContext(t *testing.T) {
 func TestRunWriteError(t *testing.T) {
 	t.Parallel()
 
-	for _, args := range [][]string{{"version"}, {"doctor"}, {"help"}} {
+	for _, args := range [][]string{{"version"}, {"version", "--short"}, {"version", "--help"}, {"doctor"}, {"help"}} {
 		var stderr bytes.Buffer
 		if code := run(t.Context(), args, failingWriter{}, &stderr); code != 1 {
 			t.Fatalf("run(%v) with failing stdout code = %d, want 1", args, code)
@@ -249,6 +279,11 @@ func TestCLIProcessBoundary(t *testing.T) {
 		t.Fatalf("version unexpected payload: %+v", ver)
 	}
 
+	code, stdout, stderr = runCLI("version", "--short")
+	if code != 0 || stderr != "" || stdout != ver.Version+"\n" {
+		t.Fatalf("version --short: code=%d stdout=%q stderr=%q want=%q", code, stdout, stderr, ver.Version+"\n")
+	}
+
 	code, stdout, stderr = runCLI("doctor")
 	if code != 0 || stderr != "" {
 		t.Fatalf("doctor: code=%d stdout=%q stderr=%q", code, stdout, stderr)
@@ -257,7 +292,8 @@ func TestCLIProcessBoundary(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
 		t.Fatalf("doctor invalid JSON %q: %v", stdout, err)
 	}
-	if doc.Name != binaryName || doc.Version != ver.Version || doc.Status != "ok" {
+	if doc.Name != binaryName || doc.Version != ver.Version || doc.Status != "ok" ||
+		doc.GoVersion != runtime.Version() || doc.OS != runtime.GOOS || doc.Arch != runtime.GOARCH {
 		t.Fatalf("doctor unexpected payload: %+v", doc)
 	}
 
