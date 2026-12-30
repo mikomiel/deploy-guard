@@ -103,10 +103,7 @@ assert (
     "    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed, edited]"
 ) in relay
 assert "  pull_request_review:\n    types: [submitted, edited, dismissed]" in relay
-assert (
-    "    if: github.event_name != 'pull_request' || github.event.action != 'edited'"
-    " || github.event.changes.base\n"
-) in relay
+assert "    if:" not in relay
 assert "permissions: {}" in relay and relay.count("permissions:") == 1
 assert "uses:" not in relay and "$" not in relay and relay.count("run:") == 1
 assert relay.rstrip().endswith('- run: echo "Pull request or review event received"')

@@ -11,8 +11,7 @@ permissions: {}
 
 jobs:
   relay:
-    # Of the pull request edits only a new base branch matters: it needs a new approval.
-    if: github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base
+    # Relay all PR edits (including title and body, which become the squash commit message).
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

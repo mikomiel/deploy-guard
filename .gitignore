@@ -38,3 +38,7 @@ go.work.sum
 .estate-identifiers
 dist/
 *.whl
+
+# Python bytecode from local/CI verification scripts
+__pycache__/
+*.py[cod]
