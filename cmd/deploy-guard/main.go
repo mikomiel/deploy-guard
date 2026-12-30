@@ -1,0 +1,150 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/mikomiel/deploy-guard/internal/buildinfo"
+)
+
+const binaryName = "deploy-guard"
+
+type versionOutput struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type doctorOutput struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Status  string `json:"status"`
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if err := ctx.Err(); err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", binaryName, err)
+		return 1
+	}
+
+	fs := flag.NewFlagSet(binaryName, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	showVersion := fs.Bool("version", false, "print version information as JSON")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return writeUsage(stdout, stderr)
+		}
+		return 2
+	}
+
+	rest := fs.Args()
+	if *showVersion {
+		if len(rest) != 0 {
+			fmt.Fprintf(stderr, "%s: unexpected arguments with --version: %v\n", binaryName, rest)
+			return 2
+		}
+		return writeVersionJSON(stdout, stderr)
+	}
+
+	if len(rest) == 0 {
+		writeUsage(stderr, stderr)
+		return 2
+	}
+
+	switch rest[0] {
+	case "version":
+		if len(rest) != 1 {
+			fmt.Fprintf(stderr, "%s: unexpected arguments for version: %v\n", binaryName, rest[1:])
+			return 2
+		}
+		return writeVersionJSON(stdout, stderr)
+	case "doctor":
+		return doctorSubcommand(rest[1:], stdout, stderr)
+	case "help":
+		if len(rest) != 1 {
+			fmt.Fprintf(stderr, "%s: unexpected arguments for help: %v\n", binaryName, rest[1:])
+			return 2
+		}
+		return writeUsage(stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "%s: unknown command %q\n", binaryName, rest[0])
+		return 2
+	}
+}
+
+func doctorSubcommand(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(binaryName+" doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if _, werr := fmt.Fprintf(stdout, "Usage: %s doctor\n\nCheck local readiness and print JSON status.\n", binaryName); werr != nil {
+				fmt.Fprintf(stderr, "%s doctor: write usage: %v\n", binaryName, werr)
+				return 1
+			}
+			return 0
+		}
+		return 2
+	}
+	if len(fs.Args()) != 0 {
+		fmt.Fprintf(stderr, "%s doctor: unexpected arguments: %v\n", binaryName, fs.Args())
+		return 2
+	}
+
+	out := doctorOutput{
+		Name:    binaryName,
+		Version: buildinfo.Version(),
+		Status:  "ok",
+	}
+	if err := json.NewEncoder(stdout).Encode(out); err != nil {
+		fmt.Fprintf(stderr, "%s: write json output: %v\n", binaryName, err)
+		return 1
+	}
+	return 0
+}
+
+func writeVersionJSON(stdout, stderr io.Writer) int {
+	out := versionOutput{
+		Name:    binaryName,
+		Version: buildinfo.Version(),
+	}
+	if err := json.NewEncoder(stdout).Encode(out); err != nil {
+		fmt.Fprintf(stderr, "%s: write json output: %v\n", binaryName, err)
+		return 1
+	}
+	return 0
+}
+
+func writeUsage(out, stderr io.Writer) int {
+	usage := fmt.Sprintf(
+		"Usage: %s [options] [command]\n\n"+
+			"Commands:\n"+
+			"  version    Print version information as JSON\n"+
+			"  doctor     Check local readiness and print JSON status\n"+
+			"  help       Print this usage message\n\n"+
+			"Options:\n"+
+			"  -version, --version    Print version information as JSON\n"+
+			"  -h, --help             Print this usage message\n",
+		binaryName,
+	)
+	if _, err := io.WriteString(out, usage); err != nil {
+		fmt.Fprintf(stderr, "%s: write usage: %v\n", binaryName, err)
+		return 1
+	}
+	return 0
+}

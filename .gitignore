@@ -32,3 +32,13 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Local policy-engine and release build artifacts
+.policy-engine/
+.estate-identifiers
+dist/
+*.whl
+
+# Python bytecode from local/CI verification scripts
+__pycache__/
+*.py[cod]

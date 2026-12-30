@@ -1,0 +1,129 @@
+"""Offline unit tests for scripts/build_wheels.py."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).resolve().with_name("build_wheels.py")
+SPEC = importlib.util.spec_from_file_location("build_wheels", MODULE_PATH)
+assert SPEC and SPEC.loader
+build_wheels = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(build_wheels)
+
+
+class BuildWheelsTest(unittest.TestCase):
+    def test_distribution_constants(self) -> None:
+        self.assertEqual(build_wheels.DIST_NAME, "mm-deploy-guard")
+        self.assertEqual(build_wheels.FILE_STEM, "mm_deploy_guard")
+        self.assertEqual(build_wheels.BINARY_NAME, "deploy-guard")
+        self.assertEqual(build_wheels.LICENSE_EXPRESSION, "Apache-2.0 AND BSD-3-Clause")
+
+    def test_version_regex(self) -> None:
+        for valid in ("0.0.1", "0.1.0", "1.2.3"):
+            self.assertIsNotNone(build_wheels.VERSION.fullmatch(valid), valid)
+        for invalid in ("v0.1.0", "0.1", "0.1.0-rc1", "01.0.0", ""):
+            self.assertIsNone(build_wheels.VERSION.fullmatch(invalid), invalid)
+
+    def test_description_rewrites_relative_links(self) -> None:
+        readme = (
+            "[Arch](docs/architecture.md) "
+            "[Log](CHANGELOG.md) "
+            "[Web](https://example.com/a) "
+            "[Anchor](#section) "
+            "[Mail](mailto:a@example.com)"
+        )
+        got = build_wheels.description(readme, "0.1.0")
+        base = "https://github.com/mikomiel/deploy-guard/blob/v0.1.0"
+        self.assertEqual(
+            got,
+            f"[Arch]({base}/docs/architecture.md) "
+            f"[Log]({base}/CHANGELOG.md) "
+            "[Web](https://example.com/a) "
+            "[Anchor](#section) "
+            "[Mail](mailto:a@example.com)",
+        )
+
+    def test_license_files_matches_and_dedupes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("LICENSE", "LICENSE.txt", "COPYING", "NOTICE", "PATENTS", "README.md"):
+                (root / name).write_text("x", encoding="utf-8")
+            got = [p.name for p in build_wheels.license_files(root)]
+            self.assertEqual(got, ["COPYING", "LICENSE", "LICENSE.txt", "NOTICE", "PATENTS"])
+
+    def test_platforms_include_windows_amd64(self) -> None:
+        self.assertEqual(build_wheels.PLATFORMS[("windows", "amd64")], "win_amd64")
+
+    def test_windows_wheel_uses_exe_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            whl = build_wheels.wheel(
+                out, "0.1.0", "win_amd64", b"binary", {"LICENSE": b"Apache-2.0\n"}, "", 0
+            )
+            self.assertEqual(whl.name, "mm_deploy_guard-0.1.0-py3-none-win_amd64.whl")
+            with zipfile.ZipFile(whl) as zf:
+                names = set(zf.namelist())
+            self.assertIn("mm_deploy_guard-0.1.0.data/scripts/deploy-guard.exe", names)
+            self.assertNotIn("mm_deploy_guard-0.1.0.data/scripts/deploy-guard", names)
+
+    def test_wheel_is_deterministic_and_valid(self) -> None:
+        licenses = {
+            "LICENSE": b"Apache-2.0\n",
+            "third_party/go/LICENSE": b"BSD-3-Clause\n",
+        }
+        platform = "manylinux_2_17_x86_64.musllinux_1_2_x86_64"
+        readme = "[Arch](docs/architecture.md)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_a, out_b = Path(tmp) / "a", Path(tmp) / "b"
+            out_a.mkdir()
+            out_b.mkdir()
+            whl_a = build_wheels.wheel(out_a, "0.1.0", platform, b"binary", licenses, readme, 0)
+            whl_b = build_wheels.wheel(out_b, "0.1.0", platform, b"binary", licenses, readme, 100)
+            self.assertEqual(
+                whl_a.name,
+                "mm_deploy_guard-0.1.0-py3-none-manylinux_2_17_x86_64.musllinux_1_2_x86_64.whl",
+            )
+            self.assertEqual(whl_a.read_bytes(), whl_b.read_bytes())
+
+            info = "mm_deploy_guard-0.1.0.dist-info"
+            script = "mm_deploy_guard-0.1.0.data/scripts/deploy-guard"
+            with zipfile.ZipFile(whl_a) as zf:
+                script_info = zf.getinfo(script)
+                self.assertEqual(script_info.create_system, 3)
+                self.assertEqual(script_info.external_attr >> 16, 0o100755)
+                self.assertEqual(script_info.date_time, (1980, 1, 1, 0, 0, 0))
+
+                meta = zf.read(f"{info}/METADATA").decode()
+                self.assertIn("Name: mm-deploy-guard\n", meta)
+                self.assertIn("Version: 0.1.0\n", meta)
+                self.assertIn("License-Expression: Apache-2.0 AND BSD-3-Clause\n", meta)
+                self.assertIn("https://github.com/mikomiel/deploy-guard/blob/v0.1.0/docs/architecture.md", meta)
+
+                wheel_txt = zf.read(f"{info}/WHEEL").decode()
+                self.assertIn("Tag: py3-none-manylinux_2_17_x86_64\n", wheel_txt)
+                self.assertIn("Tag: py3-none-musllinux_1_2_x86_64\n", wheel_txt)
+
+                for lic_name, content in licenses.items():
+                    self.assertEqual(zf.read(f"{info}/licenses/{lic_name}"), content)
+
+                records = zf.read(f"{info}/RECORD").decode().splitlines()
+                self.assertEqual(records[-1], f"{info}/RECORD,,")
+                recorded_names = set()
+                for line in records[:-1]:
+                    name, digest_field, size = line.split(",")
+                    recorded_names.add(name)
+                    content = zf.read(name)
+                    want = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+                    self.assertEqual(digest_field, f"sha256={want}")
+                    self.assertEqual(int(size), len(content))
+                self.assertEqual(recorded_names, set(zf.namelist()) - {f"{info}/RECORD"})
+
+
+if __name__ == "__main__":
+    unittest.main()

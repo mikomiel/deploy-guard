@@ -1,0 +1,16 @@
+name: Question
+description: Ask how to configure or use deploy-guard with synthetic details.
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What do you want to do?
+      description: Describe the goal, your deploy-guard version, and OS. Do not include secrets, private paths, or live logs. Report vulnerabilities privately via https://github.com/mikomiel/deploy-guard/security/advisories/new.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Synthetic config or commands you tried
+      description: Replace real paths, hosts, and credentials with synthetic examples such as /var/lib/deploy-guard and example.test.
