@@ -138,7 +138,11 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			if req.started || req.uncertain != nil {
 				return nil, fmt.Errorf("%w: reserve after start/uncertain for %q", ErrInvalidEvent, ev.RequestID)
 			}
-			req.resources = evCopy.Resources
+			merged, err := mergeCanonicalResources(req.resources, evCopy.Resources)
+			if err != nil {
+				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, ev.RequestID, err)
+			}
+			req.resources = merged
 		case EventStart:
 			if !req.claimed {
 				return nil, fmt.Errorf("%w: start without prior claim for %q", ErrInvalidEvent, ev.RequestID)
@@ -288,23 +292,12 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 				})
 			}
 		default:
-			if !live {
-				if snap.present && snap.state == contract.StateUncertain {
-					wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
-					if err != nil {
-						return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
-					}
-					if !slices.Equal(snap.resources, wantRes) {
-						actions = append(actions, ReconcileAction{
-							RequestID:   reqID,
-							Kind:        ActionMarkUncertain,
-							TargetState: contract.StateUncertain,
-							Outcome:     contract.OutcomeUncertain,
-							Resources:   wantRes,
-							Reason:      "wal claim cannot release uncertain db row",
-						})
-					}
-				} else if !snap.present || snap.state != contract.StateQueued || len(snap.resources) > 0 {
+			wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
+			if err != nil {
+				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
+			}
+			if !live && len(wantRes) == 0 && !(snap.present && snap.state == contract.StateUncertain) {
+				if !snap.present || snap.state != contract.StateQueued {
 					actions = append(actions, ReconcileAction{
 						RequestID:   reqID,
 						Kind:        ActionReleaseUnstartedClaim,
@@ -312,21 +305,23 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 						Resources:   []string{},
 					})
 				}
-			} else {
-				wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
-				if err != nil {
-					return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
+			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) {
+				reason := "live scope observed without start event"
+				if !live {
+					if snap.present && snap.state == contract.StateUncertain {
+						reason = "wal claim cannot release uncertain db row"
+					} else {
+						reason = "pre-start reservation requires reconciliation"
+					}
 				}
-				if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) {
-					actions = append(actions, ReconcileAction{
-						RequestID:   reqID,
-						Kind:        ActionMarkUncertain,
-						TargetState: contract.StateUncertain,
-						Outcome:     contract.OutcomeUncertain,
-						Resources:   wantRes,
-						Reason:      "live scope observed without start event",
-					})
-				}
+				actions = append(actions, ReconcileAction{
+					RequestID:   reqID,
+					Kind:        ActionMarkUncertain,
+					TargetState: contract.StateUncertain,
+					Outcome:     contract.OutcomeUncertain,
+					Resources:   wantRes,
+					Reason:      reason,
+				})
 			}
 		}
 	}

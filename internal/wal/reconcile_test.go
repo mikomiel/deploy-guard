@@ -60,17 +60,65 @@ func TestPlanReconciliation(t *testing.T) {
 			}},
 		},
 		{
-			name: "pre_start_crash_releases_claim",
+			name: "pre_start_crash_releases_unreserved_claim",
 			events: []wal.Event{
 				ev(1, wal.EventClaim, "req-1", nil),
-				ev(2, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:a"} }),
 			},
-			db: []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateRunning, Resources: []string{"host:a"}}},
+			db: []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateRunning}},
 			want: []wal.ReconcileAction{{
 				RequestID:   "req-1",
 				Kind:        wal.ActionReleaseUnstartedClaim,
 				TargetState: contract.StateQueued,
 				Resources:   []string{},
+			}},
+		},
+		{
+			name: "pre_start_reserve_with_queued_db_marks_uncertain",
+			events: []wal.Event{
+				ev(1, wal.EventClaim, "req-1", nil),
+				ev(2, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:a"} }),
+			},
+			db: []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateQueued}},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-1",
+				Kind:        wal.ActionMarkUncertain,
+				TargetState: contract.StateUncertain,
+				Outcome:     contract.OutcomeUncertain,
+				Resources:   []string{"host:a"},
+				Reason:      "pre-start reservation requires reconciliation",
+			}},
+		},
+		{
+			name: "pre_start_reserve_with_running_db_preserves_resources",
+			events: []wal.Event{
+				ev(1, wal.EventClaim, "req-1", nil),
+				ev(2, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:b"} }),
+			},
+			db: []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateRunning, Resources: []string{"host:a"}}},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-1",
+				Kind:        wal.ActionMarkUncertain,
+				TargetState: contract.StateUncertain,
+				Outcome:     contract.OutcomeUncertain,
+				Resources:   []string{"host:a", "host:b"},
+				Reason:      "pre-start reservation requires reconciliation",
+			}},
+		},
+		{
+			name: "repeated_reserve_merges_wal_resources",
+			events: []wal.Event{
+				ev(1, wal.EventClaim, "req-1", nil),
+				ev(2, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:a"} }),
+				ev(3, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:b"} }),
+				ev(4, wal.EventStart, "req-1", nil),
+			},
+			db:   []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateQueued}},
+			live: map[string]bool{"req-1": true},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-1",
+				Kind:        wal.ActionReattachRunning,
+				TargetState: contract.StateRunning,
+				Resources:   []string{"host:a", "host:b"},
 			}},
 		},
 		{
