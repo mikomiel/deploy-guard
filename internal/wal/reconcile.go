@@ -58,6 +58,19 @@ func nonNilClone(in []string) []string {
 	return slices.Clone(in)
 }
 
+func mergeCanonicalResources(a, b []string) ([]string, error) {
+	if len(a) == 0 {
+		return nonNilClone(b), nil
+	}
+	if len(b) == 0 {
+		return nonNilClone(a), nil
+	}
+	combined := make([]string, 0, len(a)+len(b))
+	combined = append(combined, a...)
+	combined = append(combined, b...)
+	return contract.CanonicalResources(combined...)
+}
+
 // PlanReconciliation folds committed WAL events against a possibly lagging DB
 // snapshot and observed live execution scopes. The WAL wins on divergence, and
 // any request that reached EventStart never returns to queued.
@@ -85,6 +98,12 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			present:   true,
 			state:     row.State,
 			resources: canon,
+		}
+	}
+
+	for id, live := range liveScopes {
+		if live && !validRequestID(id) {
+			return nil, fmt.Errorf("%w: invalid live scope request_id %q", ErrInvalidEvent, id)
 		}
 	}
 
@@ -138,10 +157,61 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 		}
 	}
 
-	actions := make([]ReconcileAction, 0, len(byID))
-	for reqID, req := range byID {
+	allIDs := make(map[string]struct{}, len(byID)+len(dbByID)+len(liveScopes))
+	for reqID := range byID {
+		allIDs[reqID] = struct{}{}
+	}
+	for reqID := range dbByID {
+		allIDs[reqID] = struct{}{}
+	}
+	for reqID, live := range liveScopes {
+		if live {
+			allIDs[reqID] = struct{}{}
+		}
+	}
+
+	actions := make([]ReconcileAction, 0, len(allIDs))
+	for reqID := range allIDs {
+		req := byID[reqID]
 		snap := dbByID[reqID]
 		live := liveScopes[reqID]
+
+		if req == nil {
+			switch {
+			case live:
+				if !snap.present || snap.state != contract.StateUncertain {
+					actions = append(actions, ReconcileAction{
+						RequestID:   reqID,
+						Kind:        ActionMarkUncertain,
+						TargetState: contract.StateUncertain,
+						Outcome:     contract.OutcomeUncertain,
+						Resources:   nonNilClone(snap.resources),
+						Reason:      "live scope observed without wal record",
+					})
+				}
+			case snap.present && snap.state == contract.StateRunning:
+				actions = append(actions, ReconcileAction{
+					RequestID:   reqID,
+					Kind:        ActionMarkUncertain,
+					TargetState: contract.StateUncertain,
+					Outcome:     contract.OutcomeUncertain,
+					Resources:   nonNilClone(snap.resources),
+					Reason:      "db row running without wal record",
+				})
+			case snap.present && snap.state == contract.StateUncertain:
+				// Preserve uncertainty and held reservations.
+			case snap.present && len(snap.resources) > 0:
+				actions = append(actions, ReconcileAction{
+					RequestID:   reqID,
+					Kind:        ActionMarkUncertain,
+					TargetState: contract.StateUncertain,
+					Outcome:     contract.OutcomeUncertain,
+					Resources:   nonNilClone(snap.resources),
+					Reason:      "db row holds reservations without wal record",
+				})
+			}
+			continue
+		}
 
 		switch {
 		case req.terminal != nil:
@@ -191,7 +261,22 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			}
 		default:
 			if !live {
-				if !snap.present || snap.state != contract.StateQueued || len(snap.resources) > 0 {
+				if snap.present && snap.state == contract.StateUncertain {
+					wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
+					if err != nil {
+						return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
+					}
+					if !slices.Equal(snap.resources, wantRes) {
+						actions = append(actions, ReconcileAction{
+							RequestID:   reqID,
+							Kind:        ActionMarkUncertain,
+							TargetState: contract.StateUncertain,
+							Outcome:     contract.OutcomeUncertain,
+							Resources:   wantRes,
+							Reason:      "wal claim cannot release uncertain db row",
+						})
+					}
+				} else if !snap.present || snap.state != contract.StateQueued || len(snap.resources) > 0 {
 					actions = append(actions, ReconcileAction{
 						RequestID:   reqID,
 						Kind:        ActionReleaseUnstartedClaim,
@@ -201,6 +286,13 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 				}
 			} else {
 				wantRes := nonNilClone(req.resources)
+				if snap.present && snap.state == contract.StateUncertain {
+					var err error
+					wantRes, err = mergeCanonicalResources(snap.resources, req.resources)
+					if err != nil {
+						return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
+					}
+				}
 				if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) {
 					actions = append(actions, ReconcileAction{
 						RequestID:   reqID,

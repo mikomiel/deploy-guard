@@ -154,6 +154,80 @@ func TestPlanReconciliation(t *testing.T) {
 			want: []wal.ReconcileAction{},
 		},
 		{
+			name: "pre_start_dead_uncertain_same_resources_noop",
+			events: []wal.Event{
+				ev(1, wal.EventClaim, "req-1", nil),
+				ev(2, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:a"} }),
+			},
+			db:   []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateUncertain, Resources: []string{"host:a"}}},
+			want: []wal.ReconcileAction{},
+		},
+		{
+			name: "pre_start_dead_uncertain_merges_new_wal_resource",
+			events: []wal.Event{
+				ev(1, wal.EventClaim, "req-1", nil),
+				ev(2, wal.EventReserve, "req-1", func(e *wal.Event) { e.Resources = []string{"host:b"} }),
+			},
+			db: []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateUncertain, Resources: []string{"host:a"}}},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-1",
+				Kind:        wal.ActionMarkUncertain,
+				TargetState: contract.StateUncertain,
+				Outcome:     contract.OutcomeUncertain,
+				Resources:   []string{"host:a", "host:b"},
+				Reason:      "wal claim cannot release uncertain db row",
+			}},
+		},
+		{
+			name: "live_scope_without_wal_record_marks_uncertain",
+			live: map[string]bool{"req-orphan": true},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-orphan",
+				Kind:        wal.ActionMarkUncertain,
+				TargetState: contract.StateUncertain,
+				Outcome:     contract.OutcomeUncertain,
+				Resources:   []string{},
+				Reason:      "live scope observed without wal record",
+			}},
+		},
+		{
+			name: "db_only_running_without_wal_record_marks_uncertain",
+			db:   []wal.DBSnapshot{{RequestID: "req-db", State: contract.StateRunning, Resources: []string{"host:a"}}},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-db",
+				Kind:        wal.ActionMarkUncertain,
+				TargetState: contract.StateUncertain,
+				Outcome:     contract.OutcomeUncertain,
+				Resources:   []string{"host:a"},
+				Reason:      "db row running without wal record",
+			}},
+		},
+		{
+			name: "db_only_uncertain_without_wal_record_noop",
+			db:   []wal.DBSnapshot{{RequestID: "req-db", State: contract.StateUncertain, Resources: []string{"host:a"}}},
+			want: []wal.ReconcileAction{},
+		},
+		{
+			name: "db_only_queued_with_reservation_marks_uncertain",
+			db:   []wal.DBSnapshot{{RequestID: "req-db", State: contract.StateQueued, Resources: []string{"host:a"}}},
+			want: []wal.ReconcileAction{{
+				RequestID:   "req-db",
+				Kind:        wal.ActionMarkUncertain,
+				TargetState: contract.StateUncertain,
+				Outcome:     contract.OutcomeUncertain,
+				Resources:   []string{"host:a"},
+				Reason:      "db row holds reservations without wal record",
+			}},
+		},
+		{
+			name: "db_only_idle_rows_noop",
+			db: []wal.DBSnapshot{
+				{RequestID: "req-q", State: contract.StateQueued},
+				{RequestID: "req-s", State: contract.StateSucceeded},
+			},
+			want: []wal.ReconcileAction{},
+		},
+		{
 			name: "consistent_db_returns_empty_non_nil",
 			events: []wal.Event{
 				ev(1, wal.EventClaim, "req-t", nil),
@@ -234,6 +308,7 @@ func TestPlanReconciliationErrors(t *testing.T) {
 		name    string
 		events  []wal.Event
 		db      []wal.DBSnapshot
+		live    map[string]bool
 		wantErr error
 	}{
 		{
@@ -306,11 +381,16 @@ func TestPlanReconciliationErrors(t *testing.T) {
 			},
 			wantErr: contract.ErrInvalidState,
 		},
+		{
+			name:    "invalid_live_scope_id",
+			live:    map[string]bool{"bad id": true},
+			wantErr: wal.ErrInvalidEvent,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := wal.PlanReconciliation(tc.events, tc.db, nil); !errors.Is(err, tc.wantErr) {
+			if _, err := wal.PlanReconciliation(tc.events, tc.db, tc.live); !errors.Is(err, tc.wantErr) {
 				t.Fatalf("error = %v, want %v", err, tc.wantErr)
 			}
 		})

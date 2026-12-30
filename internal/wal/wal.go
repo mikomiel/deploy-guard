@@ -227,21 +227,12 @@ type Log struct {
 // Open opens or creates the WAL at path with mode 0600 and replays all records,
 // failing closed on any framing, checksum, JSON, semantic, or sequence error.
 func Open(path string) (*Log, error) {
-	created := false
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, walFileMode)
-	if err == nil {
-		created = true
-	} else if errors.Is(err, os.ErrExist) {
-		f, err = os.OpenFile(path, os.O_RDWR, walFileMode)
-	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, walFileMode)
 	if err != nil {
 		return nil, err
 	}
-
-	if created {
-		if err := syncDir(filepath.Dir(path)); err != nil {
-			return nil, errors.Join(err, f.Close())
-		}
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		return nil, errors.Join(err, f.Close())
 	}
 
 	r := bufio.NewReader(f)
