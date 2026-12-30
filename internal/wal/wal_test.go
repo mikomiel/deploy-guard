@@ -1,0 +1,298 @@
+package wal_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/wal"
+)
+
+func makeFrame(payload string) []byte {
+	sum := sha256.Sum256([]byte(payload))
+	return []byte(hex.EncodeToString(sum[:]) + " " + payload + "\n")
+}
+
+func TestLogRoundtripModeAndIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.wal")
+	log, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil {
+		t.Fatalf("Stat: %v", err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("file mode = %o, want 600", info.Mode().Perm())
+	}
+
+	if got := log.Events(); got == nil || len(got) != 0 {
+		t.Fatalf("empty Events() = %#v, want non-nil empty slice", got)
+	}
+
+	baseTime := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	inputs := []wal.Event{
+		{Time: baseTime, Kind: wal.EventClaim, RequestID: "req-1"},
+		{Time: baseTime, Kind: wal.EventReserve, RequestID: "req-1", Resources: []string{"svc:b", "svc:a", "svc:b"}},
+		{Time: baseTime, Kind: wal.EventStart, RequestID: "req-1"},
+		{Time: baseTime, Kind: wal.EventUncertain, RequestID: "req-1", State: contract.StateUncertain, Resources: []string{"svc:b", "svc:a", "svc:b"}, Reason: "lost heartbeat"},
+		{Time: baseTime, Kind: wal.EventTerminal, RequestID: "req-1", State: contract.StatePartial, Outcome: contract.OutcomeOK, UnresolvedPlans: []string{"plan-2", "plan-1"}},
+		{Kind: wal.EventOverride, RequestID: "req-2", State: contract.StateFailed, Outcome: contract.OutcomeRefused, Reason: "operator override"},
+	}
+
+	ctx := context.Background()
+	for i, in := range inputs {
+		got, err := log.Append(ctx, in)
+		if err != nil {
+			t.Fatalf("Append[%d]: %v", i, err)
+		}
+		if got.Seq != uint64(i+1) {
+			t.Fatalf("Append[%d] seq = %d, want %d", i, got.Seq, i+1)
+		}
+		if got.Time.IsZero() || got.Time.Location() != time.UTC {
+			t.Fatalf("Append[%d] time = %v, want non-zero UTC", i, got.Time)
+		}
+		if in.Kind == wal.EventReserve || in.Kind == wal.EventUncertain {
+			if !slices.Equal(got.Resources, []string{"svc:a", "svc:b"}) {
+				t.Fatalf("%s resources = %v, want [svc:a svc:b]", in.Kind, got.Resources)
+			}
+			got.Resources[0] = "tampered"
+		}
+		if len(got.UnresolvedPlans) > 0 {
+			got.UnresolvedPlans[0] = "tampered"
+		}
+	}
+
+	snap := log.Events()
+	if snap[1].Resources[0] != "svc:a" {
+		t.Fatalf("returned Event mutation leaked into log: %v", snap[1].Resources)
+	}
+	snap[1].Resources[0] = "tampered-again"
+	snap[4].UnresolvedPlans[0] = "tampered-again"
+	if log.Events()[1].Resources[0] != "svc:a" || log.Events()[4].UnresolvedPlans[0] != "plan-2" {
+		t.Fatal("Events() mutation leaked into log")
+	}
+	if log.LastSeq() != uint64(len(inputs)) {
+		t.Fatalf("LastSeq = %d, want %d", log.LastSeq(), len(inputs))
+	}
+
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := log.Append(ctx, wal.Event{Kind: wal.EventClaim, RequestID: "req-3"}); !errors.Is(err, wal.ErrClosed) {
+		t.Fatalf("Append after Close error = %v, want ErrClosed", err)
+	}
+
+	reopened, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("reopened Close: %v", err)
+		}
+	}()
+	if reopened.LastSeq() != uint64(len(inputs)) {
+		t.Fatalf("reopened LastSeq = %d, want %d", reopened.LastSeq(), len(inputs))
+	}
+	gotEvents := reopened.Events()
+	if len(gotEvents) != len(inputs) {
+		t.Fatalf("reopened len = %d, want %d", len(gotEvents), len(inputs))
+	}
+	if !slices.Equal(gotEvents[1].Resources, []string{"svc:a", "svc:b"}) {
+		t.Fatalf("reopened reserve resources = %v", gotEvents[1].Resources)
+	}
+	if !slices.Equal(gotEvents[3].Resources, []string{"svc:a", "svc:b"}) {
+		t.Fatalf("reopened uncertain resources = %v", gotEvents[3].Resources)
+	}
+	if !slices.Equal(gotEvents[4].UnresolvedPlans, []string{"plan-2", "plan-1"}) {
+		t.Fatalf("reopened unresolved plans = %v", gotEvents[4].UnresolvedPlans)
+	}
+}
+
+func TestOpenFailsClosedOnCorruption(t *testing.T) {
+	validPayload := `{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`
+	validLine := makeFrame(validPayload)
+	badChecksum := append([]byte(nil), validLine...)
+	badChecksum[len(badChecksum)-3] = '2'
+
+	cases := []struct {
+		name    string
+		content []byte
+		wantErr error
+		atEOF   bool
+		line    int
+	}{
+		{
+			name:    "checksum_mismatch",
+			content: badChecksum,
+			wantErr: wal.ErrChecksumMismatch,
+			line:    1,
+		},
+		{
+			name:    "mid_file_bad_json",
+			content: append(slices.Clone(validLine), makeFrame(`{bad`)...),
+			wantErr: wal.ErrCorruptRecord,
+			line:    2,
+		},
+		{
+			name:    "unknown_member",
+			content: makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1","extra":true}`),
+			wantErr: wal.ErrCorruptRecord,
+			line:    1,
+		},
+		{
+			name:    "duplicate_key",
+			content: makeFrame(`{"seq":1,"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`),
+			wantErr: wal.ErrCorruptRecord,
+			line:    1,
+		},
+		{
+			name:    "uppercase_hex",
+			content: []byte(strings.ToUpper(fmt.Sprintf("%x", sha256.Sum256([]byte(validPayload)))) + " " + validPayload + "\n"),
+			wantErr: wal.ErrCorruptRecord,
+			line:    1,
+		},
+		{
+			name:    "truncated_eof",
+			content: append(slices.Clone(validLine), bytes.TrimSuffix(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"start","request_id":"req-1"}`), []byte("\n"))...),
+			wantErr: wal.ErrTruncatedRecord,
+			atEOF:   true,
+			line:    2,
+		},
+		{
+			name:    "sequence_gap",
+			content: append(slices.Clone(validLine), makeFrame(`{"seq":3,"time":"2026-05-01T12:00:00Z","kind":"start","request_id":"req-1"}`)...),
+			wantErr: wal.ErrSequenceMismatch,
+			line:    2,
+		},
+		{
+			name:    "oversized_line",
+			content: append(bytes.Repeat([]byte("a"), (1<<20)+1), '\n'),
+			wantErr: wal.ErrCorruptRecord,
+			line:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "corrupt.wal")
+			if err := os.WriteFile(path, tc.content, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			_, err := wal.Open(path)
+			if err == nil {
+				t.Fatal("Open succeeded, want error")
+			}
+			if !errors.Is(err, wal.ErrCorruptRecord) {
+				t.Errorf("error %v does not match ErrCorruptRecord", err)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error %v does not match %v", err, tc.wantErr)
+			}
+			var ce *wal.CorruptError
+			if !errors.As(err, &ce) {
+				t.Fatalf("error %T is not *wal.CorruptError", err)
+			}
+			if ce.Line != tc.line || ce.AtEOF != tc.atEOF {
+				t.Errorf("CorruptError = {Line:%d AtEOF:%t}, want {Line:%d AtEOF:%t}", ce.Line, ce.AtEOF, tc.line, tc.atEOF)
+			}
+		})
+	}
+}
+
+func TestAppendCanceledContextAndConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent.wal")
+	log, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := log.Append(canceled, wal.Event{Kind: wal.EventClaim, RequestID: "req-canceled"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Append error = %v, want context.Canceled", err)
+	}
+	if log.LastSeq() != 0 {
+		t.Fatalf("LastSeq after canceled Append = %d, want 0", log.LastSeq())
+	}
+
+	const workers = 8
+	const perWorker = 5
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range perWorker {
+				_, err := log.Append(context.Background(), wal.Event{
+					Kind:      wal.EventClaim,
+					RequestID: fmt.Sprintf("req-%d-%d", id, j),
+				})
+				if err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Append: %v", err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("reopened Close: %v", err)
+		}
+	}()
+	const total = workers * perWorker
+	if reopened.LastSeq() != total {
+		t.Fatalf("LastSeq = %d, want %d", reopened.LastSeq(), total)
+	}
+	for i, ev := range reopened.Events() {
+		if ev.Seq != uint64(i+1) {
+			t.Fatalf("event[%d].Seq = %d, want %d", i, ev.Seq, i+1)
+		}
+	}
+}
+
+func FuzzParseRecord(f *testing.F) {
+	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`))
+	f.Add(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"reserve","request_id":"req-1","resources":["a","b"]}`))
+	f.Add(makeFrame(`{"seq":3,"time":"2026-05-01T12:00:00Z","kind":"terminal","request_id":"req-1","state":"succeeded","outcome":"ok"}`))
+	f.Add([]byte("not-a-valid-frame\n"))
+	f.Add(bytes.TrimSuffix(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`), []byte("\n")))
+	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1","unknown":1}`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ev, err := wal.ParseRecord(data)
+		if err != nil {
+			return
+		}
+		if ev.Seq == 0 || ev.Time.IsZero() || !ev.Kind.Valid() || ev.RequestID == "" {
+			t.Fatalf("accepted invalid event: %+v", ev)
+		}
+	})
+}
