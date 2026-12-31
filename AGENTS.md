@@ -6,6 +6,9 @@ per change. Run the documented checks and report anything not tested. Use
 synthetic data only (for example `/var/lib/deploy-guard` and `example.test`).
 Do not copy real logs, credentials, or host settings.
 
+Before a design change, read `docs/decisions/`. If the task conflicts with an
+active entry, stop and ask the maintainer.
+
 Write structured JSON output to `stdout` and diagnostics to `stderr`. Keep
 untrusted caller input separate from executable paths, driver commands,
 credentials, and policy checks. Do not claim `deploy-guard` enforces kernel or
