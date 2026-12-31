@@ -131,3 +131,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** Broad `docs/**` auto-merge covering `docs/decisions/` or code.
 - **Evidence:** [merge-guard.toml](../../.github/merge-guard.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md), PR #10.
 - **Revisit when:** The maintainer explicitly changes the merge allowlist.
+
+## WHY-015: Detached per-scope supervisor wrapped in transient systemd .service units
+
+- **Status:** active, 2026-12-31
+- **Decision:** Run each scope through `RunSupervisor` in its own detached session with `flock` liveness files (`startup.lock`, `supervisor.lock`, `driver.lock`) and bounded log capture, and wrap it on systemd hosts in a transient `.service` unit (`systemd-run --quiet --collect --property=Type=exec --property=KillMode=control-group --property=SendSIGKILL=yes`) carrying optional `MemoryHigh`/`MemoryMax` and `ProtectSystem=` + `ReadWritePaths=<scopeDir>` properties. Fall back to `BackendProcessGroup` when local systemd is unavailable under `BackendAuto`, and fail closed on `systemctl` errors, unknown states, or unproven results.
+- **Why:** Running the supervisor inside a transient `.service` unit isolates daemon restarts from driver lifetime while giving the kernel cgroup containment even if a driver closes inherited file descriptors or spawns detached grandchildren, and keeps `Type=exec`, memory accounting, and read-only filesystem protections enforceable per scope without scraping `/proc` from the daemon.
+- **Rejected:** `systemd-run --scope` (lacks full service property parity for `Type=exec`, `KillMode=control-group`, and sandboxing options); in-daemon `exec.Command` with `/proc` scraping (ties lifecycle to the daemon and risks PID reuse).
+- **Evidence:** [systemd.go](../../internal/scope/systemd.go), [scope.go](../../internal/scope/scope.go), [supervisor.go](../../internal/scope/supervisor.go), [WHY-009](#why-009-isolated-transient-execution-scopes-that-survive-daemon-restarts), issue #4.
+- **Revisit when:** A target platform needs non-systemd cgroup containment or service-unit hardening beyond `MemoryHigh`/`MemoryMax` and `ProtectSystem=`.

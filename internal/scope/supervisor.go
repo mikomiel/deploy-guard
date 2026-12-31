@@ -470,7 +470,7 @@ func loadSupervisorInputs(scopeDir string) (scopeSpec, driver.Request, error) {
 	if err := spec.Limits.Validate(); err != nil {
 		return spec, driver.Request{}, err
 	}
-	if spec.Limits != (Limits{}) {
+	if spec.Limits != (Limits{}) && spec.Backend != BackendSystemd {
 		return spec, driver.Request{}, ErrBackendUnavailable
 	}
 	reqBytes, err := os.ReadFile(filepath.Join(scopeDir, requestFile))
