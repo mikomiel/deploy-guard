@@ -2,6 +2,7 @@
 package driver
 
 import (
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -63,16 +64,16 @@ type StageSpec struct {
 
 // Request is the JSON payload sent to a driver on stdin.
 type Request struct {
-	Protocol  string            `json:"protocol"`
-	Verb      Verb              `json:"verb"`
-	RequestID string            `json:"request_id"`
-	Operation string            `json:"operation"`
-	Target    string            `json:"target,omitzero"`
-	Resources []string          `json:"resources,omitzero"`
-	Pins      map[string]string `json:"pins,omitzero"`
-	Params    map[string]any    `json:"params,omitzero"`
-	ScopeID   string            `json:"scope_id,omitzero"`
-	Reason    string            `json:"reason,omitzero"`
+	Protocol  string                    `json:"protocol"`
+	Verb      Verb                      `json:"verb"`
+	RequestID string                    `json:"request_id"`
+	Operation string                    `json:"operation"`
+	Target    string                    `json:"target,omitzero"`
+	Resources []string                  `json:"resources,omitzero"`
+	Pins      map[string]string         `json:"pins,omitzero"`
+	Params    map[string]jsontext.Value `json:"params,omitzero"`
+	ScopeID   string                    `json:"scope_id,omitzero"`
+	Reason    string                    `json:"reason,omitzero"`
 }
 
 // StepResult records one stage or component outcome.
@@ -263,11 +264,21 @@ func (r Request) Validate() error {
 		return err
 	}
 	for _, k := range slices.Sorted(maps.Keys(r.Params)) {
-		if !validText(k, true) {
+		if !validText(k, true) || !r.Params[k].IsValid() {
 			return wrapf(ErrInvalidRequest, "param %q", k)
 		}
 	}
 	return nil
+}
+
+func (r Response) effectiveState() contract.RequestState {
+	if r.State != "" {
+		return r.State
+	}
+	if r.Observed != nil {
+		return r.Observed.State
+	}
+	return ""
 }
 
 // ValidateFor fail-closed validates r against req.
@@ -284,11 +295,26 @@ func (r Response) ValidateFor(req Request) error {
 	if r.State != "" && !r.State.Valid() {
 		return wrapf(ErrInvalidResponse, "state %q", r.State)
 	}
+	if r.Verb != VerbObserve && r.Observed != nil {
+		return contra("observed on %s", r.Verb)
+	}
+	if o := r.Observed; o != nil {
+		if (o.State != "" && !o.State.Valid()) || !validText(o.Detail, false) {
+			return wrapf(ErrInvalidResponse, "bad observed")
+		}
+		if o.Alive && o.ChildrenExited {
+			return contra("alive+exited")
+		}
+		if r.State != "" && o.State != "" && r.State != o.State {
+			return contra("state %q!=%q", r.State, o.State)
+		}
+	}
+	eff := r.effectiveState()
 	if r.Contention != "" {
 		if !r.Contention.Valid() {
 			return wrapf(ErrInvalidResponse, "contention %q", r.Contention)
 		}
-		if r.State == contract.StateSucceeded {
+		if eff == contract.StateSucceeded {
 			return contra("contention+succeeded")
 		}
 	}
@@ -319,25 +345,28 @@ func (r Response) ValidateFor(req Request) error {
 	}
 	switch r.Outcome {
 	case contract.OutcomeInvalidRequest, contract.OutcomeRefused:
-		if r.State != "" && r.State != contract.StateRefused {
+		if eff != "" && eff != contract.StateRefused {
 			return contra("outcome/state")
 		}
 	case contract.OutcomeCanceled:
-		if r.State != "" && r.State != contract.StateCanceled {
+		if eff != "" && eff != contract.StateCanceled {
 			return contra("outcome/state")
 		}
 	case contract.OutcomeUncertain:
-		if r.State != "" && r.State != contract.StateUncertain {
+		if eff != "" && eff != contract.StateUncertain {
 			return contra("outcome/state")
 		}
+	}
+	if eff.IsTerminal() && r.Observed != nil && (r.Observed.Alive || !r.Observed.ChildrenExited) {
+		return contra("terminal %q", eff)
+	}
+	if eff == contract.StatePartial && len(r.UnresolvedPlans) == 0 {
+		return wrapf(ErrInvalidResponse, "partial needs unresolved_plans")
 	}
 	return r.validateForVerb()
 }
 
 func (r Response) validateForVerb() error {
-	if r.Verb != VerbObserve && r.Observed != nil {
-		return contra("observed on %s", r.Verb)
-	}
 	switch r.Verb {
 	case VerbPlan:
 		if r.Outcome == contract.OutcomeOK && r.State != "" {
@@ -352,6 +381,9 @@ func (r Response) validateForVerb() error {
 				if ordered[i].ID != r.Stages[i].ID {
 					return wrapf(ErrInvalidResponse, "stage order")
 				}
+				if !slices.Equal(ordered[i].Resources, r.Stages[i].Resources) {
+					return wrapf(ErrInvalidResponse, "stage %q resources not canonical", r.Stages[i].ID)
+				}
 			}
 		}
 	case VerbRun:
@@ -362,33 +394,22 @@ func (r Response) validateForVerb() error {
 		if r.Outcome == contract.OutcomeOK && r.Observed == nil {
 			return wrapf(ErrInvalidResponse, "missing observed")
 		}
-		if o := r.Observed; o != nil {
-			if (o.State != "" && !o.State.Valid()) || !validText(o.Detail, false) {
-				return wrapf(ErrInvalidResponse, "bad observed")
-			}
-			if o.Alive && o.ChildrenExited {
-				return contra("alive+exited")
-			}
-			if o.State.IsTerminal() && (o.Alive || !o.ChildrenExited) {
-				return contra("terminal %q", o.State)
-			}
-			if r.State != "" && o.State != "" && r.State != o.State {
-				return contra("state %q!=%q", r.State, o.State)
-			}
-		}
 	case VerbStop:
 		if r.Outcome == contract.OutcomeOK && r.State != "" && r.State != contract.StateCanceled && r.State != contract.StateFailed {
 			return contra("stop state %q", r.State)
 		}
 	}
-	if (r.State == contract.StatePartial || (r.Observed != nil && r.Observed.State == contract.StatePartial)) && len(r.UnresolvedPlans) == 0 {
-		return wrapf(ErrInvalidResponse, "partial needs unresolved_plans")
-	}
 	return nil
 }
 
 func marshalBounded[T any](v T, wrap error) ([]byte, error) {
-	out, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	out, err := jsonv2.Marshal(
+		v,
+		jsonv2.Deterministic(true),
+		jsontext.CanonicalizeRawInts(false),
+		jsontext.CanonicalizeRawFloats(false),
+		jsontext.ReorderRawObjects(true),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", wrap, err)
 	}

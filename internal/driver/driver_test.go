@@ -3,9 +3,11 @@ package driver
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -51,7 +53,7 @@ func bReq(v Verb) Q {
 	return Q{
 		Protocol: ProtocolVersion, Verb: v, RequestID: "req-1", Operation: "deploy",
 		Target: "staging", Resources: []string{hostB, hostA},
-		Pins: map[string]string{"sha": "abc123"}, Params: map[string]any{"dry_run": false},
+		Pins: map[string]string{"sha": "abc123"}, Params: map[string]jsontext.Value{"dry_run": jsontext.Value("false")},
 	}
 }
 
@@ -154,6 +156,16 @@ func TestPlanResources(t *testing.T) {
 func TestCodec(t *testing.T) {
 	r1, r2 := bReq(vP), bReq(vP)
 	r1.Pins, r2.Pins = map[string]string{"b": "2", "a": "1"}, map[string]string{"a": "1", "b": "2"}
+	r1.Params = map[string]jsontext.Value{
+		"big":    jsontext.Value("9007199254740993"),
+		"neg":    jsontext.Value("-9007199254740993"),
+		"nested": jsontext.Value(`{"b":9007199254740993,"a":-9007199254740993}`),
+	}
+	r2.Params = map[string]jsontext.Value{
+		"nested": jsontext.Value(`{"a":-9007199254740993,"b":9007199254740993}`),
+		"neg":    jsontext.Value("-9007199254740993"),
+		"big":    jsontext.Value("9007199254740993"),
+	}
 	b1, err := MarshalRequest(r1)
 	if err != nil {
 		t.Fatal(err)
@@ -161,8 +173,21 @@ func TestCodec(t *testing.T) {
 	if b2, err := MarshalRequest(r2); err != nil || !bytes.Equal(b1, b2) {
 		t.Fatalf("non-det: %v", err)
 	}
-	if dec, err := DecodeRequest(b1); err != nil || dec.RequestID != r1.RequestID {
+	dec, err := DecodeRequest(b1)
+	if err != nil || dec.RequestID != r1.RequestID {
 		t.Fatalf("decReq: %v", err)
+	}
+	if string(dec.Params["big"]) != "9007199254740993" ||
+		string(dec.Params["neg"]) != "-9007199254740993" ||
+		string(dec.Params["nested"]) != `{"a":-9007199254740993,"b":9007199254740993}` {
+		t.Fatalf("lossy params: %+v", dec.Params)
+	}
+	for _, badVal := range []jsontext.Value{nil, jsontext.Value("{bad")} {
+		bad := bReq(vP)
+		bad.Params = map[string]jsontext.Value{"x": badVal}
+		if _, err := MarshalRequest(bad); !errors.Is(err, eReq) {
+			t.Errorf("invalid param %q: %v", badVal, err)
+		}
 	}
 	rs := bResp(vR)
 	rs.State, rs.Pins = stOK, map[string]string{"z": "9", "a": "0"}
@@ -239,12 +264,17 @@ func TestValidateFor(t *testing.T) {
 		{"plan-obs", vP, func(r *R) { r.Observed = mkO(false, false, "") }, eC},
 		{"plan-state", vP, func(r *R) { r.State = stOK }, eC},
 		{"plan-order", vP, func(r *R) { r.Stages = []S{{ID: "b", DependsOn: []string{"a"}}, {ID: "a"}} }, eR},
+		{"plan-res-sort", vP, func(r *R) { r.Stages = []S{{ID: "a", Resources: []string{"b", "a"}}} }, eR},
+		{"plan-res-dup", vP, func(r *R) { r.Stages = []S{{ID: "a", Resources: []string{"a", "a"}}} }, eR},
 		{"run-empty", vR, func(*R) {}, eC},
 		{"run-part", vR, func(r *R) { r.State = stPart }, eR},
 		{"obs-nil", vO, func(*R) {}, eR},
 		{"obs-both", vO, func(r *R) { r.Observed = mkO(true, true, "") }, eC},
 		{"obs-talive", vO, func(r *R) { r.Observed = mkO(true, false, stOK) }, eC},
 		{"obs-tchild", vO, func(r *R) { r.Observed = mkO(false, false, stFail) }, eC},
+		{"obs-top-talive", vO, func(r *R) { r.State, r.Observed = stOK, mkO(true, false, "") }, eC},
+		{"obs-unc-nest", vO, func(r *R) { r.Outcome, r.Observed = contract.OutcomeUncertain, mkO(false, true, stOK) }, eC},
+		{"obs-cnt-nest", vO, func(r *R) { r.Contention, r.Observed = cBusy, mkO(false, true, stOK) }, eC},
 		{"obs-diff", vO, func(r *R) { r.State, r.Observed = stRun, mkO(false, true, stOK) }, eC},
 		{"obs-part", vO, func(r *R) { r.Observed = mkO(false, true, stPart) }, eR},
 		{"stop-ok", vS, func(r *R) { r.State = stOK }, eC},
@@ -262,6 +292,10 @@ func TestValidateFor(t *testing.T) {
 func TestDriverHelperProcess(t *testing.T) {
 	if os.Getenv("DEPLOY_GUARD_DRIVER_HELPER") != "1" {
 		return
+	}
+	if os.Getenv("DEPLOY_GUARD_HELPER_MODE") == "hold-pipe" {
+		time.Sleep(600 * time.Millisecond)
+		os.Exit(0)
 	}
 	verb := Verb(os.Args[len(os.Args)-1])
 	in, err := io.ReadAll(os.Stdin)
@@ -295,6 +329,20 @@ func TestDriverHelperProcess(t *testing.T) {
 		r.State = stCan
 	case "contradiction":
 		r.State, code = stOK, 1
+	case "obs-contradiction":
+		r.Observed, code = &ObserveStatus{ChildrenExited: true, State: stOK}, 1
+	case "wait-delay":
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(93)
+		}
+		child := exec.Command(exe, "-test.run=^TestDriverHelperProcess$")
+		child.Env = append(os.Environ(), "DEPLOY_GUARD_DRIVER_HELPER=1", "DEPLOY_GUARD_HELPER_MODE=hold-pipe")
+		child.Stdout = os.Stdout
+		if err := child.Start(); err != nil {
+			os.Exit(94)
+		}
+		r.State = stFail
 	case "bad-json":
 		_, _ = os.Stdout.WriteString("{bad")
 		_, _ = os.Stderr.WriteString("broken")
@@ -351,6 +399,11 @@ func TestExecDriver(t *testing.T) {
 		}
 	}
 	var execErr *ExecError
+	for _, cmd := range []string{"", "sh", "./driver"} {
+		if _, err := (&ExecDriver{Command: cmd}).Run(ctx, rq); !errors.Is(err, eReq) || errors.As(err, &execErr) {
+			t.Fatalf("cmd %q: %v, want non-ExecError ErrInvalidRequest", cmd, err)
+		}
+	}
 	for _, tc := range []struct {
 		m      string
 		maxOut int
@@ -365,6 +418,14 @@ func TestExecDriver(t *testing.T) {
 		if _, err := mk(tc.m, tc.maxOut).Run(ctx, rq); !errors.Is(err, tc.w) || !errors.As(err, &execErr) || execErr.Stderr != tc.stderr {
 			t.Fatalf("%s: %v", tc.m, err)
 		}
+	}
+	if _, err := mk("obs-contradiction", 0).Observe(ctx, bReq(vO)); !errors.Is(err, eC) || !errors.As(err, &execErr) {
+		t.Fatalf("obs-contradiction: %v", err)
+	}
+	wdDrv := mk("wait-delay", 0)
+	wdDrv.WaitDelay = 150 * time.Millisecond
+	if _, err := wdDrv.Run(ctx, rq); !errors.Is(err, exec.ErrWaitDelay) || !errors.As(err, &execErr) {
+		t.Fatalf("wait-delay: %v, want *ExecError wrapping exec.ErrWaitDelay", err)
 	}
 	tctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 	defer cancel()

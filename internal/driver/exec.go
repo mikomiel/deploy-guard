@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -81,8 +82,8 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (d *ExecDriver) invoke(ctx context.Context, verb Verb, req Request) (Response, error) {
-	if d == nil || d.Command == "" {
-		return Response{}, fmt.Errorf("%w: empty driver command", ErrInvalidRequest)
+	if d == nil || !filepath.IsAbs(d.Command) {
+		return Response{}, fmt.Errorf("%w: driver command must be an absolute path", ErrInvalidRequest)
 	}
 	req.Protocol, req.Verb = ProtocolVersion, verb
 	payload, err := MarshalRequest(req)
@@ -110,11 +111,13 @@ func (d *ExecDriver) invoke(ctx context.Context, verb Verb, req Request) (Respon
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 
 	runErr := cmd.Run()
-	exitCode := 0
-	if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
-		exitCode = exitErr.ExitCode()
-	} else if runErr != nil {
+	exitCode, exitedNormally := 0, false
+	if runErr != nil {
 		exitCode = -1
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok && exitErr.Exited() && exitErr.ExitCode() > 0 {
+			exitCode = exitErr.ExitCode()
+			exitedNormally = true
+		}
 	}
 	stderrText := strings.TrimSpace(stderr.buf.String())
 	fail := func(err error) (Response, error) {
@@ -128,7 +131,7 @@ func (d *ExecDriver) invoke(ctx context.Context, verb Verb, req Request) (Respon
 	}
 
 	raw := stdout.buf.Bytes()
-	if exitCode == 0 {
+	if runErr == nil {
 		resp, err := DecodeResponse(raw)
 		if err != nil {
 			return fail(err)
@@ -138,10 +141,11 @@ func (d *ExecDriver) invoke(ctx context.Context, verb Verb, req Request) (Respon
 		}
 		return resp, nil
 	}
-	if len(raw) > 0 {
+	if exitedNormally && len(raw) > 0 {
 		if resp, err := DecodeResponse(raw); err == nil && resp.ValidateFor(req) == nil {
-			if resp.Outcome == contract.OutcomeOK && (resp.State == "" || resp.State == contract.StateSucceeded) {
-				return fail(fmt.Errorf("%w: exit %d with ok/%q", ErrResponseContradiction, exitCode, resp.State))
+			eff := resp.effectiveState()
+			if resp.Outcome == contract.OutcomeOK && (eff == "" || eff == contract.StateSucceeded) {
+				return fail(fmt.Errorf("%w: exit %d with ok/%q", ErrResponseContradiction, exitCode, eff))
 			}
 			return resp, nil
 		}
