@@ -36,6 +36,7 @@ func cj(n int, x ...string) string {
 	return fmt.Sprintf(`{"total_count":%d,"check_runs":[%s]}`, n, strings.Join(x, ","))
 }
 func si(c, s string) string { return fmt.Sprintf(`{"context":%q,"state":%q}`, c, s) }
+func fi(c, s string) string { return fmt.Sprintf(`{"context":%q,"status":%q}`, c, s) }
 func ci(id int, n, s, c string) string {
 	return fmt.Sprintf(`{"id":%d,"name":%q,"status":%q,"conclusion":%q}`, id, n, s, c)
 }
@@ -80,16 +81,30 @@ func TestBranchAndCommits(t *testing.T) {
 			if r.Header.Get("Authorization") != "token tok" {
 				t.Error("fj")
 			}
-			wri(w, 200, `{"commit":{"id":"`+shaA+`"},"protected":true,"status_check_contexts":["lint","build"]}`)
+			wri(w, 200, `{"commit":{"id":"`+shaA+`"},"protected":true,"enable_status_check":true,"status_check_contexts":["lint","build"]}`)
 		case "/api/v1/repos/org/repo/branches/rel%2Fv1":
 			wri(w, 200, `{"commit":{"id":"`+shaB+`"},"protected":false,"status_check_contexts":null}`)
+		case "/api/v1/repos/org/repo/branches/noprot":
+			wri(w, 200, `{"commit":{"id":"`+shaA+`"}}`)
+		case "/api/v1/repos/org/repo/branches/noesc":
+			wri(w, 200, `{"commit":{"id":"`+shaA+`"},"protected":true,"status_check_contexts":["b"]}`)
+		case "/api/v1/repos/org/repo/branches/noctx":
+			wri(w, 200, `{"commit":{"id":"`+shaA+`"},"protected":true,"enable_status_check":true}`)
 		case "/repos/org/repo/branches/main":
 			if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("Accept") != "application/vnd.github+json" || r.Header.Get("X-GitHub-Api-Version") != "2022-11-28" {
 				t.Error("gh")
 			}
-			wri(w, 200, `{"commit":{"sha":"`+shaA+`"},"protected":true,"protection":{"required_status_checks":{"contexts":["vet","build"]}}}`)
+			wri(w, 200, `{"commit":{"sha":"`+shaA+`"},"protected":true,"protection":{"enabled":true,"required_status_checks":{"contexts":["vet","build"]}}}`)
 		case "/repos/org/repo/branches/dev":
 			wri(w, 200, `{"commit":{"sha":"`+shaB+`"},"protected":false,"protection":null}`)
+		case "/repos/org/repo/branches/noprot":
+			wri(w, 200, `{"commit":{"sha":"`+shaA+`"}}`)
+		case "/repos/org/repo/branches/noobj":
+			wri(w, 200, `{"commit":{"sha":"`+shaA+`"},"protected":true}`)
+		case "/repos/org/repo/branches/noen":
+			wri(w, 200, `{"commit":{"sha":"`+shaA+`"},"protected":true,"protection":{}}`)
+		case "/repos/org/repo/branches/noctx":
+			wri(w, 200, `{"commit":{"sha":"`+shaA+`"},"protected":true,"protection":{"enabled":true,"required_status_checks":{}}}`)
 		case "/api/v1/repos/org/repo/commits", "/repos/org/repo/commits":
 			if strings.HasPrefix(r.URL.Path, "/api/v1/") && (q.Get("stat") != "false" || q.Get("verification") != "false" || q.Get("files") != "false") {
 				t.Error("flags")
@@ -132,8 +147,14 @@ func TestBranchAndCommits(t *testing.T) {
 		_, err = tc.c.Commits(bg, "loop", 10)
 		eq(t, "maxPages", err, ErrBadSchema)
 	}
-	_, err := gh.BranchHead(bg, "bad")
-	eq(t, "bad sha", err, ErrBadSchema)
+	for _, b := range []string{"noprot", "noesc", "noctx"} {
+		_, err := fj.BranchHead(bg, b)
+		eq(t, "fj "+b, err, ErrBadSchema)
+	}
+	for _, b := range []string{"bad", "noprot", "noobj", "noen", "noctx"} {
+		_, err := gh.BranchHead(bg, b)
+		eq(t, "gh "+b, err, ErrBadSchema)
+	}
 }
 
 func TestCheckVerdict(t *testing.T) {
@@ -174,13 +195,18 @@ func TestCheckVerdict(t *testing.T) {
 	}{
 		{fj, "main", "", false, 0, ErrInvalidRef, nil},
 		{gh, strings.ToUpper(shaA), "", false, 0, ErrInvalidRef, nil},
-		{fj, shaA, vp, false, 3, nil, pf(sj("success", 3, si("v", "success"), si("b", "success")), sj("success", 3, si("t", "success")))},
-		{fj, shaA, vn, true, 2, nil, st(sj("pending", 2, si("a", "success"), si("b", "pending")), "")},
-		{fj, shaA, vf, false, 1, nil, st(sj("warning", 1, si("s", "warning")), "")},
+		{fj, shaA, vp, false, 3, nil, pf(sj("success", 3, fi("v", "success"), fi("b", "success")), sj("success", 3, fi("t", "success")))},
+		{fj, shaA, vn, true, 2, nil, st(sj("pending", 2, fi("a", "success"), fi("b", "pending")), "")},
+		{fj, shaA, vf, true, 2, nil, st(sj("failure", 2, fi("a", "failure"), fi("b", "pending")), "")},
+		{fj, shaA, vf, false, 1, nil, st(sj("warning", 1, fi("s", "warning")), "")},
 		{fj, shaA, vn, false, 0, nil, st(sj("", 0), "")},
-		{fj, shaA, "", false, 0, ErrBadSchema, pf(sj("success", 3, si("a", "success"), si("b", "success")), sj("failure", 3, si("c", "failure")))},
-		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("success", 3, si("a", "success")), "")},
-		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("mystery", 1, si("a", "mystery")), "")},
+		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("success", 1, si("a", "success")), "")},
+		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("failure", 1, fi("a", "success")), "")},
+		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("success", 0), "")},
+		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("failure", 0), "")},
+		{fj, shaA, "", false, 0, ErrBadSchema, pf(sj("success", 3, fi("a", "success"), fi("b", "success")), sj("failure", 3, fi("c", "failure")))},
+		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("success", 3, fi("a", "success")), "")},
+		{fj, shaA, "", false, 0, ErrBadSchema, st(sj("mystery", 1, fi("a", "mystery")), "")},
 		{gh, shaA, vp, false, 3, nil, func(p string, cr bool) string {
 			if !cr {
 				return sj("success", 1, si("l", "success"))
@@ -190,14 +216,17 @@ func TestCheckVerdict(t *testing.T) {
 		{gh, shaA, vf, true, 2, nil, st(sj("pending", 1, si("s", "pending")), cj(1, ok(5, "ci", "timed_out")))},
 		{gh, shaA, vn, true, 1, nil, st(sj("pending", 0), cj(1, ci(5, "ci", "in_progress", "")))},
 		{gh, shaA, vn, false, 0, nil, st(sj("pending", 0), cj(0))},
+		{gh, shaA, "", false, 0, ErrBadSchema, st(sj("success", 1, fi("a", "success")), "")},
+		{gh, shaA, "", false, 0, ErrBadSchema, st(sj("failure", 1, si("a", "success")), "")},
+		{gh, shaA, "", false, 0, ErrBadSchema, st(sj("failure", 0), cj(0))},
 		{gh, shaA, "", false, 0, ErrBadSchema, func(p string, cr bool) string {
 			if !cr {
-				return sj("success", 0)
+				return sj("pending", 0)
 			}
 			return pg(p, cj(3, ok(1, "a", "success"), ok(2, "b", "success")), cj(4, ok(3, "c", "success")))
 		}},
 		{gh, shaA, "", false, 0, ErrBadSchema, st(sj("warning", 1, si("a", "warning")), "")},
-		{gh, shaA, "", false, 0, ErrBadSchema, st(sj("success", 0), cj(1, ok(1, "a", "weird")))},
+		{gh, shaA, "", false, 0, ErrBadSchema, st(sj("pending", 0), cj(1, ok(1, "a", "weird")))},
 	} {
 		fn = tc.fn
 		sum, err := tc.c.CheckVerdict(bg, tc.ref)

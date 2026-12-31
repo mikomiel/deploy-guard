@@ -231,9 +231,11 @@ func (c *httpClient) BranchHead(ctx context.Context, branch string) (BranchHead,
 			ID  string `json:"id"`
 			SHA string `json:"sha"`
 		} `json:"commit"`
-		Protected           bool     `json:"protected"`
+		Protected           *bool    `json:"protected"`
+		EnableStatusCheck   *bool    `json:"enable_status_check"`
 		StatusCheckContexts []string `json:"status_check_contexts"`
 		Protection          *struct {
+			Enabled              *bool `json:"enabled"`
 			RequiredStatusChecks *struct {
 				Contexts []string `json:"contexts"`
 			} `json:"required_status_checks"`
@@ -242,11 +244,26 @@ func (c *httpClient) BranchHead(ctx context.Context, branch string) (BranchHead,
 	if err := c.getJSON(ctx, c.repoBase+"/branches/"+url.PathEscape(branch), &raw); err != nil {
 		return BranchHead{}, err
 	}
+	if raw.Protected == nil {
+		return BranchHead{}, ErrBadSchema
+	}
 	sha, req := raw.Commit.ID, raw.StatusCheckContexts
 	if c.github {
 		sha, req = raw.Commit.SHA, nil
-		if raw.Protection != nil && raw.Protection.RequiredStatusChecks != nil {
-			req = raw.Protection.RequiredStatusChecks.Contexts
+		if *raw.Protected {
+			if raw.Protection == nil || raw.Protection.Enabled == nil {
+				return BranchHead{}, ErrBadSchema
+			}
+			if *raw.Protection.Enabled && raw.Protection.RequiredStatusChecks != nil {
+				if raw.Protection.RequiredStatusChecks.Contexts == nil {
+					return BranchHead{}, ErrBadSchema
+				}
+				req = raw.Protection.RequiredStatusChecks.Contexts
+			}
+		}
+	} else if *raw.Protected {
+		if raw.EnableStatusCheck == nil || (*raw.EnableStatusCheck && raw.StatusCheckContexts == nil) {
+			return BranchHead{}, ErrBadSchema
 		}
 	}
 	if !validSHA(sha) {
@@ -255,7 +272,7 @@ func (c *httpClient) BranchHead(ctx context.Context, branch string) (BranchHead,
 	out := make([]string, len(req))
 	copy(out, req)
 	slices.Sort(out)
-	return BranchHead{branch, sha, raw.Protected, out}, nil
+	return BranchHead{branch, sha, *raw.Protected, out}, nil
 }
 
 func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]CommitInfo, error) {
@@ -351,12 +368,14 @@ func (c *httpClient) CheckVerdict(ctx context.Context, ref string) (CheckSummary
 		return CheckSummary{}, ErrInvalidRef
 	}
 	var checks []CheckContext
+	var topState string
 	err := c.paginate(true, func(page int) (int, string, int, error) {
 		var raw struct {
 			State      string `json:"state"`
 			TotalCount *int   `json:"total_count"`
 			Statuses   []struct {
 				Context string `json:"context"`
+				Status  string `json:"status"`
 				State   string `json:"state"`
 			} `json:"statuses"`
 		}
@@ -371,11 +390,20 @@ func (c *httpClient) CheckVerdict(ctx context.Context, ref string) (CheckSummary
 				return 0, "", 0, err
 			}
 		}
+		if page == 1 {
+			topState = raw.State
+		}
 		for _, s := range raw.Statuses {
-			name := strings.TrimSpace(s.Context)
-			v, run, err := mapStatusState(s.State, !c.github)
-			if name == "" || err != nil {
+			name, st, wrong := strings.TrimSpace(s.Context), s.Status, s.State
+			if c.github {
+				st, wrong = s.State, s.Status
+			}
+			if name == "" || wrong != "" {
 				return 0, "", 0, ErrBadSchema
+			}
+			v, run, err := mapStatusState(st, !c.github)
+			if err != nil {
+				return 0, "", 0, err
 			}
 			checks = append(checks, CheckContext{name, v, run})
 		}
@@ -383,6 +411,13 @@ func (c *httpClient) CheckVerdict(ctx context.Context, ref string) (CheckSummary
 	})
 	if err != nil {
 		return CheckSummary{}, err
+	}
+	if len(checks) > 0 {
+		if topV, _, _ := mapStatusState(topState, !c.github); topV != aggregateVerdict(ref, checks).Verdict {
+			return CheckSummary{}, ErrBadSchema
+		}
+	} else if topState != "" && topState != "pending" {
+		return CheckSummary{}, ErrBadSchema
 	}
 	if c.github {
 		type entry struct {
