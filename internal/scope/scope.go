@@ -1,0 +1,635 @@
+// Package scope manages detached driver execution scopes.
+package scope
+
+import (
+	"context"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/driver"
+)
+
+var (
+	ErrInvalidConfig      = errors.New("invalid scope config")
+	ErrInvalidRequestID   = errors.New("invalid request id")
+	ErrScopeExists        = errors.New("scope already exists")
+	ErrScopeNotFound      = errors.New("scope not found")
+	ErrScopeNotLive       = errors.New("scope not live")
+	ErrOutputTooLarge     = errors.New("scope output too large")
+	ErrTeardownFailed     = errors.New("scope teardown failed")
+	ErrBackendUnavailable = errors.New("scope backend unavailable")
+)
+
+type Backend string
+
+const (
+	BackendAuto         Backend = "auto"
+	BackendSystemd      Backend = "systemd"
+	BackendProcessGroup Backend = "process_group"
+)
+
+type ExitState string
+
+const (
+	ExitProven   ExitState = "proven"
+	ExitUnproven ExitState = "unproven"
+)
+
+const (
+	metaFile, specFile, requestFile     = "meta.json", "spec.json", "request.json"
+	resultFile, stdoutFile, stderrFile  = "result.json", "stdout.log", "stderr.log"
+	startupLockFile, supervisorLockFile = "startup.lock", "supervisor.lock"
+	stopRequestedFile                   = "stop.requested"
+
+	defaultUnitPrefix     = "deploy-guard-req-"
+	defaultPollInterval   = 25 * time.Millisecond
+	defaultMaxStderrBytes = 4 << 20
+	defaultTeardownGrace  = 5 * time.Second
+	readyTimeout          = 5 * time.Second
+	minStopTimeout        = 10 * time.Second
+)
+
+var (
+	idRE     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	prefixRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$`)
+	memRE    = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
+)
+
+// Limits declares optional resource constraints for a scope backend.
+type Limits struct {
+	MemoryHigh    string `json:"memory_high,omitzero"`
+	MemoryMax     string `json:"memory_max,omitzero"`
+	ProtectSystem string `json:"protect_system,omitzero"`
+}
+
+func (l Limits) Validate() error {
+	for _, m := range []string{l.MemoryHigh, l.MemoryMax} {
+		if m != "" && m != "infinity" && !memRE.MatchString(m) {
+			return fmt.Errorf("%w: memory limit %q", ErrInvalidConfig, m)
+		}
+	}
+	switch l.ProtectSystem {
+	case "", "true", "full", "strict":
+		return nil
+	default:
+		return fmt.Errorf("%w: protect_system %q", ErrInvalidConfig, l.ProtectSystem)
+	}
+}
+
+type ExecSpec struct {
+	Command, Dir                   string
+	Args, Env                      []string
+	Limits                         Limits
+	MaxOutputBytes, MaxStderrBytes int
+	TeardownGrace                  time.Duration
+}
+
+type Config struct {
+	StateDir, UnitPrefix, SupervisorCommand string
+	SupervisorArgs, SupervisorEnv           []string
+	Backend                                 Backend
+	PollInterval                            time.Duration
+}
+
+// ScopeMeta holds persisted non-PID scope metadata.
+type ScopeMeta struct {
+	RequestID       string    `json:"request_id"`
+	Backend         Backend   `json:"backend"`
+	UnitName        string    `json:"unit_name"`
+	StartedAt       time.Time `json:"started_at"`
+	Command         string    `json:"command"`
+	DriverVerb      string    `json:"driver_verb"`
+	MaxOutputBytes  int       `json:"max_output_bytes"`
+	MaxStderrBytes  int       `json:"max_stderr_bytes"`
+	TeardownGraceNs int64     `json:"teardown_grace_ns"`
+}
+
+type scopeSpec struct {
+	RequestID       string      `json:"request_id"`
+	Command         string      `json:"command"`
+	Args            []string    `json:"args,omitzero"`
+	Env             []string    `json:"env,omitzero"`
+	Dir             string      `json:"dir,omitzero"`
+	Verb            driver.Verb `json:"verb"`
+	Limits          Limits      `json:"limits,omitzero"`
+	MaxOutputBytes  int         `json:"max_output_bytes"`
+	MaxStderrBytes  int         `json:"max_stderr_bytes"`
+	TeardownGraceNs int64       `json:"teardown_grace_ns"`
+	PollIntervalNs  int64       `json:"poll_interval_ns"`
+}
+
+// RunResult is written atomically before supervisor.lock is released.
+type RunResult struct {
+	RequestID       string           `json:"request_id"`
+	CompletedAt     time.Time        `json:"completed_at"`
+	ExitCode        int              `json:"exit_code"`
+	ExitState       ExitState        `json:"exit_state"`
+	Stopped         bool             `json:"stopped,omitzero"`
+	Response        *driver.Response `json:"response,omitzero"`
+	StdoutPath      string           `json:"stdout_path"`
+	StderrPath      string           `json:"stderr_path"`
+	StdoutTruncated bool             `json:"stdout_truncated,omitzero"`
+	StderrTruncated bool             `json:"stderr_truncated,omitzero"`
+	Error           string           `json:"error,omitzero"`
+}
+
+type Manager struct {
+	stateDir, unitPrefix, supCmd string
+	supArgs, supEnv              []string
+	backend                      Backend
+	poll                         time.Duration
+}
+
+type Handle struct {
+	mgr  *Manager
+	meta ScopeMeta
+}
+
+func (h *Handle) Meta() ScopeMeta { return h.meta }
+
+func NewManager(cfg Config) (*Manager, error) {
+	if !pgSupported || cfg.Backend == BackendSystemd {
+		return nil, ErrBackendUnavailable
+	}
+	b := cfg.Backend
+	if b == "" || b == BackendAuto {
+		b = BackendProcessGroup
+	} else if b != BackendProcessGroup {
+		return nil, fmt.Errorf("%w: backend %q", ErrInvalidConfig, b)
+	}
+	p := cfg.UnitPrefix
+	if p == "" {
+		p = defaultUnitPrefix
+	}
+	if badAbs(cfg.StateDir) || !prefixRE.MatchString(p) || strings.Contains(p, "..") ||
+		badAbs(cfg.SupervisorCommand) || hasNull(cfg.SupervisorArgs) || hasBadLines(cfg.SupervisorEnv) {
+		return nil, ErrInvalidConfig
+	}
+	poll := cfg.PollInterval
+	if poll <= 0 {
+		poll = defaultPollInterval
+	}
+	return &Manager{
+		stateDir: filepath.Clean(cfg.StateDir), unitPrefix: p, supCmd: cfg.SupervisorCommand,
+		supArgs: slices.Clone(cfg.SupervisorArgs), supEnv: slices.Clone(cfg.SupervisorEnv),
+		backend: b, poll: poll,
+	}, nil
+}
+
+func (m *Manager) UnitName(id string) (string, error) {
+	if !validScopeID(id) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidRequestID, id)
+	}
+	return m.unitPrefix + id + ".service", nil
+}
+
+func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.Request) (*Handle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	unit, err := m.UnitName(id)
+	if err != nil {
+		return nil, err
+	}
+	if req.RequestID == "" {
+		req.RequestID = id
+	} else if req.RequestID != id {
+		return nil, fmt.Errorf("%w: %q != %q", ErrInvalidRequestID, req.RequestID, id)
+	}
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	if badAbs(s.Command) || (s.Dir != "" && badAbs(s.Dir)) || hasNull(s.Args) || hasBadLines(s.Env) {
+		return nil, ErrInvalidConfig
+	}
+	if err := s.Limits.Validate(); err != nil {
+		return nil, err
+	}
+	if s.Limits != (Limits{}) {
+		return nil, ErrBackendUnavailable
+	}
+	maxOut, maxErr, grace := s.MaxOutputBytes, s.MaxStderrBytes, s.TeardownGrace
+	if maxOut <= 0 {
+		maxOut = driver.MaxMessageBytes
+	}
+	if maxErr <= 0 {
+		maxErr = defaultMaxStderrBytes
+	}
+	if grace <= 0 {
+		grace = defaultTeardownGrace
+	}
+	if err := os.MkdirAll(m.scopesDir(), 0o700); err != nil {
+		return nil, err
+	}
+	dir := m.scopeDir(id)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return nil, ErrScopeExists
+		}
+		return nil, err
+	}
+	started := false
+	defer func() {
+		if !started {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	startLock, locked, err := tryLockFile(filepath.Join(dir, startupLockFile))
+	if err != nil {
+		return nil, err
+	}
+	if !locked {
+		return nil, ErrScopeExists
+	}
+	defer unlockFile(startLock)
+
+	reqBytes, err := driver.MarshalRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	meta := ScopeMeta{
+		RequestID: id, Backend: m.backend, UnitName: unit, StartedAt: time.Now().UTC(),
+		Command: s.Command, DriverVerb: string(req.Verb),
+		MaxOutputBytes: maxOut, MaxStderrBytes: maxErr, TeardownGraceNs: int64(grace),
+	}
+	spec := scopeSpec{
+		RequestID: id, Command: s.Command, Args: slices.Clone(s.Args), Env: slices.Clone(s.Env),
+		Dir: s.Dir, Verb: req.Verb, Limits: s.Limits,
+		MaxOutputBytes: maxOut, MaxStderrBytes: maxErr, TeardownGraceNs: int64(grace), PollIntervalNs: int64(m.poll),
+	}
+	if err := writeFileAtomic(filepath.Join(dir, requestFile), reqBytes); err != nil {
+		return nil, err
+	}
+	if err := writeJ(filepath.Join(dir, specFile), spec); err != nil {
+		return nil, err
+	}
+	if err := writeJ(filepath.Join(dir, metaFile), meta); err != nil {
+		return nil, err
+	}
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer readyR.Close()
+	if err := ctx.Err(); err != nil {
+		_ = readyW.Close()
+		return nil, err
+	}
+
+	cmd := exec.Command(m.supCmd, append(slices.Clone(m.supArgs), dir)...)
+	configureSupervisor(cmd)
+	cmd.ExtraFiles = []*os.File{readyW}
+	cmd.Env = withReadyFD(m.supEnv, "3")
+	if err := cmd.Start(); err != nil {
+		_ = readyW.Close()
+		return nil, err
+	}
+	_ = readyW.Close()
+	// Reap only to avoid same-process test zombies; liveness comes from flock/result.json.
+	go func() { _ = cmd.Wait() }()
+
+	type readyMsg struct {
+		b   byte
+		n   int
+		err error
+	}
+	ch := make(chan readyMsg, 1)
+	go func() {
+		var buf [1]byte
+		n, rerr := readyR.Read(buf[:])
+		ch <- readyMsg{buf[0], n, rerr}
+	}()
+	timer := time.NewTimer(readyTimeout)
+	defer timer.Stop()
+	select {
+	case rm := <-ch:
+		if rm.err != nil || rm.n != 1 || rm.b != '1' {
+			if rm.err != nil {
+				return nil, fmt.Errorf("%w: ready: %w", ErrScopeNotLive, rm.err)
+			}
+			return nil, fmt.Errorf("%w: supervisor exited before ready", ErrScopeNotLive)
+		}
+		started = true
+		return &Handle{mgr: m, meta: meta}, nil
+	case <-ctx.Done():
+		// Keep dir intact in case supervisor acquires lock and starts; ask it to abort.
+		started = true
+		_ = writeFileAtomic(filepath.Join(dir, stopRequestedFile), []byte("1\n"))
+		return nil, ctx.Err()
+	case <-timer.C:
+		started = true
+		_ = writeFileAtomic(filepath.Join(dir, stopRequestedFile), []byte("1\n"))
+		return nil, fmt.Errorf("%w: ready timed out", ErrScopeNotLive)
+	}
+}
+
+func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
+	if !pgSupported {
+		return nil, ErrBackendUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	entries, err := os.ReadDir(m.scopesDir())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !validScopeID(e.Name()) {
+			continue
+		}
+		id, dir := e.Name(), m.scopeDir(e.Name())
+		_, hasRes, err := readJ[RunResult](filepath.Join(dir, resultFile))
+		if err != nil {
+			return nil, err
+		}
+		meta, hasMeta, err := readJ[ScopeMeta](filepath.Join(dir, metaFile))
+		if err != nil {
+			return nil, err
+		}
+		if !hasRes && !hasMeta {
+			f, locked, lerr := tryLockFile(filepath.Join(dir, startupLockFile))
+			if lerr != nil {
+				return nil, lerr
+			}
+			if locked {
+				unlockFile(f)
+				return nil, fmt.Errorf("%w: incomplete %s", ErrScopeNotLive, id)
+			}
+			out[id] = true
+			continue
+		}
+		if hasMeta && meta.Backend == BackendSystemd {
+			return nil, ErrBackendUnavailable
+		}
+		if live, _, err := m.isScopeLive(id); err != nil {
+			return nil, err
+		} else if live {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+func (m *Manager) Reattach(ctx context.Context, id string) (*Handle, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	meta, err := m.mustMeta(id)
+	if err != nil {
+		return nil, false, err
+	}
+	live, finished, err := m.isScopeLive(id)
+	if err != nil {
+		return nil, false, err
+	}
+	if finished {
+		return &Handle{mgr: m, meta: meta}, false, nil
+	}
+	if live {
+		return &Handle{mgr: m, meta: meta}, true, nil
+	}
+	return nil, false, nil
+}
+
+func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RunResult{}, err
+	}
+	id, resP := h.meta.RequestID, filepath.Join(h.mgr.scopeDir(h.meta.RequestID), resultFile)
+	tick := time.NewTicker(h.mgr.poll)
+	defer tick.Stop()
+	for {
+		live, finished, err := h.mgr.isScopeLive(id)
+		if err != nil {
+			return RunResult{}, err
+		}
+		if finished {
+			r, ok, rerr := readJ[RunResult](resP)
+			if rerr != nil {
+				return RunResult{}, rerr
+			}
+			if !ok {
+				return RunResult{}, ErrScopeNotLive
+			}
+			return r, resultErr(r)
+		}
+		if !live {
+			return RunResult{}, ErrScopeNotLive
+		}
+		select {
+		case <-ctx.Done():
+			return RunResult{}, ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+func (m *Manager) Stop(ctx context.Context, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	meta, err := m.mustMeta(id)
+	if err != nil {
+		return err
+	}
+	live, finished, err := m.isScopeLive(id)
+	if err != nil {
+		return err
+	}
+	if finished {
+		return nil
+	}
+	if !live {
+		return ErrScopeNotLive
+	}
+	defer maskInterrupt()()
+
+	dir := m.scopeDir(id)
+	if err := writeFileAtomic(filepath.Join(dir, stopRequestedFile), []byte("1\n")); err != nil {
+		return err
+	}
+	timer := time.NewTimer(max(2*time.Duration(meta.TeardownGraceNs), minStopTimeout))
+	defer timer.Stop()
+	tick := time.NewTicker(m.poll)
+	defer tick.Stop()
+	resP := filepath.Join(dir, resultFile)
+	for {
+		live, finished, err := m.isScopeLive(id)
+		if err != nil {
+			return err
+		}
+		if finished {
+			r, ok, rerr := readJ[RunResult](resP)
+			if rerr != nil || !ok {
+				return fmt.Errorf("%w: unreadable result: %v", ErrTeardownFailed, rerr)
+			}
+			if r.ExitState == ExitUnproven || strings.Contains(r.Error, ErrTeardownFailed.Error()) {
+				return fmt.Errorf("%w: %s", ErrTeardownFailed, r.Error)
+			}
+			return nil
+		}
+		if !live {
+			return fmt.Errorf("%w: exited without result", ErrTeardownFailed)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return fmt.Errorf("%w: timed out", ErrTeardownFailed)
+		case <-tick.C:
+		}
+	}
+}
+
+func (m *Manager) isScopeLive(id string) (live, finished bool, err error) {
+	dir, resP := m.scopeDir(id), filepath.Join(m.scopeDir(id), resultFile)
+	if _, ok, err := readJ[RunResult](resP); err != nil {
+		return false, false, err
+	} else if ok {
+		return false, true, nil
+	}
+	if f, locked, err := tryLockFile(filepath.Join(dir, supervisorLockFile)); err != nil {
+		return false, false, err
+	} else if !locked {
+		return true, false, nil
+	} else {
+		unlockFile(f)
+	}
+	if _, ok, err := readJ[RunResult](resP); err != nil {
+		return false, false, err
+	} else if ok {
+		return false, true, nil
+	}
+	if f, locked, err := tryLockFile(filepath.Join(dir, startupLockFile)); err != nil {
+		return false, false, err
+	} else if !locked {
+		return true, false, nil
+	} else {
+		unlockFile(f)
+	}
+	return false, false, nil
+}
+
+func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
+	if !validScopeID(id) {
+		return ScopeMeta{}, fmt.Errorf("%w: %q", ErrInvalidRequestID, id)
+	}
+	meta, ok, err := readJ[ScopeMeta](filepath.Join(m.scopeDir(id), metaFile))
+	if err != nil {
+		return ScopeMeta{}, err
+	}
+	if !ok {
+		return ScopeMeta{}, ErrScopeNotFound
+	}
+	if meta.Backend == BackendSystemd {
+		return ScopeMeta{}, ErrBackendUnavailable
+	}
+	return meta, nil
+}
+
+func (m *Manager) scopesDir() string         { return filepath.Join(m.stateDir, "scopes") }
+func (m *Manager) scopeDir(id string) string { return filepath.Join(m.scopesDir(), id) }
+func validScopeID(id string) bool            { return idRE.MatchString(id) && !strings.Contains(id, "..") }
+func badAbs(p string) bool                   { return !filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") }
+func hasNull(ss []string) bool {
+	return slices.ContainsFunc(ss, func(s string) bool { return strings.ContainsRune(s, 0) })
+}
+func hasBadLines(ss []string) bool {
+	return slices.ContainsFunc(ss, func(s string) bool { return strings.ContainsAny(s, "\x00\r\n") })
+}
+
+func withReadyFD(env []string, fd string) []string {
+	prefix := readyFDEnv + "="
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return append(out, prefix+fd)
+}
+
+func resultErr(r RunResult) error {
+	if r.Error == "" {
+		return nil
+	}
+	for _, s := range []error{
+		ErrTeardownFailed, ErrOutputTooLarge, driver.ErrResponseContradiction,
+		driver.ErrMessageTooLarge, driver.ErrInvalidResponse,
+		driver.ErrInvalidProtocol, driver.ErrInvalidRequest, driver.ErrInvalidVerb,
+	} {
+		if strings.Contains(r.Error, s.Error()) {
+			return fmt.Errorf("%w: %s", s, r.Error)
+		}
+	}
+	return errors.New(r.Error)
+}
+
+func readJ[T any](path string) (T, bool, error) {
+	var zero T
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return zero, false, nil
+		}
+		return zero, false, err
+	}
+	if err := jsonv2.Unmarshal(data, &zero, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return zero, false, err
+	}
+	return zero, true, nil
+}
+
+func writeJ(path string, v any) error {
+	data, err := jsonv2.Marshal(v, jsonv2.Deterministic(true))
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName, keep := tmp.Name(), false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	keep = true
+	return nil
+}
