@@ -31,7 +31,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WONT-003: No TTL-expiring resource reservations
 
 - **Status:** active, 2026-12-30
-- **Decision:** Reservations never expire on a TTL timer or missed heartbeat; only observation, reconcile, or operator override releases them.
+- **Decision:** Reservations never expire on a TTL timer or missed heartbeat; only observation, reconcile, or operator override releases them. The unused bootstrap `examples/deploy-guard.example.yaml` still carries a stale `lease_ttl: 10m` field pending removal.
 - **Why:** Timer expiry lets a second deploy overlap a slow or paused live run.
 - **Rejected:** Lease TTLs and heartbeat auto-release (`WHY-004`).
 - **Evidence:** [types.go](../../internal/contract/types.go), [claim.go](../../internal/store/claim.go), [store/reconcile.go](../../internal/store/reconcile.go), PRs #14, #23, #25; `WHY-004`.
@@ -49,7 +49,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WONT-005: No green-ancestor fallback past LastDeployedSHA or around failed or held head
 
 - **Status:** active, 2026-12-30
-- **Decision:** Fallback runs only while push CI is still running on `head`; never walk past `LastDeployedSHA` or route around a failed, unavailable, or held `head`.
+- **Decision:** Fallback runs only while push CI is still running on `head`; never walk past `LastDeployedSHA` or route around a failed, unavailable, or held `head`. Current `internal/policy/policy.go` enforces `HeldFailed`, `FAIL`, and non-running `UNAVAILABLE`/`NOT_RUN` refusals plus the `LastDeployedSHA` stop, but still enters fallback when `Head.Running` is `true` and `Head.Verdict` is `UNAVAILABLE`; rejecting that combination before fallback is a planned follow-up fix (not yet enforced on `main`).
 - **Why:** Avoids silent rollbacks and bypassing CI or rollback holds.
 - **Rejected:** Unbounded walks or fallback after `head` failure/hold (`WHY-007`).
 - **Evidence:** [policy.go](../../internal/policy/policy.go), PR #26; issue #3; `WHY-007`.

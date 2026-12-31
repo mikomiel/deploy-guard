@@ -27,7 +27,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WHY-003: Local fsynced crash-recovery WAL wins on failover
 
 - **Status:** active, 2026-12-30
-- **Decision:** Append CRC32-checksummed JSONL events to a local fsynced WAL before DB commits for claim, reservation, start, uncertain, and terminal transitions. Run two-pass reconcile before claiming on startup or failover reconnect; WAL wins and started requests never return to `queued`. In force in `internal/wal` and `internal/store`.
+- **Decision:** Append SHA-256-checksummed JSONL events to a local fsynced WAL before DB commits for claim, reservation, start, uncertain, and terminal transitions. Run two-pass reconcile before claiming on startup or failover reconnect; WAL wins and started requests never return to `queued`. In force in `internal/wal` and `internal/store`.
 - **Why:** Async standby failover can drop committed rows; a local journal written first prevents double execution of started deploys.
 - **Rejected:** DB-only state; re-queueing started runs (`WONT-004`).
 - **Evidence:** [wal.go](../../internal/wal/wal.go), [reconcile.go](../../internal/wal/reconcile.go), [claim.go](../../internal/store/claim.go), [store/reconcile.go](../../internal/store/reconcile.go), PRs #15, #17, #23, #25; issue #2.
@@ -36,7 +36,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WHY-004: Atomic whole-chain sorted resource reservations with no TTL
 
 - **Status:** active, 2026-12-30
-- **Decision:** Reserve all target and shared resources (e.g. `controller-venv:<host>`) atomically in canonical sorted order before start, held until terminal state with no TTL. Split contention into `BUSY_RETRYABLE` and `FOREIGN_MARKER_HELD`. Contracts in force (`internal/contract`, `internal/store`); runtime reporting planned (issue #4).
+- **Decision:** Reserve all target and shared resources (e.g. `controller-venv:<host>`) atomically in canonical sorted order before start, held until terminal state with no TTL. Split contention into `BUSY_RETRYABLE` and `FOREIGN_MARKER_HELD`. Contracts in force (`internal/contract`, `internal/store`); runtime reporting planned (issue #4). The unused bootstrap `examples/deploy-guard.example.yaml` still carries a stale `lease_ttl` field pending removal.
 - **Why:** Sorted locking prevents partial overlap and deadlocks; non-expiring holds stop slow runs from losing locks.
 - **Rejected:** TTL/heartbeat auto-release (`WONT-003`); one generic busy code.
 - **Evidence:** [types.go](../../internal/contract/types.go), [claim.go](../../internal/store/claim.go), PRs #14, #23; issues #2, #4.
@@ -63,7 +63,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WHY-007: Rollback refusal latch and bounded admission policy
 
 - **Status:** active, 2026-12-30
-- **Decision:** Persist `(target_key, ref)` holds in `failed_deploys` without clearing other refs. Enforce multi-repo settle with `max_delay_seconds` cap across any dirty repo, IANA windows via embedded `time/tzdata`, and bounded green-ancestor fallback while push CI runs on `head`, stopping at `LastDeployedSHA`. In force (`internal/store`, `internal/policy`).
+- **Decision:** Persist `(target_key, ref)` holds in `failed_deploys` without clearing other refs. Enforce multi-repo settle with `max_delay_seconds` cap across any dirty repo, IANA windows via embedded `time/tzdata`, and bounded green-ancestor fallback while push CI runs on `head`, stopping at `LastDeployedSHA` (see `WONT-005` for the open `Running` + `UNAVAILABLE` gap). In force (`internal/store`, `internal/policy`).
 - **Why:** Continuous merges cannot starve deploys, DST cannot break windows, and failed or rolled-back refs stay blocked.
 - **Rejected:** Single-repo settle clocks; host tzdata; fallback past `LastDeployedSHA` or held `head` (`WONT-005`).
 - **Evidence:** [store.go](../../internal/store/store.go), [policy.go](../../internal/policy/policy.go), PRs #19, #26; issues #2, #3.
