@@ -131,3 +131,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** Broad `docs/**` auto-merge covering `docs/decisions/` or code.
 - **Evidence:** [merge-guard.toml](../../.github/merge-guard.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md), PR #10.
 - **Revisit when:** The maintainer explicitly changes the merge allowlist.
+
+## WHY-015: Detached per-scope supervisor wrapped in transient systemd services
+
+- **Status:** active, 2026-12-31
+- **Decision:** Run each execution scope under a detached supervisor subprocess (`internal/scope/supervisor.go`) holding file locks, persisting `result.json`, and masking `SIGINT` during teardown. On Linux hosts with systemd, wrap the supervisor in a transient `.service` unit (`Type=exec`, `KillMode=control-group`, `StateDir`-hashed unit name, and random `OwnerToken` checked in `Description`); retain the process-group backend where systemd is unavailable. Refines `WHY-009` by using transient `.service` units instead of `.scope` units. Implemented (PRs #33, #37).
+- **Why:** Process groups alone lose cgroup-wide containment and crash-time orphan detection if a supervisor dies; transient `.service` units provide deterministic cgroup teardown, cross-state-directory ownership checks, and safe reattachment without a shared daemon lifetime.
+- **Rejected:** Daemon-owned child processes; transient `.scope` units without a supervisor; unhashed unit names or unchecked `systemctl stop` calls; deleting scope directories after ambiguous `systemd-run` failures.
+- **Evidence:** [scope.go](../../internal/scope/scope.go), [supervisor.go](../../internal/scope/supervisor.go), [systemd.go](../../internal/scope/systemd.go), `WHY-009`, PRs #33, #37; issue #4.
+- **Revisit when:** A target platform needs an equivalent cgroup or job-object supervisor backend.
