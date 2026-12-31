@@ -62,6 +62,13 @@ func TestScopeSupervisorHelper(t *testing.T) {
 		}
 		_ = dlf.Close()
 		signalReady()
+		if wf := os.Getenv("DG_SUP_WAIT_FILE"); wf != "" {
+			for dl := time.Now().Add(5 * time.Second); time.Now().Before(dl); time.Sleep(5 * time.Millisecond) {
+				if _, err := os.Stat(wf); err == nil {
+					break
+				}
+			}
+		}
 		os.Exit(99)
 	case "exit-early":
 		os.Exit(98)
@@ -172,7 +179,8 @@ func TestScope(t *testing.T) {
 	baseCfg := Config{
 		StateDir: dir, SupervisorCommand: exe,
 		SupervisorArgs: []string{"-test.run=^TestScopeSupervisorHelper$"},
-		SupervisorEnv:  []string{"GO_WANT_SCOPE_SUPERVISOR=1"}, PollInterval: 15 * time.Millisecond,
+		SupervisorEnv:  []string{"GO_WANT_SCOPE_SUPERVISOR=1"},
+		Backend:        BackendProcessGroup, PollInterval: 15 * time.Millisecond,
 	}
 	if !pgSupported {
 		if _, err := NewManager(baseCfg); !errors.Is(err, ErrBackendUnavailable) {
@@ -644,10 +652,16 @@ func TestScope(t *testing.T) {
 			{Config{StateDir: dir, SupervisorCommand: exe, SupervisorEnv: []string{"A=1\n2"}}, ErrInvalidConfig},
 			{Config{StateDir: dir, SupervisorCommand: exe, SupervisorArgs: []string{"a\x00b"}}, ErrInvalidConfig},
 			{Config{StateDir: dir, SupervisorCommand: exe, UnitPrefix: "../bad"}, ErrInvalidConfig},
-			{Config{StateDir: dir, SupervisorCommand: exe, Backend: BackendSystemd}, ErrBackendUnavailable},
+			{Config{StateDir: dir, SupervisorCommand: exe, SystemdRunPath: "rel"}, ErrInvalidConfig},
+			{Config{StateDir: dir, SupervisorCommand: exe, SystemctlPath: "rel"}, ErrInvalidConfig},
 		} {
 			if _, err := NewManager(tc.cfg); !errors.Is(err, tc.want) {
 				t.Errorf("%+v: %v want %v", tc.cfg, err, tc.want)
+			}
+		}
+		if _, _, ok := resolveLocalSystemd(false, "", ""); !ok {
+			if _, err := NewManager(Config{StateDir: dir, SupervisorCommand: exe, Backend: BackendSystemd}); !errors.Is(err, ErrBackendUnavailable) {
+				t.Errorf("BackendSystemd: %v want %v", err, ErrBackendUnavailable)
 			}
 		}
 		for _, tc := range []struct {

@@ -3,6 +3,8 @@ package scope
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -113,6 +115,9 @@ type Config struct {
 	StateDir, UnitPrefix, SupervisorCommand string
 	SupervisorArgs, SupervisorEnv           []string
 	Backend                                 Backend
+	SystemdUser                             bool
+	SystemdRunPath, SystemctlPath           string
+	Runner                                  CommandRunner
 	PollInterval                            time.Duration
 }
 
@@ -121,6 +126,7 @@ type ScopeMeta struct {
 	RequestID       string    `json:"request_id"`
 	Backend         Backend   `json:"backend"`
 	UnitName        string    `json:"unit_name"`
+	OwnerToken      string    `json:"owner_token,omitzero"`
 	StartedAt       time.Time `json:"started_at"`
 	Command         string    `json:"command"`
 	DriverVerb      string    `json:"driver_verb"`
@@ -131,6 +137,7 @@ type ScopeMeta struct {
 
 type scopeSpec struct {
 	RequestID       string      `json:"request_id"`
+	Backend         Backend     `json:"backend,omitzero"`
 	Command         string      `json:"command"`
 	Args            []string    `json:"args,omitzero"`
 	Env             []string    `json:"env,omitzero"`
@@ -159,10 +166,13 @@ type RunResult struct {
 }
 
 type Manager struct {
-	stateDir, unitPrefix, supCmd string
-	supArgs, supEnv              []string
-	backend                      Backend
-	poll                         time.Duration
+	stateDir, stateHash, unitPrefix, supCmd string
+	supArgs, supEnv                         []string
+	backend                                 Backend
+	systemdUser                             bool
+	systemdRunPath, systemctlPath           string
+	runner                                  CommandRunner
+	poll                                    time.Duration
 }
 
 type Handle struct {
@@ -173,31 +183,67 @@ type Handle struct {
 func (h *Handle) Meta() ScopeMeta { return h.meta }
 
 func NewManager(cfg Config) (*Manager, error) {
-	if !pgSupported || cfg.Backend == BackendSystemd {
+	if !pgSupported {
 		return nil, ErrBackendUnavailable
-	}
-	b := cfg.Backend
-	if b == "" || b == BackendAuto {
-		b = BackendProcessGroup
-	} else if b != BackendProcessGroup {
-		return nil, fmt.Errorf("%w: backend %q", ErrInvalidConfig, b)
 	}
 	p := cfg.UnitPrefix
 	if p == "" {
 		p = defaultUnitPrefix
 	}
 	if badAbs(cfg.StateDir) || !prefixRE.MatchString(p) || strings.Contains(p, "..") ||
-		badAbs(cfg.SupervisorCommand) || hasNull(cfg.SupervisorArgs) || hasBadLines(cfg.SupervisorEnv) {
+		badAbs(cfg.SupervisorCommand) || hasNull(cfg.SupervisorArgs) || hasBadLines(cfg.SupervisorEnv) ||
+		(cfg.SystemdRunPath != "" && badAbs(cfg.SystemdRunPath)) ||
+		(cfg.SystemctlPath != "" && badAbs(cfg.SystemctlPath)) {
 		return nil, ErrInvalidConfig
+	}
+	b := cfg.Backend
+	runPath, ctlPath, runner := cfg.SystemdRunPath, cfg.SystemctlPath, cfg.Runner
+	switch b {
+	case "", BackendAuto:
+		if runner != nil {
+			b = BackendSystemd
+			if runPath == "" {
+				runPath = defaultSystemdRunPath
+			}
+			if ctlPath == "" {
+				ctlPath = defaultSystemctlPath
+			}
+		} else if rp, cp, ok := resolveLocalSystemd(cfg.SystemdUser, runPath, ctlPath); ok {
+			b, runPath, ctlPath, runner = BackendSystemd, rp, cp, execCommandRunner{}
+		} else {
+			b = BackendProcessGroup
+		}
+	case BackendSystemd:
+		if runner != nil {
+			if runPath == "" {
+				runPath = defaultSystemdRunPath
+			}
+			if ctlPath == "" {
+				ctlPath = defaultSystemctlPath
+			}
+		} else if rp, cp, ok := resolveLocalSystemd(cfg.SystemdUser, runPath, ctlPath); ok {
+			runPath, ctlPath, runner = rp, cp, execCommandRunner{}
+		} else {
+			return nil, ErrBackendUnavailable
+		}
+	case BackendProcessGroup:
+		runPath, ctlPath, runner = "", "", nil
+	default:
+		return nil, fmt.Errorf("%w: backend %q", ErrInvalidConfig, b)
 	}
 	poll := cfg.PollInterval
 	if poll <= 0 {
 		poll = defaultPollInterval
 	}
+	cleanState := filepath.Clean(cfg.StateDir)
+	sum := sha256.Sum256([]byte(cleanState))
 	return &Manager{
-		stateDir: filepath.Clean(cfg.StateDir), unitPrefix: p, supCmd: cfg.SupervisorCommand,
+		stateDir: cleanState, stateHash: hex.EncodeToString(sum[:6]),
+		unitPrefix: p, supCmd: cfg.SupervisorCommand,
 		supArgs: slices.Clone(cfg.SupervisorArgs), supEnv: slices.Clone(cfg.SupervisorEnv),
-		backend: b, poll: poll,
+		backend: b, systemdUser: cfg.SystemdUser,
+		systemdRunPath: runPath, systemctlPath: ctlPath, runner: runner,
+		poll: poll,
 	}, nil
 }
 
@@ -205,7 +251,7 @@ func (m *Manager) UnitName(id string) (string, error) {
 	if !validScopeID(id) {
 		return "", fmt.Errorf("%w: %q", ErrInvalidRequestID, id)
 	}
-	return m.unitPrefix + id + ".service", nil
+	return m.unitScopePrefix() + id + ".service", nil
 }
 
 func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.Request) (*Handle, error) {
@@ -230,7 +276,7 @@ func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.R
 	if err := s.Limits.Validate(); err != nil {
 		return nil, err
 	}
-	if s.Limits != (Limits{}) {
+	if s.Limits != (Limits{}) && m.backend != BackendSystemd {
 		return nil, ErrBackendUnavailable
 	}
 	maxOut, maxErr, grace := s.MaxOutputBytes, s.MaxStderrBytes, s.TeardownGrace
@@ -242,6 +288,20 @@ func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.R
 	}
 	if grace <= 0 {
 		grace = defaultTeardownGrace
+	}
+	var (
+		ownerToken  string
+		systemdArgs []string
+	)
+	if m.backend == BackendSystemd {
+		ownerToken, err = newOwnerToken()
+		if err != nil {
+			return nil, err
+		}
+		systemdArgs, err = m.buildSystemdRunArgs(unit, m.scopeDir(id), ownerToken, s.Limits, grace)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(m.scopesDir(), 0o700); err != nil {
 		return nil, err
@@ -286,12 +346,12 @@ func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.R
 		return nil, err
 	}
 	meta := ScopeMeta{
-		RequestID: id, Backend: m.backend, UnitName: unit, StartedAt: time.Now().UTC(),
+		RequestID: id, Backend: m.backend, UnitName: unit, OwnerToken: ownerToken, StartedAt: time.Now().UTC(),
 		Command: s.Command, DriverVerb: string(req.Verb),
 		MaxOutputBytes: maxOut, MaxStderrBytes: maxErr, TeardownGraceNs: int64(grace),
 	}
 	spec := scopeSpec{
-		RequestID: id, Command: s.Command, Args: slices.Clone(s.Args), Env: slices.Clone(s.Env),
+		RequestID: id, Backend: m.backend, Command: s.Command, Args: slices.Clone(s.Args), Env: slices.Clone(s.Env),
 		Dir: s.Dir, Verb: req.Verb, Limits: s.Limits,
 		MaxOutputBytes: maxOut, MaxStderrBytes: maxErr, TeardownGraceNs: int64(grace), PollIntervalNs: int64(m.poll),
 	}
@@ -303,6 +363,14 @@ func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.R
 	}
 	if err := writeJ(filepath.Join(dir, metaFile), meta); err != nil {
 		return nil, err
+	}
+	if m.backend == BackendSystemd {
+		keepDir, serr := m.startSystemd(ctx, dir, unit, ownerToken, systemdArgs, grace)
+		started = keepDir
+		if serr != nil {
+			return nil, serr
+		}
+		return &Handle{mgr: m, meta: meta}, nil
 	}
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
@@ -368,12 +436,17 @@ func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := map[string]bool{}
-	entries, err := os.ReadDir(m.scopesDir())
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return out, nil
+	var liveUnits map[string]string
+	if m.backend == BackendSystemd {
+		var err error
+		liveUnits, err = m.systemdListLiveUnits(ctx)
+		if err != nil {
+			return nil, err
 		}
+	}
+	out, seen := map[string]bool{}, map[string]bool{}
+	entries, err := os.ReadDir(m.scopesDir())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	for _, e := range entries {
@@ -381,7 +454,8 @@ func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
 			continue
 		}
 		id, dir := e.Name(), m.scopeDir(e.Name())
-		_, hasRes, err := readJ[RunResult](filepath.Join(dir, resultFile))
+		seen[id] = true
+		res, hasRes, err := readJ[RunResult](filepath.Join(dir, resultFile))
 		if err != nil {
 			return nil, err
 		}
@@ -395,7 +469,7 @@ func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
 				return nil, cerr
 			}
 			if hasCL {
-				if _, hasRes, err = readJ[RunResult](filepath.Join(dir, resultFile)); err != nil {
+				if res, hasRes, err = readJ[RunResult](filepath.Join(dir, resultFile)); err != nil {
 					unlockFile(cl)
 					return nil, err
 				}
@@ -429,16 +503,40 @@ func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
 				continue
 			}
 		}
-		if hasMeta && meta.Backend == BackendSystemd {
+		if hasMeta && meta.Backend == BackendSystemd && m.backend != BackendSystemd {
 			return nil, ErrBackendUnavailable
 		}
-		switch st, err := m.scopeStatusOf(id); {
+		if hasMeta && meta.Backend == BackendSystemd {
+			if desc, ok := liveUnits[id]; ok {
+				if !m.descOwned(desc, meta.OwnerToken) {
+					return nil, fmt.Errorf("%w: systemd unit %s belongs to another owner", ErrScopeNotLive, meta.UnitName)
+				}
+				if !hasRes || res.ExitState != ExitProven {
+					out[id] = true
+				}
+				continue
+			}
+		}
+		if hasRes {
+			if !hasMeta && m.backend == BackendSystemd && res.ExitState != ExitProven {
+				if _, ok := liveUnits[id]; ok {
+					out[id] = true
+				}
+			}
+			continue
+		}
+		switch st, err := m.scopeStatusOf(ctx, id, meta, false); {
 		case err != nil:
 			return nil, err
 		case st == statusLive:
 			out[id] = true
 		case st == statusOrphaned:
 			return nil, fmt.Errorf("%w: orphaned driver holds %s (%s)", ErrScopeNotLive, driverLockFile, id)
+		}
+	}
+	for id := range liveUnits {
+		if !seen[id] {
+			out[id] = true
 		}
 	}
 	return out, nil
@@ -452,7 +550,7 @@ func (m *Manager) Reattach(ctx context.Context, id string) (*Handle, bool, error
 	if err != nil {
 		return nil, false, err
 	}
-	st, err := m.scopeStatusOf(id)
+	st, err := m.scopeStatusOf(ctx, id, meta, true)
 	if err != nil {
 		return nil, false, err
 	}
@@ -476,7 +574,7 @@ func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
 	tick := time.NewTicker(h.mgr.poll)
 	defer tick.Stop()
 	for {
-		st, err := h.mgr.scopeStatusOf(id)
+		st, err := h.mgr.scopeStatusOf(ctx, id, h.meta, true)
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -513,14 +611,20 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	}
 	dir := m.scopeDir(id)
 	resP := filepath.Join(dir, resultFile)
-	st, err := m.scopeStatusOf(id)
+	st, err := m.scopeStatusOf(ctx, id, meta, true)
 	if err != nil {
 		return err
 	}
 	switch st {
 	case statusFinished:
+		if meta.Backend == BackendSystemd {
+			return m.verifySystemdStopped(ctx, meta, resP)
+		}
 		return checkStoppedResult(resP)
 	case statusOrphaned:
+		if meta.Backend == BackendSystemd {
+			return m.stopSystemdUnit(ctx, id, meta)
+		}
 		return m.stopOrphaned(ctx, id, meta)
 	case statusDead:
 		return ErrScopeNotLive
@@ -535,22 +639,44 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	tick := time.NewTicker(m.poll)
 	defer tick.Stop()
 	for {
-		st, err := m.scopeStatusOf(id)
-		if err != nil {
-			return err
-		}
-		switch st {
-		case statusFinished:
-			return checkStoppedResult(resP)
-		case statusOrphaned:
-			return m.stopOrphaned(ctx, id, meta)
-		case statusDead:
-			return fmt.Errorf("%w: exited without result", ErrTeardownFailed)
+		if meta.Backend == BackendSystemd {
+			sHeld, _, serr := isFileLocked(filepath.Join(dir, startupLockFile))
+			if serr != nil {
+				return serr
+			}
+			supHeld, _, serr := isFileLocked(filepath.Join(dir, supervisorLockFile))
+			if serr != nil {
+				return serr
+			}
+			if !sHeld && !supHeld {
+				if _, ok, rerr := readJ[RunResult](resP); rerr != nil {
+					return rerr
+				} else if ok {
+					return m.verifySystemdStopped(ctx, meta, resP)
+				}
+				return m.stopSystemdUnit(ctx, id, meta)
+			}
+		} else {
+			st, err := m.scopeStatusOf(ctx, id, meta, true)
+			if err != nil {
+				return err
+			}
+			switch st {
+			case statusFinished:
+				return checkStoppedResult(resP)
+			case statusOrphaned:
+				return m.stopOrphaned(ctx, id, meta)
+			case statusDead:
+				return fmt.Errorf("%w: exited without result", ErrTeardownFailed)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-timer.C:
+			if meta.Backend == BackendSystemd {
+				return m.stopSystemdUnit(ctx, id, meta)
+			}
 			return fmt.Errorf("%w: timed out", ErrTeardownFailed)
 		case <-tick.C:
 		}
@@ -630,13 +756,11 @@ func (m *Manager) stopOrphaned(ctx context.Context, id string, meta ScopeMeta) e
 	})
 }
 
-func (m *Manager) scopeStatusOf(id string) (scopeStatus, error) {
+func (m *Manager) scopeStatusOf(ctx context.Context, id string, meta ScopeMeta, probeDeadUnit bool) (scopeStatus, error) {
 	dir := m.scopeDir(id)
 	resP := filepath.Join(dir, resultFile)
-	if _, ok, err := readJ[RunResult](resP); err != nil {
-		return statusDead, err
-	} else if ok {
-		return statusFinished, nil
+	if st, done, err := m.resultStatus(ctx, meta, resP); err != nil || done {
+		return st, err
 	}
 	if held, _, err := isFileLocked(filepath.Join(dir, startupLockFile)); err != nil {
 		return statusDead, err
@@ -648,10 +772,8 @@ func (m *Manager) scopeStatusOf(id string) (scopeStatus, error) {
 	} else if held {
 		return statusLive, nil
 	}
-	if _, ok, err := readJ[RunResult](resP); err != nil {
-		return statusDead, err
-	} else if ok {
-		return statusFinished, nil
+	if st, done, err := m.resultStatus(ctx, meta, resP); err != nil || done {
+		return st, err
 	}
 	if held, _, err := isFileLocked(filepath.Join(dir, driverLockFile)); err != nil {
 		return statusDead, err
@@ -664,12 +786,39 @@ func (m *Manager) scopeStatusOf(id string) (scopeStatus, error) {
 	} else if held {
 		return statusLive, nil
 	}
-	if _, ok, err := readJ[RunResult](resP); err != nil {
-		return statusDead, err
-	} else if ok {
-		return statusFinished, nil
+	if st, done, err := m.resultStatus(ctx, meta, resP); err != nil || done {
+		return st, err
+	}
+	if probeDeadUnit && meta.Backend == BackendSystemd {
+		live, lerr := m.systemdUnitLive(ctx, meta.UnitName, meta.OwnerToken)
+		if lerr != nil {
+			return statusDead, lerr
+		}
+		if live {
+			return statusLive, nil
+		}
 	}
 	return statusDead, nil
+}
+
+func (m *Manager) resultStatus(ctx context.Context, meta ScopeMeta, resP string) (scopeStatus, bool, error) {
+	r, ok, err := readJ[RunResult](resP)
+	if err != nil {
+		return statusDead, false, err
+	}
+	if !ok {
+		return statusDead, false, nil
+	}
+	if meta.Backend == BackendSystemd && r.ExitState != ExitProven {
+		live, lerr := m.systemdUnitLive(ctx, meta.UnitName, meta.OwnerToken)
+		if lerr != nil {
+			return statusDead, false, lerr
+		}
+		if live {
+			return statusLive, true, nil
+		}
+	}
+	return statusFinished, true, nil
 }
 
 func waitFileUnlocked(path string, timeout, poll time.Duration) (bool, error) {
@@ -711,7 +860,7 @@ func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
 	if !ok {
 		return ScopeMeta{}, ErrScopeNotFound
 	}
-	if meta.Backend == BackendSystemd {
+	if meta.Backend == BackendSystemd && m.backend != BackendSystemd {
 		return ScopeMeta{}, ErrBackendUnavailable
 	}
 	return meta, nil
