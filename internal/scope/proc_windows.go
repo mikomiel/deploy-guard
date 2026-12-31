@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const pgSupported = false
+
 func configureProcGroup(*exec.Cmd) {}
 func processPGID(pid int) int      { return pid }
 func isProcessGroupAlive(pid, _ int) bool {

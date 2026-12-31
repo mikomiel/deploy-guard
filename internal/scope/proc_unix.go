@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+const pgSupported = true
+
 func configureProcGroup(c *exec.Cmd) { c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
 func processPGID(pid int) int {
 	if g, e := syscall.Getpgid(pid); e == nil && g > 0 {
@@ -31,12 +33,12 @@ func pstat(p int) (st, pg string, ok bool) {
 	return "", "", false
 }
 func isProcessGroupAlive(pid, pgid int) bool {
-	if runtime.GOOS == "linux" && pid > 0 {
-		if st, _, ok := pstat(pid); ok && (st == "Z" || st == "X") {
+	if runtime.GOOS == "linux" && pgid > 0 {
+		if st, _, ok := pstat(pid); !ok || st == "Z" || st == "X" {
 			ents, e := os.ReadDir("/proc")
 			want := strconv.Itoa(pgid)
 			for _, ent := range ents {
-				if p, er := strconv.Atoi(ent.Name()); pgid > 0 && e == nil && er == nil && p > 0 {
+				if p, er := strconv.Atoi(ent.Name()); e == nil && er == nil && p > 0 {
 					if s, g, ok := pstat(p); ok && s != "Z" && s != "X" && g == want {
 						return true
 					}

@@ -22,6 +22,11 @@ func TestScopeHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_SCOPE_HELPER") != "1" {
 		return
 	}
+	if os.Getenv("SCOPE_HELPER_MODE") == "gc-child" {
+		time.Sleep(250 * time.Millisecond)
+		_ = os.WriteFile(os.Getenv("SCOPE_MARKER_FILE"), []byte("done"), 0o600)
+		os.Exit(0)
+	}
 	v := driver.Verb(os.Args[len(os.Args)-1])
 	raw, _ := io.ReadAll(os.Stdin)
 	req, e := driver.DecodeRequest(raw)
@@ -41,6 +46,13 @@ func TestScopeHelperProcess(t *testing.T) {
 		signal.Notify(make(chan os.Signal, 2), syscall.SIGTERM)
 		_, _ = os.Stderr.WriteString("nt\n")
 		time.Sleep(15 * time.Second)
+	case "grandchild":
+		exe, _ := os.Executable()
+		ch := exec.Command(exe, "-test.run=^TestScopeHelperProcess$", "run")
+		ch.Env = []string{"PATH=" + os.Getenv("PATH"), "GO_WANT_SCOPE_HELPER=1", "SCOPE_HELPER_MODE=gc-child", "SCOPE_MARKER_FILE=" + os.Getenv("SCOPE_MARKER_FILE")}
+		if e := ch.Start(); e != nil {
+			os.Exit(92)
+		}
 	case "bad":
 		c = 1
 	case "big":
@@ -60,7 +72,11 @@ func chk(t *testing.T, ok bool, m string) {
 }
 func hs(m string, max int, g time.Duration) ExecSpec {
 	exe, _ := os.Executable()
-	return ExecSpec{Command: exe, Args: []string{"-test.run=^TestScopeHelperProcess$"}, Env: append(os.Environ(), "GO_WANT_SCOPE_HELPER=1", "SCOPE_HELPER_MODE="+m), MaxOutputBytes: max, TeardownGrace: g}
+	env := []string{"PATH=" + os.Getenv("PATH"), "GO_WANT_SCOPE_HELPER=1", "SCOPE_HELPER_MODE=" + m}
+	if td := os.Getenv("TMPDIR"); td != "" && !strings.ContainsAny(td, "\x00\r\n") {
+		env = append(env, "TMPDIR="+td)
+	}
+	return ExecSpec{Command: exe, Args: []string{"-test.run=^TestScopeHelperProcess$"}, Env: env, MaxOutputBytes: max, TeardownGrace: g}
 }
 func mgr(t *testing.T, d string) *Manager {
 	m, e := NewManager(Config{StateDir: d, PollInterval: 20 * time.Millisecond})
@@ -124,6 +140,14 @@ func TestProcessGroupLifecycle(t *testing.T) {
 	chk(t, errors.Is(e, driver.ErrResponseContradiction), "bad")
 	r, e = goRun(t, m, "big", hs("big", 128, 0)).Wait(ctx)
 	chk(t, errors.Is(e, ErrOutputTooLarge) && r.StdoutTruncated, "big")
+
+	mk := filepath.Join(dir, "gc-marker")
+	gcs := hs("grandchild", 0, 0)
+	gcs.Env = append(gcs.Env, "SCOPE_MARKER_FILE="+mk)
+	r, e = goRun(t, m, "gc", gcs).Wait(ctx)
+	mb, me := os.ReadFile(mk)
+	lv, le := m.ListLive(ctx)
+	chk(t, e == nil && r.ExitCode == 0 && me == nil && string(mb) == "done" && le == nil && !lv["gc"], "grandchild")
 }
 
 func TestSystemdUnavailable(t *testing.T) {
@@ -136,6 +160,21 @@ func TestSystemdUnavailable(t *testing.T) {
 	_, e1 := m.ListLive(ctx)
 	_, _, e2 := m.Reattach(ctx, "s1")
 	chk(t, errors.Is(e1, ErrBackendUnavailable) && errors.Is(e2, ErrBackendUnavailable) && errors.Is(m.Stop(ctx, "s1"), ErrBackendUnavailable), "systemd")
+
+	pdir := t.TempDir()
+	pm := mgr(t, pdir)
+	_ = os.MkdirAll(filepath.Join(pdir, "scopes", "p1"), 0o700)
+	chk(t, writeJ(pm.sf("p1", "meta.json"), ScopeMeta{RequestID: "p1", Backend: BackendProcessGroup, Pending: true}) == nil, "p1 meta")
+	_, e1 = pm.ListLive(ctx)
+	_, _, e2 = pm.Reattach(ctx, "p1")
+	chk(t, errors.Is(e1, ErrScopeNotLive) && errors.Is(e2, ErrScopeNotLive) && errors.Is(pm.Stop(ctx, "p1"), ErrScopeNotLive), "pending")
+
+	mdir := t.TempDir()
+	mm := mgr(t, mdir)
+	_ = os.MkdirAll(filepath.Join(mdir, "scopes", "m1"), 0o700)
+	_, e1 = mm.ListLive(ctx)
+	_, _, e2 = mm.Reattach(ctx, "m1")
+	chk(t, errors.Is(e1, ErrScopeNotLive) && errors.Is(e2, ErrScopeNotFound) && errors.Is(mm.Stop(ctx, "m1"), ErrScopeNotFound), "missing meta")
 }
 
 func TestValidation(t *testing.T) {
@@ -151,6 +190,10 @@ func TestValidation(t *testing.T) {
 	for _, s := range []ExecSpec{{Command: "d"}, {Command: "/usr/bin/true\n"}, {Command: "/usr/bin/true", Dir: "r"}, {Command: "/usr/bin/true", Dir: "/tmp\r"}, {Command: "/usr/bin/true", Env: []string{"A=1\n2"}}, {Command: "/usr/bin/true", Limits: Limits{MemoryMax: "0M"}}, {Command: "/usr/bin/true", Limits: Limits{MemoryHigh: "10X"}}, {Command: "/usr/bin/true", Limits: Limits{ProtectSystem: "ro"}}} {
 		_, e = m.Start(ctx, "rv", s, driver.Request{RequestID: "rv", Operation: "d"})
 		chk(t, errors.Is(e, ErrInvalidConfig), "spec")
+	}
+	for _, l := range []Limits{{MemoryMax: "512M"}, {MemoryHigh: "256M"}, {ProtectSystem: "true"}} {
+		_, e = m.Start(ctx, "lim", ExecSpec{Command: "/usr/bin/true", Limits: l}, driver.Request{RequestID: "lim", Operation: "d"})
+		chk(t, errors.Is(e, ErrBackendUnavailable), "limits")
 	}
 	_, e = m.Start(ctx, "retry", ExecSpec{Command: "/nonexistent/deploy-guard-driver"}, driver.Request{RequestID: "retry", Operation: "d"})
 	chk(t, e != nil && !errors.Is(e, ErrScopeExists), "missing")

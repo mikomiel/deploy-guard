@@ -78,6 +78,7 @@ type Config struct {
 type ScopeMeta struct {
 	RequestID       string    `json:"request_id"`
 	Backend         Backend   `json:"backend"`
+	Pending         bool      `json:"pending,omitzero"`
 	UnitName        string    `json:"unit_name,omitzero"`
 	PID             int       `json:"pid,omitzero"`
 	PGID            int       `json:"pgid,omitzero"`
@@ -168,7 +169,7 @@ func NewManager(c Config) (*Manager, error) {
 	if !filepath.IsAbs(c.StateDir) || !pfxRe.MatchString(c.UnitPrefix) || strings.Contains(c.UnitPrefix, "..") || (c.Backend != "" && c.Backend != BackendAuto && c.Backend != BackendProcessGroup && c.Backend != BackendSystemd) {
 		return nil, ErrInvalidConfig
 	}
-	if c.Backend == BackendSystemd {
+	if c.Backend == BackendSystemd || !pgSupported {
 		return nil, ErrBackendUnavailable
 	}
 	return &Manager{dir: c.StateDir, prefix: c.UnitPrefix, poll: c.PollInterval, stopping: map[string]bool{}}, nil
@@ -188,6 +189,9 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 	ctl := func(v string) bool { return strings.ContainsAny(v, "\x00\r\n") }
 	if !filepath.IsAbs(s.Command) || ctl(s.Command) || (s.Dir != "" && (!filepath.IsAbs(s.Dir) || ctl(s.Dir))) || slices.ContainsFunc(s.Env, ctl) || s.Limits.Validate() != nil {
 		return nil, ErrInvalidConfig
+	}
+	if s.Limits != (Limits{}) {
+		return nil, ErrBackendUnavailable
 	}
 	if s.MaxOutputBytes <= 0 {
 		s.MaxOutputBytes = driver.MaxMessageBytes
@@ -238,6 +242,10 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 		}
 		defer out[i].Close()
 	}
+	meta := ScopeMeta{RequestID: id, Backend: BackendProcessGroup, Pending: true, StartedAt: time.Now().UTC(), Command: s.Command, DriverVerb: string(req.Verb), MaxOutputBytes: s.MaxOutputBytes, MaxStderrBytes: s.MaxStderrBytes, TeardownGraceNs: int64(s.TeardownGrace)}
+	if e = writeJ(m.sf(id, "meta.json"), meta); e != nil {
+		return nil, e
+	}
 	cmd := exec.Command(s.Command, append(slices.Clone(s.Args), string(req.Verb))...)
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = s.Dir, slices.Clone(s.Env), inf, out[0], out[1]
 	configureProcGroup(cmd)
@@ -245,7 +253,7 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 		return nil, e
 	}
 	started = true
-	meta := ScopeMeta{RequestID: id, Backend: BackendProcessGroup, PID: cmd.Process.Pid, PGID: processPGID(cmd.Process.Pid), StartedAt: time.Now().UTC(), Command: s.Command, DriverVerb: string(req.Verb), MaxOutputBytes: s.MaxOutputBytes, MaxStderrBytes: s.MaxStderrBytes, TeardownGraceNs: int64(s.TeardownGrace)}
+	meta.Pending, meta.PID, meta.PGID = false, cmd.Process.Pid, processPGID(cmd.Process.Pid)
 	if e = writeJ(m.sf(id, "meta.json"), meta); e != nil {
 		_ = terminateProcessGroup(meta.PID, meta.PGID, s.TeardownGrace, m.poll)
 		return nil, e
@@ -260,12 +268,18 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 				code = ee.ExitCode()
 			}
 		}
+		for isProcessGroupAlive(meta.PID, meta.PGID) {
+			time.Sleep(m.poll)
+		}
 		_, _ = m.finalize(meta, code, false)
 	}()
 	return &Handle{mgr: m, meta: meta, done: done}, nil
 }
 
 func (m *Manager) ListLive(_ context.Context) (map[string]bool, error) {
+	if !pgSupported {
+		return nil, ErrBackendUnavailable
+	}
 	live := map[string]bool{}
 	ents, e := os.ReadDir(filepath.Join(m.dir, "scopes"))
 	if errors.Is(e, os.ErrNotExist) {
@@ -289,10 +303,13 @@ func (m *Manager) ListLive(_ context.Context) (map[string]bool, error) {
 		if e != nil {
 			return nil, e
 		}
-		if ok && meta.Backend == BackendSystemd {
+		if !ok || meta.Pending {
+			return nil, fmt.Errorf("%w: incomplete scope %s", ErrScopeNotLive, id)
+		}
+		if meta.Backend == BackendSystemd {
 			return nil, ErrBackendUnavailable
 		}
-		if ok && isProcessGroupAlive(meta.PID, meta.PGID) {
+		if isProcessGroupAlive(meta.PID, meta.PGID) {
 			live[id] = true
 		}
 	}
@@ -394,10 +411,26 @@ func (m *Manager) finalize(meta ScopeMeta, code int, stopped bool) (RunResult, e
 			r.Error = ee.Error()
 		}
 	}
-	return r, errOr(writeJ(m.sf(meta.RequestID, "result.json"), r), r)
+	rp := m.sf(meta.RequestID, "result.json")
+	ok, e := writeJExclusive(rp, r)
+	if e != nil {
+		return r, e
+	}
+	if !ok {
+		if ex, found, re := readJ[RunResult](rp); re != nil {
+			return r, re
+		} else if found {
+			return ex, resErr(ex)
+		}
+		return r, ErrScopeNotFound
+	}
+	return r, resErr(r)
 }
 
 func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
+	if !pgSupported {
+		return ScopeMeta{}, ErrBackendUnavailable
+	}
 	if e := validID(id); e != nil {
 		return ScopeMeta{}, e
 	}
@@ -407,6 +440,9 @@ func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
 	}
 	if e == nil && meta.Backend == BackendSystemd {
 		return meta, ErrBackendUnavailable
+	}
+	if e == nil && meta.Pending {
+		return meta, fmt.Errorf("%w: pending scope %s", ErrScopeNotLive, id)
 	}
 	return meta, e
 }
@@ -478,6 +514,36 @@ func writeJ(p string, v any) error {
 		return e
 	}
 	return writeAtomic(p, b)
+}
+func writeJExclusive(p string, v any) (bool, error) {
+	b, e := j2.Marshal(v, j2.Deterministic(true))
+	if e != nil {
+		return false, e
+	}
+	f, e := os.CreateTemp(filepath.Dir(p), ".tmp-*")
+	if e != nil {
+		return false, e
+	}
+	tmp := f.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	if e = f.Chmod(0o600); e == nil {
+		_, e = f.Write(b)
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	if c := f.Close(); e == nil {
+		e = c
+	}
+	if e != nil {
+		return false, e
+	}
+	if e = os.Link(tmp, p); errors.Is(e, os.ErrExist) {
+		return false, nil
+	} else if e != nil {
+		return false, e
+	}
+	return true, nil
 }
 func writeAtomic(p string, b []byte) error {
 	f, e := os.CreateTemp(filepath.Dir(p), ".tmp-*")
