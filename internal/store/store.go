@@ -117,7 +117,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 	}
 	resJSON := string(resBytes)
 	now := normalizeNow(in.Now)
-	nowStr := now.Format(time.RFC3339Nano)
+	nowStr := now.Format(fixedTimeLayout)
 	notBefore := normalizeOptionalTime(in.NotBefore)
 	notBeforeStr := formatOptionalTime(notBefore)
 
@@ -284,7 +284,7 @@ func (s *Store) ListQueue(ctx context.Context) (out []Request, err error) {
 // Approve transitions a waiting_approval request to queued.
 func (s *Store) Approve(ctx context.Context, requestID string, now time.Time) (Request, error) {
 	normNow := normalizeNow(now)
-	nowStr := normNow.Format(time.RFC3339Nano)
+	nowStr := normNow.Format(fixedTimeLayout)
 	var req Request
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var getErr error
@@ -327,7 +327,7 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 		return CancelResult{}, err
 	}
 	normNow := normalizeNow(now)
-	nowStr := normNow.Format(time.RFC3339Nano)
+	nowStr := normNow.Format(fixedTimeLayout)
 
 	var res CancelResult
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
@@ -420,7 +420,7 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 	if err := requireNonEmptyTrimmed("reason", reason); err != nil {
 		return err
 	}
-	nowStr := normalizeNow(now).Format(time.RFC3339Nano)
+	nowStr := normalizeNow(now).Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(
 			ctx,
@@ -659,5 +659,5 @@ func formatOptionalTime(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(fixedTimeLayout)
 }

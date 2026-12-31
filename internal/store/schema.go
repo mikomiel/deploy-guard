@@ -24,9 +24,13 @@ const (
 	dialectPostgres
 )
 
-// pgAdvisoryLockKey is ASCII "dg_store" (0x64675f73746f7265), used to serialize
-// write transactions across PostgreSQL connections and processes.
-const pgAdvisoryLockKey int64 = 7234821922526358117
+// pgAdvisoryLockKey is ASCII "dg_store", used to serialize write transactions
+// across PostgreSQL connections and processes.
+const pgAdvisoryLockKey int64 = 0x64675f73746f7265
+
+// fixedTimeLayout preserves nanosecond precision with fixed width so UTC text
+// columns sort chronologically under byte-wise collation.
+const fixedTimeLayout = "2006-01-02T15:04:05.000000000Z"
 
 var schemaStatements = []string{
 	`CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -153,7 +157,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) initSchema(ctx context.Context) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		for _, stmt := range schemaStatements {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {

@@ -311,6 +311,27 @@ func runStoreSuite(t *testing.T, open func(*testing.T) *store.Store, testReopen 
 		t.Fatalf("expected non-nil empty failed deploys, got %#v err=%v", afterClear, err)
 	}
 
+	// Same-second sub-second ordering under byte-wise collation.
+	for _, item := range []struct {
+		ref string
+		at  time.Time
+	}{
+		{"ref-550ms", t0.Add(550 * time.Millisecond)},
+		{"ref-whole", t0},
+		{"ref-500ms", t0.Add(500 * time.Millisecond)},
+	} {
+		if err := s.RecordFailedDeploy(ctx, "svc-subsec", item.ref, "failed", "", item.at); err != nil {
+			t.Fatalf("RecordFailedDeploy(%s): %v", item.ref, err)
+		}
+	}
+	subFDs, err := s.ListFailedDeploys(ctx, "svc-subsec")
+	if err != nil || len(subFDs) != 3 {
+		t.Fatalf("ListFailedDeploys(svc-subsec): got %+v err=%v", subFDs, err)
+	}
+	if subFDs[0].Ref != "ref-whole" || subFDs[1].Ref != "ref-500ms" || subFDs[2].Ref != "ref-550ms" {
+		t.Fatalf("same-second order mismatch: got %+v", subFDs)
+	}
+
 	// 7. Validation errors.
 	if _, err := s.Enqueue(ctx, store.EnqueueInput{}); !errors.Is(err, store.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest, got %v", err)
