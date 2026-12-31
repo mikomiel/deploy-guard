@@ -45,6 +45,7 @@ type fakeSystemdRunner struct {
 	runHook func(ctx context.Context, unit string, args []string) error
 	showErr error
 	listErr error
+	listOut string
 	stopErr error
 }
 
@@ -274,6 +275,9 @@ func (f *fakeSystemdRunner) handleListUnits(ctx context.Context, args []string) 
 	defer f.mu.Unlock()
 	if f.listErr != nil {
 		return nil, []byte("list failed"), f.listErr
+	}
+	if f.listOut != "" {
+		return []byte(f.listOut), nil, nil
 	}
 	var b strings.Builder
 	for _, u := range f.units {
@@ -656,6 +660,17 @@ func TestSystemdBackend(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if live, err := m.ListLive(ctx); err != nil || !live[id] {
+			t.Fatalf("ListLive=(%v, %v), want %s live", live, err, id)
+		}
+		if rh, live, err := m.Reattach(ctx, id); err != nil || !live || rh == nil {
+			t.Fatalf("Reattach=(%v, %t, %v), want live handle", rh, live, err)
+		}
+		fake.showErr = errors.New("bus unavailable")
+		if _, _, err := m.Reattach(ctx, id); err == nil {
+			t.Fatal("expected Reattach error when show fails on unproven result")
+		}
+		fake.showErr = nil
 		if err := m.Stop(ctx, id); !errors.Is(err, ErrTeardownFailed) {
 			t.Fatalf("Stop=%v, want ErrTeardownFailed", err)
 		}
@@ -716,6 +731,21 @@ func TestSystemdBackend(t *testing.T) {
 		if _, _, err := m.Reattach(ctx, id); err == nil {
 			t.Fatal("expected Reattach error on unknown ActiveState")
 		}
+
+		fake.listOut = unit + " loaded mystery running deploy-guard scope " + unit + "\n"
+		if _, err := m.ListLive(ctx); err == nil {
+			t.Fatal("expected ListLive error on unknown ActiveState")
+		}
+		fake.listOut = ""
+		var sawFull bool
+		for _, c := range fake.snapshotCalls() {
+			if filepath.Base(c.name) == "systemctl" && slices.Contains(c.args, "list-units") && slices.Contains(c.args, "--full") {
+				sawFull = true
+			}
+		}
+		if !sawFull {
+			t.Fatal("expected systemctl list-units to pass --full")
+		}
 	})
 
 	t.Run("mixed-backend-state-dir", func(t *testing.T) {
@@ -762,12 +792,26 @@ func TestSystemdBackend(t *testing.T) {
 		if err := mPG.Stop(ctx, sysID); !errors.Is(err, ErrBackendUnavailable) {
 			t.Fatalf("mPG.Stop(systemd)=%v, want ErrBackendUnavailable", err)
 		}
-		// Remove result.json so ListLive exercises the !hasRes meta.Backend check.
+		if _, err := mPG.ListLive(ctx); !errors.Is(err, ErrBackendUnavailable) {
+			t.Fatalf("mPG.ListLive(systemd proven)=%v, want ErrBackendUnavailable", err)
+		}
+		// Unproven result on a systemd scope must also fail closed on a process-group manager.
+		if err := writeJ(filepath.Join(mSys.scopeDir(sysID), resultFile), RunResult{
+			RequestID: sysID, CompletedAt: time.Now().UTC(), ExitCode: -1,
+			ExitState: ExitUnproven, StdoutPath: filepath.Join(mSys.scopeDir(sysID), stdoutFile),
+			StderrPath: filepath.Join(mSys.scopeDir(sysID), stderrFile), Error: ErrTeardownFailed.Error(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mPG.ListLive(ctx); !errors.Is(err, ErrBackendUnavailable) {
+			t.Fatalf("mPG.ListLive(systemd unproven)=%v, want ErrBackendUnavailable", err)
+		}
+		// Removing result.json also keeps the !hasRes meta.Backend check fail closed.
 		if err := os.Remove(filepath.Join(mSys.scopeDir(sysID), resultFile)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := mPG.ListLive(ctx); !errors.Is(err, ErrBackendUnavailable) {
-			t.Fatalf("mPG.ListLive(systemd)=%v, want ErrBackendUnavailable", err)
+			t.Fatalf("mPG.ListLive(systemd no result)=%v, want ErrBackendUnavailable", err)
 		}
 	})
 

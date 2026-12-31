@@ -512,14 +512,14 @@ func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
 				continue
 			}
 		}
+		if hasMeta && meta.Backend == BackendSystemd && m.backend != BackendSystemd {
+			return nil, ErrBackendUnavailable
+		}
 		if hasRes {
 			if m.backend == BackendSystemd && res.ExitState != ExitProven && liveUnits[id] {
 				out[id] = true
 			}
 			continue
-		}
-		if meta.Backend == BackendSystemd && m.backend != BackendSystemd {
-			return nil, ErrBackendUnavailable
 		}
 		if meta.Backend == BackendSystemd {
 			if liveUnits[id] {
@@ -817,13 +817,33 @@ func (m *Manager) stopOrphaned(ctx context.Context, id string, meta ScopeMeta) e
 	})
 }
 
+func (m *Manager) resultStatus(ctx context.Context, meta ScopeMeta, resP string) (scopeStatus, bool, error) {
+	r, ok, err := readJ[RunResult](resP)
+	if err != nil || !ok {
+		return statusDead, false, err
+	}
+	if meta.Backend == BackendSystemd && r.ExitState != ExitProven {
+		if m.backend != BackendSystemd {
+			return statusDead, true, ErrBackendUnavailable
+		}
+		live, lerr := m.systemdUnitLive(ctx, meta.UnitName)
+		if lerr != nil {
+			return statusDead, true, lerr
+		}
+		if live {
+			return statusLive, true, nil
+		}
+	}
+	return statusFinished, true, nil
+}
+
 func (m *Manager) scopeStatusOf(ctx context.Context, id string, meta ScopeMeta) (scopeStatus, error) {
 	dir := m.scopeDir(id)
 	resP := filepath.Join(dir, resultFile)
-	if _, ok, err := readJ[RunResult](resP); err != nil {
+	if st, done, err := m.resultStatus(ctx, meta, resP); err != nil {
 		return statusDead, err
-	} else if ok {
-		return statusFinished, nil
+	} else if done {
+		return st, nil
 	}
 	if held, _, err := isFileLocked(filepath.Join(dir, startupLockFile)); err != nil {
 		return statusDead, err
@@ -835,10 +855,10 @@ func (m *Manager) scopeStatusOf(ctx context.Context, id string, meta ScopeMeta) 
 	} else if held {
 		return statusLive, nil
 	}
-	if _, ok, err := readJ[RunResult](resP); err != nil {
+	if st, done, err := m.resultStatus(ctx, meta, resP); err != nil {
 		return statusDead, err
-	} else if ok {
-		return statusFinished, nil
+	} else if done {
+		return st, nil
 	}
 	if meta.Backend == BackendSystemd {
 		if m.backend != BackendSystemd {
@@ -861,10 +881,10 @@ func (m *Manager) scopeStatusOf(ctx context.Context, id string, meta ScopeMeta) 
 	} else if held {
 		return statusLive, nil
 	}
-	if _, ok, err := readJ[RunResult](resP); err != nil {
+	if st, done, err := m.resultStatus(ctx, meta, resP); err != nil {
 		return statusDead, err
-	} else if ok {
-		return statusFinished, nil
+	} else if done {
+		return st, nil
 	}
 	return statusDead, nil
 }

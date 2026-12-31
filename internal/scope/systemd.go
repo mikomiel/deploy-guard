@@ -323,6 +323,7 @@ func (m *Manager) systemdListLiveUnits(ctx context.Context) (map[string]bool, er
 		"list-units",
 		"--type=service",
 		"--state=activating,active,reloading,deactivating,maintenance",
+		"--full",
 		"--plain",
 		"--no-legend",
 		"--no-pager",
@@ -349,7 +350,10 @@ func (m *Manager) systemdListLiveUnits(ctx context.Context) (map[string]bool, er
 			return nil, fmt.Errorf("systemctl list-units: unexpected unit %q", unit)
 		}
 		id := strings.TrimSuffix(strings.TrimPrefix(unit, m.unitPrefix), ".service")
-		if validScopeID(id) && isLiveActiveState(fields[2]) {
+		if !isLiveActiveState(fields[2]) {
+			return nil, fmt.Errorf("systemctl list-units: unknown ActiveState %q for %s", fields[2], unit)
+		}
+		if validScopeID(id) {
 			live[id] = true
 		}
 	}
