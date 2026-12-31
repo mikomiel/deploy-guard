@@ -40,13 +40,14 @@ type ClaimResult struct {
 }
 
 type CompleteInput struct {
-	RequestID       string
-	State           contract.RequestState
-	Outcome         contract.Outcome
-	Reason          string
-	UnresolvedPlans []string
-	ViaReconcile    bool
-	Now             time.Time
+	RequestID          string
+	State              contract.RequestState
+	Outcome            contract.Outcome
+	Reason             string
+	UnresolvedPlans    []string
+	ViaReconcile       bool
+	RecordFailedDeploy bool
+	Now                time.Time
 }
 
 type walSummary struct {
@@ -238,20 +239,25 @@ func (s *Store) MarkStarted(ctx context.Context, id string, now time.Time) (Requ
 		if st.started {
 			return nil
 		}
-		_, err = s.wal.Append(ctx, wal.Event{Time: normalizeNow(now), Kind: wal.EventStart, RequestID: id})
+		ev := wal.Event{Time: normalizeNow(now), Kind: wal.EventStart, RequestID: id}
+		if req.DeployRef != "" {
+			ev.TargetKey = req.TargetKey
+			ev.DeployRef = req.DeployRef
+		}
+		_, err = s.wal.Append(ctx, ev)
 		return err
 	})
 	return req, err
 }
 
 type trans struct {
-	id, reason, sup  string
-	state            contract.RequestState
-	outcome          contract.Outcome
-	now              time.Time
-	kind             wal.EventKind
-	plans            []string
-	viaRec, dropLock bool
+	id, reason, sup                      string
+	state                                contract.RequestState
+	outcome                              contract.Outcome
+	now                                  time.Time
+	kind                                 wal.EventKind
+	plans                                []string
+	viaRec, dropLock, recordFailedDeploy bool
 }
 
 func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
@@ -285,8 +291,18 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 				return recErr("wal uncertain for %s", t.id)
 			}
 		}
+		latch := t.kind == wal.EventTerminal &&
+			t.recordFailedDeploy &&
+			req.Class == contract.ClassDeploy &&
+			req.DeployRef != "" &&
+			(t.state == contract.StateFailed || t.state == contract.StatePartial)
 		if t.kind != "" {
 			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
+			if latch {
+				ev.LatchFailedDeploy = true
+				ev.TargetKey = req.TargetKey
+				ev.DeployRef = req.DeployRef
+			}
 			if t.kind == wal.EventUncertain {
 				if err := s.queryTx(ctx, tx, "SELECT resource FROM reservations WHERE request_id=? ORDER BY resource ASC", []any{t.id}, func(r *sql.Rows) error {
 					var res string
@@ -327,6 +343,20 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 				return err
 			}
 		}
+		if latch {
+			fdReason := t.reason
+			if fdReason == "" {
+				fdReason = "deploy finished with state " + string(t.state)
+			}
+			if err := s.execTx(
+				ctx, tx,
+				`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
+				 VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`,
+				req.TargetKey, req.DeployRef, fdReason, t.id, ts,
+			); err != nil {
+				return fmt.Errorf("record failed deploy: %w", err)
+			}
+		}
 		req.State, req.Outcome, req.Reason, req.UpdatedAt = t.state, t.outcome, t.reason, now
 		return nil
 	})
@@ -348,7 +378,7 @@ func (s *Store) Complete(ctx context.Context, in CompleteInput) (Request, error)
 	if !validComplete(in.State, in.Outcome, len(p)) {
 		return Request{}, fmt.Errorf("%w: %s/%s (%d plans)", ErrInvalidRequest, in.State, in.Outcome, len(p))
 	}
-	return s.apply(ctx, trans{id: in.RequestID, reason: in.Reason, state: in.State, outcome: in.Outcome, now: in.Now, kind: wal.EventTerminal, plans: p, viaRec: in.ViaReconcile, dropLock: true})
+	return s.apply(ctx, trans{id: in.RequestID, reason: in.Reason, state: in.State, outcome: in.Outcome, now: in.Now, kind: wal.EventTerminal, plans: p, viaRec: in.ViaReconcile, dropLock: true, recordFailedDeploy: in.RecordFailedDeploy})
 }
 
 func (s *Store) Override(ctx context.Context, id, reason string, out contract.Outcome, now time.Time) (Request, error) {
