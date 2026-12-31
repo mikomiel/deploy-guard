@@ -1,0 +1,447 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/wal"
+)
+
+var (
+	ErrWALRequired       = errors.New("wal log is required")
+	ErrReconcileRequired = errors.New("wal is ahead of database; reconcile first")
+)
+
+type Reservation struct {
+	Resource   string
+	RequestID  string
+	AcquiredAt time.Time
+}
+
+type Contention struct {
+	Code                 contract.ContentionCode
+	RequestID            string
+	ConflictingResources []string
+	HolderRequestIDs     []string
+}
+
+type ClaimResult struct {
+	Claimed    bool
+	Request    Request
+	Contention *Contention
+}
+
+type CompleteInput struct {
+	RequestID       string
+	State           contract.RequestState
+	Outcome         contract.Outcome
+	Reason          string
+	UnresolvedPlans []string
+	ViaReconcile    bool
+	Now             time.Time
+}
+
+type walSummary struct {
+	claimed, reserved, started, uncertain, terminal bool
+	resources                                       []string
+}
+
+func recErr(msg string, a ...any) error {
+	return fmt.Errorf("%w: %w: %s", ErrReconcileRequired, contract.ErrInvalidTransition, fmt.Sprintf(msg, a...))
+}
+
+func (s *Store) foldWAL() map[string]*walSummary {
+	out := map[string]*walSummary{}
+	for _, ev := range s.wal.Events() {
+		st := out[ev.RequestID]
+		if st == nil {
+			st = &walSummary{}
+			out[ev.RequestID] = st
+		}
+		switch ev.Kind {
+		case wal.EventClaim:
+			st.claimed = true
+		case wal.EventReserve:
+			st.reserved, st.resources = true, append(st.resources, ev.Resources...)
+		case wal.EventStart:
+			st.started = true
+		case wal.EventUncertain:
+			st.uncertain, st.resources = true, append(st.resources, ev.Resources...)
+		case wal.EventTerminal, wal.EventOverride:
+			st.terminal = true
+		}
+	}
+	for _, st := range out {
+		if len(st.resources) > 1 {
+			st.resources = sortedCompact(st.resources)
+		}
+	}
+	return out
+}
+
+func (s *Store) ensureNoWALActivity(id string) error {
+	// PlanReconciliation rejects any DB-terminal row with WAL activity lacking a WAL terminal (including a lone EventClaim).
+	if s.wal != nil && s.foldWAL()[id] != nil {
+		return recErr("wal activity for %s", id)
+	}
+	return nil
+}
+
+func checkWALReadyForClaimTx(fold map[string]*walSummary, queued map[string]bool, active map[string]contract.RequestState, res map[string]string, locks map[string]int) error {
+	for _, id := range slices.Sorted(maps.Keys(fold)) {
+		st := fold[id]
+		if st.terminal {
+			if queued[id] || active[id] != "" || locks[id] > 0 {
+				return recErr("terminal ahead for %s", id)
+			}
+			continue
+		}
+		if !st.reserved && !st.started && !st.uncertain {
+			continue
+		}
+		if active[id] == "" || (st.uncertain && active[id] != contract.StateUncertain) {
+			return recErr("active/uncertain ahead for %s (%s)", id, active[id])
+		}
+		for _, r := range st.resources {
+			if res[r] != id {
+				return recErr("missing reservation %s for %s", r, id)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, error) {
+	if s.wal == nil {
+		return ClaimResult{}, ErrWALRequired
+	}
+	now = normalizeNow(now)
+	ts := now.Format(fixedTimeLayout)
+	var out ClaimResult
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var cands []Request
+		queued, res, locks, active := map[string]bool{}, map[string]string{}, map[string]int{}, map[string]contract.RequestState{}
+		if e := s.queryTx(ctx, tx, "SELECT "+requestColumns+" FROM requests WHERE state=? ORDER BY priority ASC, created_seq ASC", []any{string(contract.StateQueued)}, func(r *sql.Rows) error {
+			req, e := scanRequest(r.Scan)
+			if e == nil {
+				cands, queued[req.ID] = append(cands, req), true
+			}
+			return e
+		}); e != nil {
+			return e
+		}
+		if e := s.loadPairs(ctx, tx, "SELECT resource, request_id FROM reservations", nil, func(k, v string) { res[k], locks[v] = v, locks[v]+1 }); e != nil {
+			return e
+		}
+		if e := s.loadPairs(ctx, tx, "SELECT id, state FROM requests WHERE state IN (?, ?)", []any{string(contract.StateRunning), string(contract.StateUncertain)}, func(k, v string) { active[k] = contract.RequestState(v) }); e != nil {
+			return e
+		}
+		fold := s.foldWAL()
+		if e := checkWALReadyForClaimTx(fold, queued, active, res, locks); e != nil {
+			return e
+		}
+		ready := func(c Request) bool { return c.NotBefore.IsZero() || !c.NotBefore.After(now) }
+		dep := map[string][]string{}
+		for _, c := range cands {
+			if c.Class == contract.ClassDeploy && ready(c) {
+				for _, r := range c.Resources {
+					dep[r] = append(dep[r], c.ID)
+				}
+			}
+		}
+		var first *Contention
+		for _, c := range cands {
+			if !ready(c) {
+				continue
+			}
+			var cf, hd []string
+			for _, r := range c.Resources {
+				if h, ok := res[r]; ok {
+					cf, hd = append(cf, r), append(hd, h)
+				}
+				if c.Class == contract.ClassCheck && len(dep[r]) > 0 {
+					cf, hd = append(cf, r), append(hd, dep[r]...)
+				}
+			}
+			if len(cf) > 0 {
+				if first == nil {
+					first = &Contention{Code: contract.ContentionBusyRetryable, RequestID: c.ID, ConflictingResources: sortedCompact(cf), HolderRequestIDs: sortedCompact(hd)}
+				}
+				continue
+			}
+			if st := fold[c.ID]; st == nil || !st.claimed {
+				if _, e := s.wal.Append(ctx, wal.Event{Time: now, Kind: wal.EventClaim, RequestID: c.ID}); e != nil {
+					return e
+				}
+			}
+			if _, e := s.wal.Append(ctx, wal.Event{Time: now, Kind: wal.EventReserve, RequestID: c.ID, Resources: c.Resources}); e != nil {
+				return e
+			}
+			for _, r := range c.Resources {
+				if e := s.execTx(ctx, tx, "INSERT INTO reservations (resource, request_id, acquired_at) VALUES (?, ?, ?)", r, c.ID, ts); e != nil {
+					return e
+				}
+			}
+			if e := s.execTx(ctx, tx, "UPDATE requests SET state=?, updated_at=? WHERE id=?", string(contract.StateRunning), ts, c.ID); e != nil {
+				return e
+			}
+			c.State, c.UpdatedAt = contract.StateRunning, now
+			out = ClaimResult{Claimed: true, Request: c}
+			return nil
+		}
+		out = ClaimResult{Contention: first}
+		return nil
+	})
+	return out, err
+}
+
+func (s *Store) MarkStarted(ctx context.Context, id string, now time.Time) (Request, error) {
+	if err := requireNonEmptyTrimmed("request_id", id); err != nil {
+		return Request{}, err
+	}
+	if s.wal == nil {
+		return Request{}, ErrWALRequired
+	}
+	var req Request
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if req, err = s.getRequestTx(ctx, tx, id); err != nil {
+			return err
+		}
+		if req.State != contract.StateRunning {
+			return fmt.Errorf("%w: start %s in %s", contract.ErrInvalidTransition, id, req.State)
+		}
+		st := s.foldWAL()[id]
+		if st == nil || !st.claimed {
+			return recErr("missing claim for %s", id)
+		}
+		if st.uncertain || st.terminal {
+			return recErr("wal ahead for %s", id)
+		}
+		if st.started {
+			return nil
+		}
+		_, err = s.wal.Append(ctx, wal.Event{Time: normalizeNow(now), Kind: wal.EventStart, RequestID: id})
+		return err
+	})
+	return req, err
+}
+
+type trans struct {
+	id, reason, sup  string
+	state            contract.RequestState
+	outcome          contract.Outcome
+	now              time.Time
+	kind             wal.EventKind
+	plans            []string
+	viaRec, dropLock bool
+}
+
+func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
+	if err := requireNonEmptyTrimmed("request_id", t.id); err != nil {
+		return Request{}, err
+	}
+	if strings.TrimSpace(t.reason) != t.reason {
+		return Request{}, fmt.Errorf("%w: reason has surrounding whitespace", ErrInvalidRequest)
+	}
+	if t.kind != "" && s.wal == nil {
+		return Request{}, ErrWALRequired
+	}
+	now := normalizeNow(t.now)
+	ts := now.Format(fixedTimeLayout)
+	var req Request
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if req, err = s.getRequestTx(ctx, tx, t.id); err != nil {
+			return err
+		}
+		via := t.viaRec || (t.kind == wal.EventOverride && req.State == contract.StateUncertain)
+		if err := contract.ValidateTransition(req.State, t.state, contract.TransitionOptions{ViaReconcile: via}); err != nil {
+			return err
+		}
+		if s.wal != nil {
+			st := s.foldWAL()[t.id]
+			if (t.kind == "" && st != nil) || (st != nil && (st.terminal || (t.kind == wal.EventUncertain && st.uncertain))) {
+				return recErr("wal ahead for %s", t.id)
+			}
+		}
+		if t.kind != "" {
+			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
+			if t.kind == wal.EventUncertain {
+				if err := s.queryTx(ctx, tx, "SELECT resource FROM reservations WHERE request_id=? ORDER BY resource ASC", []any{t.id}, func(r *sql.Rows) error {
+					var res string
+					if err := r.Scan(&res); err != nil {
+						return err
+					}
+					ev.Resources = append(ev.Resources, res)
+					return nil
+				}); err != nil {
+					return err
+				}
+				if len(ev.Resources) == 0 {
+					ev.Resources = slices.Clone(req.Resources)
+				}
+			} else if t.kind == wal.EventOverride {
+				ev.UnresolvedPlans = req.UnresolvedPlans
+			}
+			if _, err := s.wal.Append(ctx, ev); err != nil {
+				return err
+			}
+		}
+		q, a := "UPDATE requests SET state=?, outcome=?, reason=?, superseded_by=?, updated_at=? WHERE id=?", []any{string(t.state), string(t.outcome), t.reason, req.SupersededBy, ts, t.id}
+		if t.sup != "" {
+			a[3], req.SupersededBy = t.sup, t.sup
+		}
+		if t.plans != nil {
+			b, e := jsonv2.Marshal(t.plans, jsonv2.Deterministic(true))
+			if e != nil {
+				return e
+			}
+			q, a[3], req.UnresolvedPlans = "UPDATE requests SET state=?, outcome=?, reason=?, unresolved_plans_json=?, updated_at=? WHERE id=?", string(b), t.plans
+		}
+		if err = s.execTx(ctx, tx, q, a...); err != nil {
+			return err
+		}
+		if t.dropLock {
+			if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id=?", t.id); err != nil {
+				return err
+			}
+		}
+		req.State, req.Outcome, req.Reason, req.UpdatedAt = t.state, t.outcome, t.reason, now
+		return nil
+	})
+	return req, err
+}
+
+func (s *Store) MarkUncertain(ctx context.Context, id, reason string, now time.Time) (Request, error) {
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateUncertain, outcome: contract.OutcomeUncertain, now: now, kind: wal.EventUncertain})
+}
+
+func (s *Store) Complete(ctx context.Context, in CompleteInput) (Request, error) {
+	if s.wal == nil {
+		return Request{}, ErrWALRequired
+	}
+	p, err := canonicalPlans(in.UnresolvedPlans)
+	if err != nil {
+		return Request{}, err
+	}
+	if !validComplete(in.State, in.Outcome, len(p)) {
+		return Request{}, fmt.Errorf("%w: %s/%s (%d plans)", ErrInvalidRequest, in.State, in.Outcome, len(p))
+	}
+	return s.apply(ctx, trans{id: in.RequestID, reason: in.Reason, state: in.State, outcome: in.Outcome, now: in.Now, kind: wal.EventTerminal, plans: p, viaRec: in.ViaReconcile, dropLock: true})
+}
+
+func (s *Store) Override(ctx context.Context, id, reason string, out contract.Outcome, now time.Time) (Request, error) {
+	if err := requireNonEmptyTrimmed("reason", reason); err != nil {
+		return Request{}, err
+	}
+	if out != contract.OutcomeCanceled && out != contract.OutcomeRefused {
+		return Request{}, fmt.Errorf("%w: invalid override outcome %q", ErrInvalidRequest, out)
+	}
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateFailed, outcome: out, now: now, kind: wal.EventOverride, dropLock: true})
+}
+
+func (s *Store) Supersede(ctx context.Context, id, by, reason string, now time.Time) (Request, error) {
+	if err := requireNonEmptyTrimmed("superseded_by", by); err != nil {
+		return Request{}, err
+	}
+	return s.apply(ctx, trans{id: id, sup: by, reason: reason, state: contract.StateSuperseded, outcome: contract.OutcomeCanceled, now: now})
+}
+
+func (s *Store) Refuse(ctx context.Context, id, reason string, now time.Time) (Request, error) {
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateRefused, outcome: contract.OutcomeRefused, now: now})
+}
+
+func (s *Store) Expire(ctx context.Context, id, reason string, now time.Time) (Request, error) {
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateExpired, outcome: contract.OutcomeCanceled, now: now})
+}
+
+func (s *Store) ListReservations(ctx context.Context) ([]Reservation, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT resource, request_id, acquired_at FROM reservations ORDER BY resource ASC")
+	out := make([]Reservation, 0)
+	return out, scanRows(rows, err, func(r *sql.Rows) error {
+		var x Reservation
+		var ts string
+		if err := r.Scan(&x.Resource, &x.RequestID, &ts); err != nil {
+			return err
+		}
+		p, err := time.Parse(time.RFC3339Nano, ts)
+		if err != nil {
+			return err
+		}
+		x.AcquiredAt = p.UTC()
+		out = append(out, x)
+		return nil
+	})
+}
+
+func (s *Store) loadPairs(ctx context.Context, tx *sql.Tx, q string, args []any, fn func(string, string)) error {
+	return s.queryTx(ctx, tx, q, args, func(r *sql.Rows) error {
+		var a, b string
+		e := r.Scan(&a, &b)
+		if e == nil {
+			fn(a, b)
+		}
+		return e
+	})
+}
+
+func (s *Store) queryTx(ctx context.Context, tx *sql.Tx, q string, args []any, fn func(*sql.Rows) error) error {
+	rows, err := tx.QueryContext(ctx, s.rebind(q), args...)
+	return scanRows(rows, err, fn)
+}
+
+func (s *Store) execTx(ctx context.Context, tx *sql.Tx, q string, args ...any) error {
+	_, err := tx.ExecContext(ctx, s.rebind(q), args...)
+	return err
+}
+
+func scanRows(rows *sql.Rows, qErr error, fn func(*sql.Rows) error) (err error) {
+	if qErr != nil {
+		return qErr
+	}
+	defer func() {
+		if c := rows.Close(); c != nil {
+			err = errors.Join(err, c)
+		}
+	}()
+	for rows.Next() {
+		if err = fn(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func sortedCompact(in []string) []string {
+	slices.Sort(in)
+	return slices.Clip(slices.Compact(in))
+}
+
+func canonicalPlans(in []string) ([]string, error) {
+	if len(in) == 0 {
+		return []string{}, nil
+	}
+	out := make([]string, len(in))
+	for i, p := range in {
+		if err := requireNonEmptyTrimmed("unresolved_plans", p); err != nil {
+			return nil, err
+		}
+		out[i] = p
+	}
+	return sortedCompact(out), nil
+}
+
+func validComplete(st contract.RequestState, out contract.Outcome, n int) bool {
+	return (st == contract.StateSucceeded && out == contract.OutcomeOK && n == 0) ||
+		(st == contract.StatePartial && (out == contract.OutcomeOK || out == contract.OutcomeCanceled) && n > 0) ||
+		(st == contract.StateFailed && (out == contract.OutcomeOK || out == contract.OutcomeCanceled || out == contract.OutcomeRefused || out == contract.OutcomeInvalidRequest))
+}

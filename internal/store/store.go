@@ -338,6 +338,9 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 		if req.State != contract.StateWaitingApproval && req.State != contract.StateQueued {
 			return fmt.Errorf("%w: request %s is in state %s", ErrCannotCancel, requestID, req.State)
 		}
+		if err := s.ensureNoWALActivity(requestID); err != nil {
+			return err
+		}
 
 		var canceled int
 		err := tx.QueryRowContext(
