@@ -201,7 +201,7 @@ func EvaluateSettle(p SettlePolicy, repos []RepoChange, now time.Time) (SettleRe
 		if head == "" {
 			return SettleResult{}, fmt.Errorf("%w: head %q", ErrInvalidInput, name)
 		}
-		if last := strings.TrimSpace(r.LastDeployedSHA); last == "" || head == last {
+		if last := strings.TrimSpace(r.LastDeployedSHA); last != "" && head == last {
 			continue
 		}
 		if r.OldestCommitAt.IsZero() || r.NewestCommitAt.IsZero() {
@@ -311,7 +311,10 @@ func SelectTargetCommit(p AncestorPolicy, in AncestorInput) (AncestorDecision, e
 	}
 	if in.Head.Running && in.Head.Verdict != contract.VerdictFail {
 		for _, c := range in.FirstParentAncestors[:min(p.MaxSearchDepth, len(in.FirstParentAncestors))] {
-			if c.SHA == in.Head.SHA || c.SHA == in.LastDeployedSHA || c.HeldFailed {
+			if in.LastDeployedSHA != "" && c.SHA == in.LastDeployedSHA {
+				break
+			}
+			if c.SHA == in.Head.SHA || c.HeldFailed {
 				continue
 			}
 			if c.Verdict == contract.VerdictPass && !c.Running {
