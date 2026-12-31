@@ -59,8 +59,12 @@ func recErr(msg string, a ...any) error {
 }
 
 func (s *Store) foldWAL() map[string]*walSummary {
+	return foldWALEvents(s.wal.Events())
+}
+
+func foldWALEvents(events []wal.Event) map[string]*walSummary {
 	out := map[string]*walSummary{}
-	for _, ev := range s.wal.Events() {
+	for _, ev := range events {
 		st := out[ev.RequestID]
 		if st == nil {
 			st = &walSummary{}
@@ -96,6 +100,11 @@ func (s *Store) ensureNoWALActivity(id string) error {
 }
 
 func checkWALReadyForClaimTx(fold map[string]*walSummary, queued map[string]bool, active map[string]contract.RequestState, res map[string]string, locks map[string]int) error {
+	for _, id := range slices.Sorted(maps.Keys(active)) {
+		if active[id] == contract.StateUncertain && locks[id] == 0 {
+			return recErr("uncertain request %s holds no reservations", id)
+		}
+	}
 	for _, id := range slices.Sorted(maps.Keys(fold)) {
 		st := fold[id]
 		if st.terminal {
