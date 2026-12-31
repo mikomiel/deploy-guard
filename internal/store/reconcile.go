@@ -52,13 +52,13 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			})
 		}
 
-		planned, err := wal.PlanReconciliation(s.wal.Events(), snapshots, liveScopes)
+		events := s.wal.Events()
+		fold := foldWALEvents(events)
+		planned, err := wal.PlanReconciliation(events, snapshots, liveScopes)
 		if err != nil {
 			return err
 		}
-		if planned == nil {
-			planned = []wal.ReconcileAction{}
-		}
+		applied := make([]wal.ReconcileAction, 0, len(planned))
 
 		// Pass 1: adopt terminal events and release unstarted claims first.
 		for _, act := range planned {
@@ -69,7 +69,15 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 					return fmt.Errorf("marshal unresolved plans for %s: %w", act.RequestID, err)
 				}
 				if !existing[act.RequestID] {
-					if err := s.insertReconciledTx(ctx, tx, act, "[]", plansJSON, ts); err != nil {
+					var synthRes []string
+					if st := fold[act.RequestID]; st != nil {
+						synthRes = st.resources
+					}
+					resJSON, err := marshalStringSlice(synthRes)
+					if err != nil {
+						return fmt.Errorf("marshal resources for %s: %w", act.RequestID, err)
+					}
+					if err := s.insertReconciledTx(ctx, tx, act, resJSON, plansJSON, ts); err != nil {
 						return err
 					}
 				} else if len(act.UnresolvedPlans) > 0 || act.TargetState == contract.StateSucceeded {
@@ -90,6 +98,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
 					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
 				}
+				applied = append(applied, act)
 			case wal.ActionReleaseUnstartedClaim:
 				if !existing[act.RequestID] {
 					continue
@@ -104,6 +113,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
 					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
 				}
+				applied = append(applied, act)
 			}
 		}
 
@@ -138,9 +148,10 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			if err := s.reconcileLocksTx(ctx, tx, act, ts); err != nil {
 				return err
 			}
+			applied = append(applied, act)
 		}
 
-		actions = planned
+		actions = applied
 		return nil
 	})
 	if err != nil {

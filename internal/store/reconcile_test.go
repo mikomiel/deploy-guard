@@ -168,8 +168,12 @@ func runReconcileSuite(t *testing.T, newH func(*testing.T, bool) recH) {
 		h.ev(wal.EventReserve, idLostRun, "", "", "host:lost")
 		h.ev(wal.EventStart, idLostRun, "", "")
 
-		// 7. Missing DB row + WAL terminal(failed, ok, unresolved=["p-lost"]) -> tombstone row.
+		// 7. Missing DB row + WAL claim/reserve/start/terminal -> tombstone row preserves canonical resources.
 		const idLostTerm = "req-lost-term"
+		h.evC(idLostTerm)
+		h.ev(wal.EventReserve, idLostTerm, "", "", "host:lost-b")
+		h.ev(wal.EventReserve, idLostTerm, "", "", "host:lost-a")
+		h.ev(wal.EventStart, idLostTerm, "", "")
 		h.append(wal.Event{Kind: wal.EventTerminal, RequestID: idLostTerm, State: tcSFl, Outcome: tcOK, Reason: "lost", UnresolvedPlans: []string{"p-lost"}})
 
 		// 8. Two-pass handoff: req-a sorts before req-z in PlanReconciliation output.
@@ -233,6 +237,9 @@ func runReconcileSuite(t *testing.T, newH func(*testing.T, bool) recH) {
 		check(idOv, tcSFl, tcCa, "aborted", []string{"keep-ov"})
 		check(idLostRun, tcSUn, tcUn, "", []string{})
 		check(idLostTerm, tcSFl, tcOK, "lost", []string{"p-lost"})
+		if r, err := h.s.Get(tcCtx, idLostTerm); err != nil || !slices.Equal(r.Resources, []string{"host:lost-a", "host:lost-b"}) {
+			h.Fatalf("idLostTerm resources = (%v, %v), want [host:lost-a host:lost-b]", r.Resources, err)
+		}
 		check("req-z", tcSOK, tcOK, "", []string{})
 		check("req-a", contract.StateRunning, "", "", []string{})
 		check("req-rel", contract.StateQueued, "", "", []string{})
@@ -313,16 +320,49 @@ func runReconcileSuite(t *testing.T, newH func(*testing.T, bool) recH) {
 			h.Fatalf("got (%v, %v), want (nil, ErrReservationConflict)", acts, err)
 		}
 		// Pass 1 mutation on idTerm and Pass 2 target idConflict must remain untouched.
-		if r, _ := h.s.Get(tcCtx, idTerm); r.State != contract.StateRunning {
-			h.Fatalf("idTerm rolled forward to %s", r.State)
+		if r, err := h.s.Get(tcCtx, idTerm); err != nil || r.State != contract.StateRunning {
+			h.Fatalf("idTerm = (%s, %v), want running", r.State, err)
 		}
-		if r, _ := h.s.Get(tcCtx, idConflict); r.State != contract.StateQueued {
-			h.Fatalf("idConflict rolled forward to %s", r.State)
+		if r, err := h.s.Get(tcCtx, idConflict); err != nil || r.State != contract.StateQueued {
+			h.Fatalf("idConflict = (%s, %v), want queued", r.State, err)
 		}
 		locks := h.lockMap()
 		if locks["host:shared"] != idHolder || locks["host:c"] != idTerm {
 			h.Fatalf("locks mutated: %v", locks)
 		}
+	})
+
+	t.Run("unknown_live_scope_and_lone_claim_missing_row", func(t *testing.T) {
+		h := newH(t, true)
+		// Missing DB row with lone EventClaim returns empty non-nil actions (no phantom release).
+		h.evC("req-lone")
+		acts, err := h.s.Reconcile(tcCtx, nil, tcT0)
+		if err != nil || acts == nil || len(acts) != 0 {
+			h.Fatalf("lone claim Reconcile = (%#v, %v), want empty non-nil", acts, err)
+		}
+		if _, err := h.s.Get(tcCtx, "req-lone"); !errors.Is(err, store.ErrNotFound) {
+			h.Fatalf("req-lone Get err = %v, want ErrNotFound", err)
+		}
+
+		// Unknown live scope persists uncertain with no locks and blocks ClaimNext globally.
+		idFree := h.q("free", tcChk, "host:free")
+		live := map[string]bool{"req-unknown": true}
+		acts, err = h.s.Reconcile(tcCtx, live, tcT0)
+		if err != nil || len(acts) != 1 || acts[0].Kind != wal.ActionMarkUncertain || acts[0].RequestID != "req-unknown" {
+			h.Fatalf("unknown live Reconcile = (%+v, %v)", acts, err)
+		}
+		if r, err := h.s.Get(tcCtx, "req-unknown"); err != nil || r.State != tcSUn || len(r.Resources) != 0 {
+			h.Fatalf("req-unknown = (%+v, %v), want uncertain with empty resources", r, err)
+		}
+		_, err = h.s.ClaimNext(tcCtx, tcT0)
+		h.is(err, tcRec, tcInv)
+		if again, err := h.s.Reconcile(tcCtx, live, tcT0); err != nil || again == nil || len(again) != 0 {
+			h.Fatalf("second unknown Reconcile = (%#v, %v), want empty non-nil", again, err)
+		}
+		if _, err := h.s.Override(tcCtx, "req-unknown", "cleared", tcCa, tcT0); err != nil {
+			h.Fatalf("Override(req-unknown): %v", err)
+		}
+		h.wc(idFree)
 	})
 
 	t.Run("fail_closed_terminal_db_without_wal_terminal", func(t *testing.T) {
