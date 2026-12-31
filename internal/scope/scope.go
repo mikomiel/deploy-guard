@@ -1,0 +1,504 @@
+// Package scope runs drivers in isolated scopes decoupled from the caller.
+package scope
+
+import (
+	"bytes"
+	"context"
+	j2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/driver"
+)
+
+const defPoll = 50 * time.Millisecond
+
+var (
+	ErrInvalidConfig      = errors.New("invalid scope config")
+	ErrInvalidRequestID   = errors.New("invalid request id")
+	ErrScopeExists        = errors.New("scope already exists")
+	ErrScopeNotFound      = errors.New("scope not found")
+	ErrScopeNotLive       = errors.New("scope not live")
+	ErrOutputTooLarge     = errors.New("scope output too large")
+	ErrTeardownFailed     = errors.New("scope teardown failed")
+	ErrBackendUnavailable = errors.New("scope backend unavailable")
+
+	idRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	pfxRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$`)
+	memRe = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
+)
+
+type Backend string
+
+const (
+	BackendAuto         Backend = "auto"
+	BackendSystemd      Backend = "systemd"
+	BackendProcessGroup Backend = "process_group"
+)
+
+type Limits struct{ MemoryHigh, MemoryMax, ProtectSystem string }
+
+func (l Limits) Validate() error {
+	for _, v := range [2]string{l.MemoryHigh, l.MemoryMax} {
+		if v != "" && v != "infinity" && !memRe.MatchString(v) {
+			return ErrInvalidConfig
+		}
+	}
+	if !slices.Contains([]string{"", "true", "full", "strict"}, l.ProtectSystem) {
+		return ErrInvalidConfig
+	}
+	return nil
+}
+
+type ExecSpec struct {
+	Command, Dir                   string
+	Args, Env                      []string
+	Limits                         Limits
+	MaxOutputBytes, MaxStderrBytes int
+	TeardownGrace                  time.Duration
+}
+
+type Config struct {
+	StateDir, UnitPrefix string
+	Backend              Backend
+	PollInterval         time.Duration
+}
+
+type ScopeMeta struct {
+	RequestID       string    `json:"request_id"`
+	Backend         Backend   `json:"backend"`
+	UnitName        string    `json:"unit_name,omitzero"`
+	PID             int       `json:"pid,omitzero"`
+	PGID            int       `json:"pgid,omitzero"`
+	StartedAt       time.Time `json:"started_at"`
+	Command         string    `json:"command"`
+	DriverVerb      string    `json:"driver_verb"`
+	MaxOutputBytes  int       `json:"max_output_bytes"`
+	MaxStderrBytes  int       `json:"max_stderr_bytes"`
+	TeardownGraceNs int64     `json:"teardown_grace_ns"`
+}
+
+type RunResult struct {
+	RequestID       string           `json:"request_id"`
+	CompletedAt     time.Time        `json:"completed_at"`
+	ExitCode        int              `json:"exit_code"`
+	Stopped         bool             `json:"stopped,omitzero"`
+	Response        *driver.Response `json:"response,omitzero"`
+	StdoutPath      string           `json:"stdout_path,omitzero"`
+	StderrPath      string           `json:"stderr_path,omitzero"`
+	StdoutTruncated bool             `json:"stdout_truncated,omitzero"`
+	StderrTruncated bool             `json:"stderr_truncated,omitzero"`
+	Error           string           `json:"error,omitzero"`
+}
+
+type Manager struct {
+	dir, prefix string
+	poll        time.Duration
+	mu          sync.Mutex
+	stopping    map[string]bool
+}
+
+type Handle struct {
+	mgr  *Manager
+	meta ScopeMeta
+	done <-chan struct{}
+}
+
+func (h *Handle) RequestID() string { return h.meta.RequestID }
+func (h *Handle) UnitName() string  { return h.meta.UnitName }
+func (h *Handle) Result() (RunResult, bool, error) {
+	return readJ[RunResult](h.mgr.sf(h.meta.RequestID, "result.json"))
+}
+
+func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
+	if e := ctx.Err(); e != nil {
+		return RunResult{}, e
+	}
+	if h.done != nil {
+		select {
+		case <-ctx.Done():
+			return RunResult{}, ctx.Err()
+		case <-h.done:
+			r, ok, e := h.Result()
+			if e == nil && !ok {
+				e = ErrScopeNotFound
+			}
+			return r, errOr(e, r)
+		}
+	}
+	t := time.NewTicker(h.mgr.poll)
+	defer t.Stop()
+	for {
+		if r, ok, e := h.Result(); e != nil || ok {
+			return r, errOr(e, r)
+		}
+		if !isProcessGroupAlive(h.meta.PID, h.meta.PGID) {
+			waitUntil(5*h.mgr.poll, h.mgr.poll, func() bool { _, ok, e := h.Result(); return ok || e != nil })
+			if r, ok, e := h.Result(); e != nil || ok {
+				return r, errOr(e, r)
+			}
+			return h.mgr.finalize(h.meta, -1, false)
+		}
+		select {
+		case <-ctx.Done():
+			return RunResult{}, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+func NewManager(c Config) (*Manager, error) {
+	if c.UnitPrefix == "" {
+		c.UnitPrefix = "deploy-guard-req-"
+	}
+	if c.PollInterval <= 0 {
+		c.PollInterval = defPoll
+	}
+	if !filepath.IsAbs(c.StateDir) || !pfxRe.MatchString(c.UnitPrefix) || strings.Contains(c.UnitPrefix, "..") || (c.Backend != "" && c.Backend != BackendAuto && c.Backend != BackendProcessGroup && c.Backend != BackendSystemd) {
+		return nil, ErrInvalidConfig
+	}
+	if c.Backend == BackendSystemd {
+		return nil, ErrBackendUnavailable
+	}
+	return &Manager{dir: c.StateDir, prefix: c.UnitPrefix, poll: c.PollInterval, stopping: map[string]bool{}}, nil
+}
+
+func (m *Manager) UnitName(id string) (string, error) {
+	if e := validID(id); e != nil {
+		return "", e
+	}
+	return m.prefix + id + ".service", nil
+}
+
+func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Request) (*Handle, error) {
+	if e := validID(id); e != nil || (req.RequestID != "" && req.RequestID != id) {
+		return nil, ErrInvalidRequestID
+	}
+	ctl := func(v string) bool { return strings.ContainsAny(v, "\x00\r\n") }
+	if !filepath.IsAbs(s.Command) || ctl(s.Command) || (s.Dir != "" && (!filepath.IsAbs(s.Dir) || ctl(s.Dir))) || slices.ContainsFunc(s.Env, ctl) || s.Limits.Validate() != nil {
+		return nil, ErrInvalidConfig
+	}
+	if s.MaxOutputBytes <= 0 {
+		s.MaxOutputBytes = driver.MaxMessageBytes
+	}
+	if s.MaxStderrBytes <= 0 {
+		s.MaxStderrBytes = 64 << 10
+	}
+	if s.TeardownGrace <= 0 {
+		s.TeardownGrace = 5 * time.Second
+	}
+	req.Protocol, req.RequestID = driver.ProtocolVersion, id
+	if req.Verb == "" {
+		req.Verb = driver.VerbRun
+	}
+	payload, e := driver.MarshalRequest(req)
+	if e != nil {
+		return nil, e
+	}
+	sd := filepath.Join(m.dir, "scopes", id)
+	if e = os.MkdirAll(filepath.Dir(sd), 0o700); e != nil {
+		return nil, e
+	}
+	if e = os.Mkdir(sd, 0o700); e != nil {
+		if errors.Is(e, os.ErrExist) {
+			return nil, ErrScopeExists
+		}
+		return nil, e
+	}
+	started := false
+	defer func() {
+		if !started {
+			_ = os.RemoveAll(sd)
+		}
+	}()
+	if e = writeAtomic(m.sf(id, "request.json"), payload); e != nil {
+		return nil, e
+	}
+	rp := m.sf(id, "request.json")
+	inf, e := os.Open(rp)
+	if e != nil {
+		return nil, e
+	}
+	defer inf.Close()
+	var out [2]*os.File
+	for i, fn := range [2]string{"stdout.log", "stderr.log"} {
+		if out[i], e = os.OpenFile(m.sf(id, fn), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); e != nil {
+			return nil, e
+		}
+		defer out[i].Close()
+	}
+	cmd := exec.Command(s.Command, append(slices.Clone(s.Args), string(req.Verb))...)
+	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = s.Dir, slices.Clone(s.Env), inf, out[0], out[1]
+	configureProcGroup(cmd)
+	if e = cmd.Start(); e != nil {
+		return nil, e
+	}
+	started = true
+	meta := ScopeMeta{RequestID: id, Backend: BackendProcessGroup, PID: cmd.Process.Pid, PGID: processPGID(cmd.Process.Pid), StartedAt: time.Now().UTC(), Command: s.Command, DriverVerb: string(req.Verb), MaxOutputBytes: s.MaxOutputBytes, MaxStderrBytes: s.MaxStderrBytes, TeardownGraceNs: int64(s.TeardownGrace)}
+	if e = writeJ(m.sf(id, "meta.json"), meta); e != nil {
+		_ = terminateProcessGroup(meta.PID, meta.PGID, s.TeardownGrace, m.poll)
+		return nil, e
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err, code := cmd.Wait(), 0
+		if err != nil {
+			code = -1
+			if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.Exited() {
+				code = ee.ExitCode()
+			}
+		}
+		_, _ = m.finalize(meta, code, false)
+	}()
+	return &Handle{mgr: m, meta: meta, done: done}, nil
+}
+
+func (m *Manager) ListLive(_ context.Context) (map[string]bool, error) {
+	live := map[string]bool{}
+	ents, e := os.ReadDir(filepath.Join(m.dir, "scopes"))
+	if errors.Is(e, os.ErrNotExist) {
+		return live, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	for _, ent := range ents {
+		id := ent.Name()
+		if !ent.IsDir() || validID(id) != nil {
+			continue
+		}
+		if _, ok, e := readJ[RunResult](m.sf(id, "result.json")); e != nil || ok {
+			if e != nil {
+				return nil, e
+			}
+			continue
+		}
+		meta, ok, e := readJ[ScopeMeta](m.sf(id, "meta.json"))
+		if e != nil {
+			return nil, e
+		}
+		if ok && meta.Backend == BackendSystemd {
+			return nil, ErrBackendUnavailable
+		}
+		if ok && isProcessGroupAlive(meta.PID, meta.PGID) {
+			live[id] = true
+		}
+	}
+	return live, nil
+}
+
+func (m *Manager) Reattach(_ context.Context, id string) (*Handle, bool, error) {
+	meta, e := m.mustMeta(id)
+	if e != nil {
+		return nil, false, e
+	}
+	if _, ok, e := readJ[RunResult](m.sf(id, "result.json")); e != nil || ok {
+		if e != nil {
+			return nil, false, e
+		}
+		return &Handle{mgr: m, meta: meta}, false, nil
+	}
+	if !isProcessGroupAlive(meta.PID, meta.PGID) {
+		return nil, false, nil
+	}
+	return &Handle{mgr: m, meta: meta}, true, nil
+}
+
+func (m *Manager) Stop(_ context.Context, id string) error {
+	meta, e := m.mustMeta(id)
+	if e != nil {
+		return e
+	}
+	g := time.Duration(meta.TeardownGraceNs)
+	if g <= 0 {
+		g = 5 * time.Second
+	}
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, os.Interrupt)
+	defer signal.Stop(ch)
+	m.mu.Lock()
+	m.stopping[id] = true
+	m.mu.Unlock()
+	defer func() { m.mu.Lock(); delete(m.stopping, id); m.mu.Unlock() }()
+	if meta.PID <= 0 && meta.PGID <= 0 {
+		return ErrTeardownFailed
+	}
+	if e = terminateProcessGroup(meta.PID, meta.PGID, g, m.poll); e != nil {
+		return fmt.Errorf("%w: %w", ErrTeardownFailed, e)
+	}
+	_, e = m.finalize(meta, -1, true)
+	return e
+}
+
+func (m *Manager) finalize(meta ScopeMeta, code int, stopped bool) (RunResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ex, ok, e := readJ[RunResult](m.sf(meta.RequestID, "result.json")); e == nil && ok {
+		return ex, resErr(ex)
+	}
+	stopped = stopped || m.stopping[meta.RequestID]
+	op, ep := m.sf(meta.RequestID, "stdout.log"), m.sf(meta.RequestID, "stderr.log")
+	raw, outT, outE := readBounded(op, meta.MaxOutputBytes)
+	_, errT, _ := readBounded(ep, meta.MaxStderrBytes)
+	r := RunResult{RequestID: meta.RequestID, CompletedAt: time.Now().UTC(), ExitCode: code, Stopped: stopped, StdoutPath: op, StderrPath: ep, StdoutTruncated: outT, StderrTruncated: errT}
+	if !stopped {
+		var ee error
+		switch {
+		case outE != nil:
+			ee = outE
+		case outT:
+			ee = ErrOutputTooLarge
+		case code < 0:
+			ee = fmt.Errorf("exit %d", code)
+		default:
+			req, ok, e := readJ[driver.Request](m.sf(meta.RequestID, "request.json"))
+			if e != nil || !ok {
+				ee = errors.Join(e, os.ErrNotExist)
+				break
+			}
+			resp, de := driver.DecodeResponse(bytes.TrimSpace(raw))
+			if code == 0 {
+				if ee = de; ee == nil {
+					ee = resp.ValidateFor(req)
+				}
+				if ee == nil {
+					r.Response = &resp
+				}
+			} else if len(raw) > 0 && de == nil && resp.ValidateFor(req) == nil {
+				eff := resp.State
+				if eff == "" && resp.Observed != nil {
+					eff = resp.Observed.State
+				}
+				if resp.Outcome == contract.OutcomeOK && (eff == "" || eff == contract.StateSucceeded) {
+					ee = fmt.Errorf("%w: exit %d ok/%q", driver.ErrResponseContradiction, code, eff)
+				} else {
+					r.Response = &resp
+				}
+			} else {
+				ee = fmt.Errorf("exit %d", code)
+			}
+		}
+		if ee != nil {
+			r.Error = ee.Error()
+		}
+	}
+	return r, errOr(writeJ(m.sf(meta.RequestID, "result.json"), r), r)
+}
+
+func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
+	if e := validID(id); e != nil {
+		return ScopeMeta{}, e
+	}
+	meta, ok, e := readJ[ScopeMeta](m.sf(id, "meta.json"))
+	if e == nil && !ok {
+		return meta, ErrScopeNotFound
+	}
+	if e == nil && meta.Backend == BackendSystemd {
+		return meta, ErrBackendUnavailable
+	}
+	return meta, e
+}
+
+func (m *Manager) sf(id, n string) string { return filepath.Join(m.dir, "scopes", id, n) }
+func errOr(e error, r RunResult) error {
+	if e != nil {
+		return e
+	}
+	return resErr(r)
+}
+func resErr(r RunResult) error {
+	if r.Stopped || (!r.StdoutTruncated && r.Error == "") {
+		return nil
+	}
+	if r.StdoutTruncated {
+		return fmt.Errorf("%w: %s", ErrOutputTooLarge, r.Error)
+	}
+	if strings.Contains(r.Error, driver.ErrResponseContradiction.Error()) {
+		return fmt.Errorf("%w: %s", driver.ErrResponseContradiction, r.Error)
+	}
+	return errors.New(r.Error)
+}
+func validID(id string) error {
+	if !idRe.MatchString(id) || strings.Contains(id, "..") {
+		return ErrInvalidRequestID
+	}
+	return nil
+}
+func waitUntil(d, poll time.Duration, fn func() bool) bool {
+	if poll <= 0 {
+		poll = defPoll
+	}
+	for dl := time.Now().Add(d); ; time.Sleep(poll) {
+		if fn() {
+			return true
+		}
+		if !time.Now().Before(dl) {
+			return false
+		}
+	}
+}
+func readBounded(p string, lim int) ([]byte, bool, error) {
+	f, e := os.Open(p)
+	if errors.Is(e, os.ErrNotExist) || e != nil {
+		if errors.Is(e, os.ErrNotExist) {
+			e = nil
+		}
+		return nil, false, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, int64(lim)+1))
+	return b[:min(len(b), lim)], len(b) > lim, e
+}
+func readJ[T any](p string) (T, bool, error) {
+	var v T
+	b, e := os.ReadFile(p)
+	if e != nil {
+		if errors.Is(e, os.ErrNotExist) {
+			e = nil
+		}
+		return v, false, e
+	}
+	return v, true, j2.Unmarshal(b, &v, j2.RejectUnknownMembers(true))
+}
+func writeJ(p string, v any) error {
+	b, e := j2.Marshal(v, j2.Deterministic(true))
+	if e != nil {
+		return e
+	}
+	return writeAtomic(p, b)
+}
+func writeAtomic(p string, b []byte) error {
+	f, e := os.CreateTemp(filepath.Dir(p), ".tmp-*")
+	if e != nil {
+		return e
+	}
+	tmp := f.Name()
+	if e = f.Chmod(0o600); e == nil {
+		_, e = f.Write(b)
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	if c := f.Close(); e == nil {
+		e = c
+	}
+	if e == nil {
+		e = os.Rename(tmp, p)
+	}
+	if e != nil {
+		_ = os.Remove(tmp)
+	}
+	return e
+}
