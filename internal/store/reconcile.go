@@ -1,0 +1,208 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/wal"
+)
+
+// ErrReservationConflict reports that reconciling a request would take over a
+// resource reservation held by another request.
+var ErrReservationConflict = errors.New("reservation conflict")
+
+// Reconcile aligns database rows and resource reservations with the committed
+// WAL and observed live execution scopes in two passes. Pass 1 adopts terminal
+// events and releases unstarted claims so their locks are freed before Pass 2
+// marks uncertain or reattaches running requests and reconciles their locks.
+func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now time.Time) ([]wal.ReconcileAction, error) {
+	if s.wal == nil {
+		return nil, ErrWALRequired
+	}
+	ts := normalizeNow(now).Format(fixedTimeLayout)
+	var actions []wal.ReconcileAction
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var ids []string
+		stateByID := map[string]contract.RequestState{}
+		existing := map[string]bool{}
+		if err := s.loadPairs(ctx, tx, "SELECT id, state FROM requests ORDER BY id ASC", nil, func(id, st string) {
+			ids = append(ids, id)
+			stateByID[id] = contract.RequestState(st)
+			existing[id] = true
+		}); err != nil {
+			return fmt.Errorf("load requests for reconcile: %w", err)
+		}
+		resByID := map[string][]string{}
+		if err := s.loadPairs(ctx, tx, "SELECT resource, request_id FROM reservations ORDER BY resource ASC", nil, func(res, id string) {
+			resByID[id] = append(resByID[id], res)
+		}); err != nil {
+			return fmt.Errorf("load reservations for reconcile: %w", err)
+		}
+		snapshots := make([]wal.DBSnapshot, 0, len(ids))
+		for _, id := range ids {
+			snapshots = append(snapshots, wal.DBSnapshot{
+				RequestID: id,
+				State:     stateByID[id],
+				Resources: resByID[id],
+			})
+		}
+
+		planned, err := wal.PlanReconciliation(s.wal.Events(), snapshots, liveScopes)
+		if err != nil {
+			return err
+		}
+		if planned == nil {
+			planned = []wal.ReconcileAction{}
+		}
+
+		// Pass 1: adopt terminal events and release unstarted claims first.
+		for _, act := range planned {
+			switch act.Kind {
+			case wal.ActionAdoptTerminal:
+				plansJSON, err := marshalStringSlice(act.UnresolvedPlans)
+				if err != nil {
+					return fmt.Errorf("marshal unresolved plans for %s: %w", act.RequestID, err)
+				}
+				if !existing[act.RequestID] {
+					if err := s.insertReconciledTx(ctx, tx, act, "[]", plansJSON, ts); err != nil {
+						return err
+					}
+				} else if len(act.UnresolvedPlans) > 0 || act.TargetState == contract.StateSucceeded {
+					if err := s.execTx(
+						ctx, tx,
+						"UPDATE requests SET state = ?, outcome = ?, reason = ?, unresolved_plans_json = ?, updated_at = ? WHERE id = ?",
+						string(act.TargetState), string(act.Outcome), act.Reason, plansJSON, ts, act.RequestID,
+					); err != nil {
+						return fmt.Errorf("adopt terminal %s: %w", act.RequestID, err)
+					}
+				} else if err := s.execTx(
+					ctx, tx,
+					"UPDATE requests SET state = ?, outcome = ?, reason = ?, updated_at = ? WHERE id = ?",
+					string(act.TargetState), string(act.Outcome), act.Reason, ts, act.RequestID,
+				); err != nil {
+					return fmt.Errorf("adopt terminal %s: %w", act.RequestID, err)
+				}
+				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
+					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
+				}
+			case wal.ActionReleaseUnstartedClaim:
+				if !existing[act.RequestID] {
+					continue
+				}
+				if err := s.execTx(
+					ctx, tx,
+					"UPDATE requests SET state = ?, outcome = '', updated_at = ? WHERE id = ?",
+					string(contract.StateQueued), ts, act.RequestID,
+				); err != nil {
+					return fmt.Errorf("release unstarted claim %s: %w", act.RequestID, err)
+				}
+				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
+					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
+				}
+			}
+		}
+
+		// Pass 2: mark uncertain or reattach running requests and reconcile locks.
+		for _, act := range planned {
+			if act.Kind != wal.ActionMarkUncertain && act.Kind != wal.ActionReattachRunning {
+				continue
+			}
+			if !existing[act.RequestID] {
+				resJSON, err := marshalStringSlice(act.Resources)
+				if err != nil {
+					return fmt.Errorf("marshal resources for %s: %w", act.RequestID, err)
+				}
+				if err := s.insertReconciledTx(ctx, tx, act, resJSON, "[]", ts); err != nil {
+					return err
+				}
+			} else if act.Reason != "" {
+				if err := s.execTx(
+					ctx, tx,
+					"UPDATE requests SET state = ?, outcome = ?, reason = ?, updated_at = ? WHERE id = ?",
+					string(act.TargetState), string(act.Outcome), act.Reason, ts, act.RequestID,
+				); err != nil {
+					return fmt.Errorf("reconcile %s: %w", act.RequestID, err)
+				}
+			} else if err := s.execTx(
+				ctx, tx,
+				"UPDATE requests SET state = ?, outcome = ?, updated_at = ? WHERE id = ?",
+				string(act.TargetState), string(act.Outcome), ts, act.RequestID,
+			); err != nil {
+				return fmt.Errorf("reconcile %s: %w", act.RequestID, err)
+			}
+			if err := s.reconcileLocksTx(ctx, tx, act, ts); err != nil {
+				return err
+			}
+		}
+
+		actions = planned
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return actions, nil
+}
+
+func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.ReconcileAction, resJSON, plansJSON, ts string) error {
+	var nextSeq int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(created_seq), 0) + 1 FROM requests").Scan(&nextSeq); err != nil {
+		return fmt.Errorf("allocate created_seq for %s: %w", act.RequestID, err)
+	}
+	if err := s.execTx(
+		ctx, tx,
+		`INSERT INTO requests (
+			id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
+			join_key, resources_json, state, outcome, not_before, reason, superseded_by,
+			unresolved_plans_json, created_at, updated_at
+		) VALUES (?, ?, 'wal-reconcile', ?, 'operator', 0, 'reconciled', 'reconciled', '', ?, ?, ?, '', ?, '', ?, ?, ?)`,
+		act.RequestID, nextSeq, "wal-reconcile:"+act.RequestID, resJSON,
+		string(act.TargetState), string(act.Outcome), act.Reason, plansJSON, ts, ts,
+	); err != nil {
+		return fmt.Errorf("insert reconciled request %s: %w", act.RequestID, err)
+	}
+	return nil
+}
+
+func (s *Store) reconcileLocksTx(ctx context.Context, tx *sql.Tx, act wal.ReconcileAction, ts string) error {
+	if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
+		return fmt.Errorf("clear reservations for %s: %w", act.RequestID, err)
+	}
+	for _, res := range act.Resources {
+		var holder string
+		err := tx.QueryRowContext(ctx, s.rebind("SELECT request_id FROM reservations WHERE resource = ?"), res).Scan(&holder)
+		if err == nil {
+			if holder != act.RequestID {
+				return fmt.Errorf("%w: resource %q held by %s while reconciling %s", ErrReservationConflict, res, holder, act.RequestID)
+			}
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check reservation %q for %s: %w", res, act.RequestID, err)
+		}
+		if err := s.execTx(
+			ctx, tx,
+			"INSERT INTO reservations (resource, request_id, acquired_at) VALUES (?, ?, ?)",
+			res, act.RequestID, ts,
+		); err != nil {
+			return fmt.Errorf("insert reservation %q for %s: %w", res, act.RequestID, err)
+		}
+	}
+	return nil
+}
+
+func marshalStringSlice(in []string) (string, error) {
+	if len(in) == 0 {
+		return "[]", nil
+	}
+	b, err := jsonv2.Marshal(in, jsonv2.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
