@@ -38,6 +38,82 @@ func tryLockFile(path string) (*os.File, bool, error) {
 	return f, true, nil
 }
 
+func lockFile(path string, shared bool) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if shared {
+		how = syscall.LOCK_SH
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), how)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+}
+
+func lockExistingFileShared(path string) (*os.File, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH)
+		if err == nil {
+			return f, true, nil
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			return nil, false, err
+		}
+	}
+}
+
+func isFileLocked(path string) (bool, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, false, nil
+		}
+		return false, true, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return true, true, nil
+		}
+		return false, true, err
+	}
+	unlockFile(f)
+	return false, true, nil
+}
+
+func tryLockFileRetry(path string, timeout, poll time.Duration) (*os.File, bool, error) {
+	f, locked, err := tryLockFile(path)
+	if err != nil || locked {
+		return f, locked, err
+	}
+	dl, tick := time.Now().Add(timeout), time.NewTicker(poll)
+	defer tick.Stop()
+	for time.Now().Before(dl) {
+		<-tick.C
+		if f, locked, err = tryLockFile(path); err != nil || locked {
+			return f, locked, err
+		}
+	}
+	return tryLockFile(path)
+}
+
 func unlockFile(f *os.File) {
 	if f != nil {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)

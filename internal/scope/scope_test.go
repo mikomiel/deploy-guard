@@ -9,6 +9,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +29,38 @@ func TestScopeSupervisorHelper(t *testing.T) {
 		if _, ok, err := tryLockFile(filepath.Join(dir, supervisorLockFile)); err != nil || !ok {
 			os.Exit(97)
 		}
+		signalReady()
+		os.Exit(99)
+	case "crash-sup-after-driver", "crash-sup-before-driver-json":
+		if _, ok, err := tryLockFile(filepath.Join(dir, supervisorLockFile)); err != nil || !ok {
+			os.Exit(97)
+		}
+		dlf, ok, err := tryLockFile(filepath.Join(dir, driverLockFile))
+		if err != nil || !ok {
+			os.Exit(96)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(95)
+		}
+		c := exec.Command(exe, "-test.run=^TestScopeDriverHelper$", string(driver.VerbRun))
+		c.Env = []string{"GO_WANT_SCOPE_DRIVER=1", "DG_MODE=no-term"}
+		c.ExtraFiles = []*os.File{dlf}
+		configureDriver(c)
+		if err := c.Start(); err != nil {
+			os.Exit(94)
+		}
+		if os.Getenv("DG_SUP_MODE") == "crash-sup-after-driver" {
+			if err := writeJ(filepath.Join(dir, driverStateFile), driverState{PGID: c.Process.Pid}); err != nil {
+				os.Exit(92)
+			}
+		}
+		if pidFile := os.Getenv("DG_PID_FILE"); pidFile != "" {
+			if err := writeFileAtomic(pidFile, []byte(strconv.Itoa(c.Process.Pid))); err != nil {
+				os.Exit(93)
+			}
+		}
+		_ = dlf.Close()
 		signalReady()
 		os.Exit(99)
 	case "exit-early":
@@ -100,6 +135,9 @@ func TestScopeDriverHelper(t *testing.T) {
 	case "bad":
 		writeOK()
 		os.Exit(1)
+	case "nbsp":
+		_, _ = os.Stdout.WriteString("\u00a0")
+		writeOK()
 	case "big":
 		_, _ = os.Stdout.Write(bytes.Repeat([]byte("o"), 1024))
 	default:
@@ -351,6 +389,239 @@ func TestScope(t *testing.T) {
 		}
 		if err := mCrash.Stop(ctx, id); !errors.Is(err, ErrScopeNotLive) {
 			t.Fatalf("Stop=%v", err)
+		}
+	})
+
+	t.Run("orphaned-driver-after-supervisor-crash", func(t *testing.T) {
+		id, stateDir := "req-orphan", t.TempDir()
+		pidFile := filepath.Join(t.TempDir(), "driver.pid")
+		defer func() {
+			if b, err := os.ReadFile(pidFile); err == nil {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+					_ = terminateDriverGroup(pid, 50*time.Millisecond, 10*time.Millisecond)
+				}
+			}
+		}()
+		cfg := baseCfg
+		cfg.StateDir = stateDir
+		cfg.SupervisorEnv = []string{
+			"GO_WANT_SCOPE_SUPERVISOR=1",
+			"DG_SUP_MODE=crash-sup-after-driver",
+			"DG_PID_FILE=" + pidFile,
+		}
+		mOrphan, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := mOrphan.Start(ctx, id, mkSpec(id, "ok", ""), testReq(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 3*time.Second, func() bool {
+			_, err := mOrphan.ListLive(ctx)
+			return errors.Is(err, ErrScopeNotLive) && strings.Contains(err.Error(), driverLockFile)
+		}, "expected ErrScopeNotLive for orphaned driver")
+		if _, _, err := mOrphan.Reattach(ctx, id); !errors.Is(err, ErrScopeNotLive) {
+			t.Fatalf("Reattach=%v, want ErrScopeNotLive", err)
+		}
+		if _, err := h.Wait(ctx); !errors.Is(err, ErrScopeNotLive) {
+			t.Fatalf("Wait=%v, want ErrScopeNotLive", err)
+		}
+		if err := mOrphan.Stop(ctx, id); err != nil {
+			t.Fatalf("Stop(1)=%v, want nil", err)
+		}
+		if err := mOrphan.Stop(ctx, id); err != nil {
+			t.Fatalf("Stop(2)=%v, want nil", err)
+		}
+		if live, err := mOrphan.ListLive(ctx); err != nil || len(live) != 0 {
+			t.Fatalf("ListLive after Stop=(%v, %v)", live, err)
+		}
+		rh, live, err := mOrphan.Reattach(ctx, id)
+		if err != nil || live || rh == nil {
+			t.Fatalf("Reattach after Stop=(%v, %t, %v)", rh, live, err)
+		}
+		if r, err := rh.Wait(ctx); err != nil || !r.Stopped || r.ExitState != ExitProven {
+			t.Fatalf("Wait after Stop=(%+v, %v)", r, err)
+		}
+	})
+
+	t.Run("orphaned-driver-missing-pgid", func(t *testing.T) {
+		id, stateDir := "req-orphan-nopgid", t.TempDir()
+		pidFile := filepath.Join(t.TempDir(), "driver.pid")
+		defer func() {
+			if b, err := os.ReadFile(pidFile); err == nil {
+				if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 {
+					_ = terminateDriverGroup(pid, 50*time.Millisecond, 10*time.Millisecond)
+				}
+			}
+		}()
+		cfg := baseCfg
+		cfg.StateDir = stateDir
+		cfg.SupervisorEnv = []string{
+			"GO_WANT_SCOPE_SUPERVISOR=1",
+			"DG_SUP_MODE=crash-sup-before-driver-json",
+			"DG_PID_FILE=" + pidFile,
+		}
+		mNoPGID, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := mNoPGID.Start(ctx, id, mkSpec(id, "ok", ""), testReq(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 3*time.Second, func() bool {
+			_, err := mNoPGID.ListLive(ctx)
+			return errors.Is(err, ErrScopeNotLive) && strings.Contains(err.Error(), driverLockFile)
+		}, "expected ErrScopeNotLive for orphaned driver missing pgid")
+		if _, _, err := mNoPGID.Reattach(ctx, id); !errors.Is(err, ErrScopeNotLive) {
+			t.Fatalf("Reattach=%v, want ErrScopeNotLive", err)
+		}
+		if _, err := h.Wait(ctx); !errors.Is(err, ErrScopeNotLive) {
+			t.Fatalf("Wait=%v, want ErrScopeNotLive", err)
+		}
+		if err := mNoPGID.Stop(ctx, id); !errors.Is(err, ErrTeardownFailed) {
+			t.Fatalf("Stop=%v, want ErrTeardownFailed", err)
+		}
+	})
+
+	t.Run("concurrent-start-and-observers", func(t *testing.T) {
+		stateDir := t.TempDir()
+		cfg := baseCfg
+		cfg.StateDir = stateDir
+		cfg.SupervisorEnv = []string{"GO_WANT_SCOPE_SUPERVISOR=1", "DG_SUP_MODE=run"}
+		mConc, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		earlyCfg := cfg
+		earlyCfg.SupervisorEnv = []string{"GO_WANT_SCOPE_SUPERVISOR=1", "DG_SUP_MODE=exit-early"}
+		mEarly, err := NewManager(earlyCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slowIDs := []string{"req-conc-0", "req-conc-1", "req-conc-2", "req-conc-3"}
+		stopIDs := []string{"req-conc-stop-0", "req-conc-stop-1"}
+		earlyID := "req-conc-early"
+		allIDs := append(append(append([]string{}, slowIDs...), stopIDs...), earlyID)
+
+		pctx, stopPoll := context.WithCancel(ctx)
+		errCh := make(chan error, len(allIDs)+4)
+		var pollWG sync.WaitGroup
+		pollWG.Add(1)
+		go func() {
+			defer pollWG.Done()
+			for pctx.Err() == nil {
+				if _, err := mConc.ListLive(pctx); err != nil && pctx.Err() == nil {
+					errCh <- err
+					return
+				}
+				for _, id := range allIDs {
+					if _, _, err := mConc.Reattach(pctx, id); err != nil && !errors.Is(err, ErrScopeNotFound) && pctx.Err() == nil {
+						errCh <- err
+						return
+					}
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}()
+		var runWG sync.WaitGroup
+		for _, id := range slowIDs {
+			runWG.Add(1)
+			go func(id string) {
+				defer runWG.Done()
+				h, err := mConc.Start(ctx, id, mkSpec(id, "slow", ""), testReq(id))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if r, err := h.Wait(ctx); err != nil || r.ExitCode != 0 || r.ExitState != ExitProven {
+					if err != nil {
+						errCh <- err
+					} else {
+						errCh <- errors.New("unexpected slow result for " + id)
+					}
+				}
+			}(id)
+		}
+		for _, id := range stopIDs {
+			runWG.Add(1)
+			go func(id string) {
+				defer runWG.Done()
+				marker := filepath.Join(t.TempDir(), "ready")
+				h, err := mConc.Start(ctx, id, mkSpec(id, "no-term", marker), testReq(id))
+				if err != nil {
+					errCh <- err
+					return
+				}
+				waitFile(marker)
+				if err := mConc.Stop(ctx, id); err != nil {
+					errCh <- err
+					return
+				}
+				if r, err := h.Wait(ctx); err != nil || !r.Stopped || r.ExitState != ExitProven {
+					if err != nil {
+						errCh <- err
+					} else {
+						errCh <- errors.New("unexpected stop result for " + id)
+					}
+				}
+			}(id)
+		}
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			if _, err := mEarly.Start(ctx, earlyID, mkSpec(earlyID, "ok", ""), testReq(earlyID)); !errors.Is(err, ErrScopeNotLive) {
+				errCh <- errors.New("expected ErrScopeNotLive for exit-early")
+			}
+		}()
+		runWG.Wait()
+		stopPoll()
+		pollWG.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Errorf("concurrent error: %v", err)
+		}
+	})
+
+	t.Run("stop-on-unproven-result", func(t *testing.T) {
+		id, stateDir := "req-unproven", t.TempDir()
+		scopeDir := filepath.Join(stateDir, "scopes", id)
+		if err := os.MkdirAll(scopeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := baseCfg
+		cfg.StateDir = stateDir
+		mStop, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJ(filepath.Join(scopeDir, metaFile), ScopeMeta{
+			RequestID: id, Backend: BackendProcessGroup, UnitName: "deploy-guard-req-" + id + ".service",
+			StartedAt: time.Now().UTC(), Command: exe, DriverVerb: string(driver.VerbRun),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJ(filepath.Join(scopeDir, resultFile), RunResult{
+			RequestID: id, CompletedAt: time.Now().UTC(), ExitCode: -1,
+			ExitState: ExitUnproven, StdoutPath: filepath.Join(scopeDir, stdoutFile),
+			StderrPath: filepath.Join(scopeDir, stderrFile), Error: ErrTeardownFailed.Error(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mStop.Stop(ctx, id); !errors.Is(err, ErrTeardownFailed) {
+			t.Fatalf("Stop=%v, want ErrTeardownFailed", err)
+		}
+	})
+
+	t.Run("nbsp-prefixed-output", func(t *testing.T) {
+		id := "req-nbsp"
+		h, err := m1.Start(ctx, id, mkSpec(id, "nbsp", ""), testReq(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Wait(ctx); !errors.Is(err, driver.ErrInvalidResponse) {
+			t.Fatalf("Wait(nbsp)=%v, want ErrInvalidResponse", err)
 		}
 	})
 

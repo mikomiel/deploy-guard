@@ -1,7 +1,6 @@
 package scope
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -65,7 +64,7 @@ func RunSupervisor(scopeDir string) error {
 	signal.Notify(sigCh, termSignal)
 	defer signal.Stop(sigCh)
 
-	lockF, locked, err := tryLockFile(filepath.Join(scopeDir, supervisorLockFile))
+	lockF, locked, err := tryLockFileRetry(filepath.Join(scopeDir, supervisorLockFile), 500*time.Millisecond, 5*time.Millisecond)
 	if err != nil {
 		return err
 	}
@@ -152,14 +151,30 @@ func RunSupervisor(scopeDir string) error {
 	outBW := &boundedFileWriter{f: outF, limit: int64(maxOut), onExceed: trip}
 	errBW := &boundedFileWriter{f: errF, limit: int64(maxErr), onExceed: trip}
 
+	driverLockF, locked, err := tryLockFile(filepath.Join(scopeDir, driverLockFile))
+	if err != nil || !locked {
+		_ = reqF.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = errR.Close()
+		_ = errW.Close()
+		_ = closeLogs()
+		if err != nil {
+			return err
+		}
+		return ErrScopeExists
+	}
+
 	env := slices.Clone(spec.Env)
 	if env == nil {
 		env = []string{}
 	}
 	cmd := exec.Command(spec.Command, append(slices.Clone(spec.Args), string(spec.Verb))...)
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = spec.Dir, env, reqF, outW, errW
+	cmd.ExtraFiles = []*os.File{driverLockF}
 	configureDriver(cmd)
 	if err := cmd.Start(); err != nil {
+		unlockFile(driverLockF)
 		_ = reqF.Close()
 		_ = outR.Close()
 		_ = outW.Close()
@@ -172,6 +187,43 @@ func RunSupervisor(scopeDir string) error {
 		})
 		return err
 	}
+	pgid := cmd.Process.Pid
+	if err := writeJ(filepath.Join(scopeDir, driverStateFile), driverState{PGID: pgid}); err != nil {
+		// Close without LOCK_UN because the spawned child may hold the shared open file description.
+		_ = driverLockF.Close()
+		_ = reqF.Close()
+		_ = outW.Close()
+		_ = errW.Close()
+		_ = outR.Close()
+		_ = errR.Close()
+		tErr := terminateDriverGroup(pgid, grace, poll)
+		_ = cmd.Wait()
+		_ = closeLogs()
+		groupDead := isDriverGroupDead(probeGroup(pgid), pgid)
+		var (
+			held bool
+			lerr error
+		)
+		if groupDead {
+			held, lerr = waitFileUnlocked(filepath.Join(scopeDir, driverLockFile), grace, poll)
+		} else {
+			held, _, lerr = isFileLocked(filepath.Join(scopeDir, driverLockFile))
+		}
+		exitState := ExitUnproven
+		errMsg := err.Error()
+		if tErr == nil && groupDead && lerr == nil && !held {
+			exitState = ExitProven
+		} else {
+			errMsg = fmt.Sprintf("%s: %s (term=%v groupDead=%t lockHeld=%t lockErr=%v)", ErrTeardownFailed, err, tErr, groupDead, held, lerr)
+		}
+		_ = writeJ(resP, RunResult{
+			RequestID: spec.RequestID, CompletedAt: time.Now().UTC(), ExitCode: -1,
+			ExitState: exitState, StdoutPath: outP, StderrPath: errP, Error: errMsg,
+		})
+		return err
+	}
+	// Close without LOCK_UN so the shared open file description stays locked until driver exits.
+	_ = driverLockF.Close()
 	_ = reqF.Close()
 	_ = outW.Close()
 	_ = errW.Close()
@@ -181,17 +233,12 @@ func RunSupervisor(scopeDir string) error {
 	go func() { defer close(outDone); _, outCopyErr = io.Copy(outBW, outR) }()
 	go func() { defer close(errDone); _, errCopyErr = io.Copy(errBW, errR) }()
 
-	pgid := cmd.Process.Pid
 	var stopInitiated, budgetTriggered atomic.Bool
 	var termMu sync.Mutex
 	var terminated bool
 	var termErr error
 	runTerminate := func() {
 		termMu.Lock()
-		if terminated {
-			termMu.Unlock()
-			return
-		}
 		terminated = true
 		termMu.Unlock()
 		err := terminateDriverGroup(pgid, grace, poll)
@@ -324,8 +371,17 @@ func RunSupervisor(scopeDir string) error {
 	ioErr := errors.Join(outBW.writeErr, outCopyErr, errBW.writeErr, errCopyErr, syncErr)
 	_, tErr := getTerm()
 
-	exitState := ExitUnproven
+	var (
+		drvLockHeld bool
+		drvLockErr  error
+	)
 	if groupGone && !waitDelayed {
+		drvLockHeld, drvLockErr = waitFileUnlocked(filepath.Join(scopeDir, driverLockFile), grace, poll)
+	} else {
+		drvLockHeld, _, drvLockErr = isFileLocked(filepath.Join(scopeDir, driverLockFile))
+	}
+	exitState := ExitUnproven
+	if groupGone && !waitDelayed && drvLockErr == nil && !drvLockHeld {
 		exitState = ExitProven
 	}
 	res := RunResult{
@@ -335,9 +391,14 @@ func RunSupervisor(scopeDir string) error {
 	}
 	switch {
 	case exitState != ExitProven:
-		if tErr != nil {
+		switch {
+		case tErr != nil:
 			res.Error = fmt.Sprintf("%s: %v", ErrTeardownFailed, tErr)
-		} else {
+		case drvLockErr != nil:
+			res.Error = fmt.Sprintf("%s: %v", ErrTeardownFailed, drvLockErr)
+		case drvLockHeld:
+			res.Error = fmt.Sprintf("%s: driver lock still held", ErrTeardownFailed)
+		default:
 			res.Error = ErrTeardownFailed.Error()
 		}
 	case stopInitiated.Load():
@@ -362,9 +423,8 @@ func finalizeResult(res *RunResult, req driver.Request, outP, errP string, code 
 		res.Error = err.Error()
 		return
 	}
-	trimmed := bytes.TrimSpace(raw)
 	if waitErr == nil {
-		resp, err := driver.DecodeResponse(trimmed)
+		resp, err := driver.DecodeResponse(raw)
 		if err != nil {
 			res.Error = err.Error()
 			return
@@ -376,8 +436,8 @@ func finalizeResult(res *RunResult, req driver.Request, outP, errP string, code 
 		res.Response = &resp
 		return
 	}
-	if exitedNormally && len(trimmed) > 0 {
-		if resp, err := driver.DecodeResponse(trimmed); err == nil && resp.ValidateFor(req) == nil {
+	if exitedNormally && len(raw) > 0 {
+		if resp, err := driver.DecodeResponse(raw); err == nil && resp.ValidateFor(req) == nil {
 			eff := resp.State
 			if eff == "" && resp.Observed != nil {
 				eff = resp.Observed.State

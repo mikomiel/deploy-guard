@@ -43,11 +43,28 @@ const (
 	ExitUnproven ExitState = "unproven"
 )
 
+type scopeStatus int
+
+const (
+	statusDead scopeStatus = iota
+	statusFinished
+	statusLive
+	statusOrphaned
+)
+
+type driverState struct {
+	PGID int `json:"pgid"`
+}
+
 const (
 	metaFile, specFile, requestFile     = "meta.json", "spec.json", "request.json"
 	resultFile, stdoutFile, stderrFile  = "result.json", "stdout.log", "stderr.log"
+	driverStateFile, createLockFile     = "driver.json", ".create.lock"
 	startupLockFile, supervisorLockFile = "startup.lock", "supervisor.lock"
-	stopRequestedFile                   = "stop.requested"
+	// Inherited via ExtraFiles (fd 3) so supervisor crashes leave an observable lock
+	// for cooperative drivers on Linux/Darwin; Part 1b systemd cgroups cover FD-closing drivers.
+	driverLockFile    = "driver.lock"
+	stopRequestedFile = "stop.requested"
 
 	defaultUnitPrefix     = "deploy-guard-req-"
 	defaultPollInterval   = 25 * time.Millisecond
@@ -229,27 +246,40 @@ func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.R
 	if err := os.MkdirAll(m.scopesDir(), 0o700); err != nil {
 		return nil, err
 	}
+	createLock, err := lockFile(filepath.Join(m.scopesDir(), createLockFile), false)
+	if err != nil {
+		return nil, err
+	}
 	dir := m.scopeDir(id)
 	if err := os.Mkdir(dir, 0o700); err != nil {
+		unlockFile(createLock)
 		if errors.Is(err, os.ErrExist) {
 			return nil, ErrScopeExists
 		}
 		return nil, err
 	}
+	startLock, locked, err := tryLockFile(filepath.Join(dir, startupLockFile))
+	if err != nil || !locked {
+		_ = os.RemoveAll(dir)
+		unlockFile(createLock)
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrScopeExists
+	}
+	unlockFile(createLock)
 	started := false
 	defer func() {
 		if !started {
-			_ = os.RemoveAll(dir)
+			if cl, cerr := lockFile(filepath.Join(m.scopesDir(), createLockFile), false); cerr == nil {
+				_ = os.RemoveAll(dir)
+				unlockFile(cl)
+			} else {
+				_ = os.RemoveAll(dir)
+			}
 		}
+		unlockFile(startLock)
 	}()
-	startLock, locked, err := tryLockFile(filepath.Join(dir, startupLockFile))
-	if err != nil {
-		return nil, err
-	}
-	if !locked {
-		return nil, ErrScopeExists
-	}
-	defer unlockFile(startLock)
 
 	reqBytes, err := driver.MarshalRequest(req)
 	if err != nil {
@@ -360,24 +390,55 @@ func (m *Manager) ListLive(ctx context.Context) (map[string]bool, error) {
 			return nil, err
 		}
 		if !hasRes && !hasMeta {
-			f, locked, lerr := tryLockFile(filepath.Join(dir, startupLockFile))
-			if lerr != nil {
-				return nil, lerr
+			cl, hasCL, cerr := lockExistingFileShared(filepath.Join(m.scopesDir(), createLockFile))
+			if cerr != nil {
+				return nil, cerr
 			}
-			if locked {
-				unlockFile(f)
-				return nil, fmt.Errorf("%w: incomplete %s", ErrScopeNotLive, id)
+			if hasCL {
+				if _, hasRes, err = readJ[RunResult](filepath.Join(dir, resultFile)); err != nil {
+					unlockFile(cl)
+					return nil, err
+				}
+				if meta, hasMeta, err = readJ[ScopeMeta](filepath.Join(dir, metaFile)); err != nil {
+					unlockFile(cl)
+					return nil, err
+				}
 			}
-			out[id] = true
-			continue
+			if hasRes || hasMeta {
+				if hasCL {
+					unlockFile(cl)
+				}
+			} else {
+				if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+					if hasCL {
+						unlockFile(cl)
+					}
+					continue
+				}
+				held, exists, lerr := isFileLocked(filepath.Join(dir, startupLockFile))
+				if hasCL {
+					unlockFile(cl)
+				}
+				if lerr != nil {
+					return nil, lerr
+				}
+				if !exists || !held {
+					return nil, fmt.Errorf("%w: incomplete %s", ErrScopeNotLive, id)
+				}
+				out[id] = true
+				continue
+			}
 		}
 		if hasMeta && meta.Backend == BackendSystemd {
 			return nil, ErrBackendUnavailable
 		}
-		if live, _, err := m.isScopeLive(id); err != nil {
+		switch st, err := m.scopeStatusOf(id); {
+		case err != nil:
 			return nil, err
-		} else if live {
+		case st == statusLive:
 			out[id] = true
+		case st == statusOrphaned:
+			return nil, fmt.Errorf("%w: orphaned driver holds %s (%s)", ErrScopeNotLive, driverLockFile, id)
 		}
 	}
 	return out, nil
@@ -391,17 +452,20 @@ func (m *Manager) Reattach(ctx context.Context, id string) (*Handle, bool, error
 	if err != nil {
 		return nil, false, err
 	}
-	live, finished, err := m.isScopeLive(id)
+	st, err := m.scopeStatusOf(id)
 	if err != nil {
 		return nil, false, err
 	}
-	if finished {
+	switch st {
+	case statusFinished:
 		return &Handle{mgr: m, meta: meta}, false, nil
-	}
-	if live {
+	case statusLive:
 		return &Handle{mgr: m, meta: meta}, true, nil
+	case statusOrphaned:
+		return nil, false, fmt.Errorf("%w: orphaned driver holds %s", ErrScopeNotLive, driverLockFile)
+	default:
+		return nil, false, nil
 	}
-	return nil, false, nil
 }
 
 func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
@@ -412,11 +476,12 @@ func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
 	tick := time.NewTicker(h.mgr.poll)
 	defer tick.Stop()
 	for {
-		live, finished, err := h.mgr.isScopeLive(id)
+		st, err := h.mgr.scopeStatusOf(id)
 		if err != nil {
 			return RunResult{}, err
 		}
-		if finished {
+		switch st {
+		case statusFinished:
 			r, ok, rerr := readJ[RunResult](resP)
 			if rerr != nil {
 				return RunResult{}, rerr
@@ -425,8 +490,9 @@ func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
 				return RunResult{}, ErrScopeNotLive
 			}
 			return r, resultErr(r)
-		}
-		if !live {
+		case statusOrphaned:
+			return RunResult{}, fmt.Errorf("%w: orphaned driver holds %s", ErrScopeNotLive, driverLockFile)
+		case statusDead:
 			return RunResult{}, ErrScopeNotLive
 		}
 		select {
@@ -445,19 +511,22 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	live, finished, err := m.isScopeLive(id)
+	dir := m.scopeDir(id)
+	resP := filepath.Join(dir, resultFile)
+	st, err := m.scopeStatusOf(id)
 	if err != nil {
 		return err
 	}
-	if finished {
-		return nil
-	}
-	if !live {
+	switch st {
+	case statusFinished:
+		return checkStoppedResult(resP)
+	case statusOrphaned:
+		return m.stopOrphaned(ctx, id, meta)
+	case statusDead:
 		return ErrScopeNotLive
 	}
 	defer maskInterrupt()()
 
-	dir := m.scopeDir(id)
 	if err := writeFileAtomic(filepath.Join(dir, stopRequestedFile), []byte("1\n")); err != nil {
 		return err
 	}
@@ -465,23 +534,17 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	defer timer.Stop()
 	tick := time.NewTicker(m.poll)
 	defer tick.Stop()
-	resP := filepath.Join(dir, resultFile)
 	for {
-		live, finished, err := m.isScopeLive(id)
+		st, err := m.scopeStatusOf(id)
 		if err != nil {
 			return err
 		}
-		if finished {
-			r, ok, rerr := readJ[RunResult](resP)
-			if rerr != nil || !ok {
-				return fmt.Errorf("%w: unreadable result: %v", ErrTeardownFailed, rerr)
-			}
-			if r.ExitState == ExitUnproven || strings.Contains(r.Error, ErrTeardownFailed.Error()) {
-				return fmt.Errorf("%w: %s", ErrTeardownFailed, r.Error)
-			}
-			return nil
-		}
-		if !live {
+		switch st {
+		case statusFinished:
+			return checkStoppedResult(resP)
+		case statusOrphaned:
+			return m.stopOrphaned(ctx, id, meta)
+		case statusDead:
 			return fmt.Errorf("%w: exited without result", ErrTeardownFailed)
 		}
 		select {
@@ -494,33 +557,147 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	}
 }
 
-func (m *Manager) isScopeLive(id string) (live, finished bool, err error) {
-	dir, resP := m.scopeDir(id), filepath.Join(m.scopeDir(id), resultFile)
+func (m *Manager) stopOrphaned(ctx context.Context, id string, meta ScopeMeta) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer maskInterrupt()()
+
+	dir := m.scopeDir(id)
+	resP, drvLockP := filepath.Join(dir, resultFile), filepath.Join(dir, driverLockFile)
+	supLock, locked, err := tryLockFileRetry(filepath.Join(dir, supervisorLockFile), 500*time.Millisecond, 5*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return fmt.Errorf("%w: supervisor lock busy during orphan recovery", ErrTeardownFailed)
+	}
+	defer unlockFile(supLock)
+
 	if _, ok, err := readJ[RunResult](resP); err != nil {
-		return false, false, err
+		return err
 	} else if ok {
-		return false, true, nil
+		return checkStoppedResult(resP)
 	}
-	if f, locked, err := tryLockFile(filepath.Join(dir, supervisorLockFile)); err != nil {
-		return false, false, err
-	} else if !locked {
-		return true, false, nil
+	if held, _, err := isFileLocked(filepath.Join(dir, startupLockFile)); err != nil {
+		return err
+	} else if held {
+		return fmt.Errorf("%w: startup lock busy during orphan recovery", ErrTeardownFailed)
+	}
+	if held, _, err := isFileLocked(drvLockP); err != nil {
+		return err
+	} else if !held {
+		return ErrScopeNotLive
+	}
+	ds, ok, err := readJ[driverState](filepath.Join(dir, driverStateFile))
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrTeardownFailed, driverStateFile, err)
+	}
+	if !ok || ds.PGID <= 0 {
+		return fmt.Errorf("%w: orphaned driver missing recorded pgid", ErrTeardownFailed)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// While driver.lock is held, the kernel cannot recycle ds.PGID on Linux or Darwin.
+	if held, _, err := isFileLocked(drvLockP); err != nil {
+		return err
+	} else if !held {
+		return ErrScopeNotLive
+	}
+	grace := time.Duration(meta.TeardownGraceNs)
+	if grace <= 0 {
+		grace = defaultTeardownGrace
+	}
+	tErr := terminateDriverGroup(ds.PGID, grace, m.poll)
+	groupDead := isDriverGroupDead(probeGroup(ds.PGID), ds.PGID)
+	var (
+		held bool
+		lerr error
+	)
+	if groupDead {
+		held, lerr = waitFileUnlocked(drvLockP, grace, m.poll)
 	} else {
-		unlockFile(f)
+		held, _, lerr = isFileLocked(drvLockP)
+	}
+	if tErr != nil || !groupDead || lerr != nil || held {
+		return fmt.Errorf("%w: orphan teardown incomplete (term=%v groupDead=%t lockHeld=%t lockErr=%v)", ErrTeardownFailed, tErr, groupDead, held, lerr)
+	}
+	return writeJ(resP, RunResult{
+		RequestID: id, CompletedAt: time.Now().UTC(), ExitCode: -1,
+		ExitState: ExitProven, Stopped: true,
+		StdoutPath: filepath.Join(dir, stdoutFile), StderrPath: filepath.Join(dir, stderrFile),
+	})
+}
+
+func (m *Manager) scopeStatusOf(id string) (scopeStatus, error) {
+	dir := m.scopeDir(id)
+	resP := filepath.Join(dir, resultFile)
+	if _, ok, err := readJ[RunResult](resP); err != nil {
+		return statusDead, err
+	} else if ok {
+		return statusFinished, nil
+	}
+	if held, _, err := isFileLocked(filepath.Join(dir, startupLockFile)); err != nil {
+		return statusDead, err
+	} else if held {
+		return statusLive, nil
+	}
+	if held, _, err := isFileLocked(filepath.Join(dir, supervisorLockFile)); err != nil {
+		return statusDead, err
+	} else if held {
+		return statusLive, nil
 	}
 	if _, ok, err := readJ[RunResult](resP); err != nil {
-		return false, false, err
+		return statusDead, err
 	} else if ok {
-		return false, true, nil
+		return statusFinished, nil
 	}
-	if f, locked, err := tryLockFile(filepath.Join(dir, startupLockFile)); err != nil {
-		return false, false, err
-	} else if !locked {
-		return true, false, nil
-	} else {
-		unlockFile(f)
+	if held, _, err := isFileLocked(filepath.Join(dir, driverLockFile)); err != nil {
+		return statusDead, err
+	} else if held {
+		return statusOrphaned, nil
 	}
-	return false, false, nil
+	// Re-check supervisor.lock and result.json in case stopOrphaned completed concurrently.
+	if held, _, err := isFileLocked(filepath.Join(dir, supervisorLockFile)); err != nil {
+		return statusDead, err
+	} else if held {
+		return statusLive, nil
+	}
+	if _, ok, err := readJ[RunResult](resP); err != nil {
+		return statusDead, err
+	} else if ok {
+		return statusFinished, nil
+	}
+	return statusDead, nil
+}
+
+func waitFileUnlocked(path string, timeout, poll time.Duration) (bool, error) {
+	held, _, err := isFileLocked(path)
+	if err != nil || !held {
+		return held, err
+	}
+	dl, tick := time.Now().Add(timeout), time.NewTicker(poll)
+	defer tick.Stop()
+	for time.Now().Before(dl) {
+		<-tick.C
+		held, _, err = isFileLocked(path)
+		if err != nil || !held {
+			return held, err
+		}
+	}
+	return held, err
+}
+
+func checkStoppedResult(resP string) error {
+	r, ok, rerr := readJ[RunResult](resP)
+	if rerr != nil || !ok {
+		return fmt.Errorf("%w: unreadable result: %v", ErrTeardownFailed, rerr)
+	}
+	if r.ExitState != ExitProven || strings.Contains(r.Error, ErrTeardownFailed.Error()) {
+		return fmt.Errorf("%w: %s", ErrTeardownFailed, r.Error)
+	}
+	return nil
 }
 
 func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
