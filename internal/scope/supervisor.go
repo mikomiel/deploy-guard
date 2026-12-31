@@ -467,10 +467,15 @@ func loadSupervisorInputs(scopeDir string) (scopeSpec, driver.Request, error) {
 	if badAbs(spec.Command) || (spec.Dir != "" && badAbs(spec.Dir)) || hasNull(spec.Args) || hasBadLines(spec.Env) {
 		return spec, driver.Request{}, ErrInvalidConfig
 	}
+	switch spec.Backend {
+	case "", BackendProcessGroup, BackendSystemd:
+	default:
+		return spec, driver.Request{}, fmt.Errorf("%w: backend %q", ErrInvalidConfig, spec.Backend)
+	}
 	if err := spec.Limits.Validate(); err != nil {
 		return spec, driver.Request{}, err
 	}
-	if spec.Limits != (Limits{}) {
+	if spec.Limits != (Limits{}) && spec.Backend != BackendSystemd {
 		return spec, driver.Request{}, ErrBackendUnavailable
 	}
 	reqBytes, err := os.ReadFile(filepath.Join(scopeDir, requestFile))
