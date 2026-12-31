@@ -918,4 +918,74 @@ func TestSystemdScope(t *testing.T) {
 			t.Fatalf("expected owned unit stop on cancel, got %d", r.stopCount(cUnit))
 		}
 	})
+
+	t.Run("stop-recovers-after-interrupted-stop-before-result", func(t *testing.T) {
+		r, stateDir := newFakeSystemdRunner(), t.TempDir()
+		defer r.close()
+		m := mkMgr(t, stateDir, r, "run", false)
+		id := "req-sd-interrupted"
+		unit, _ := m.UnitName(id)
+		tok := strings.Repeat("c", 32)
+		dir := m.scopeDir(id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJ(filepath.Join(dir, metaFile), ScopeMeta{
+			RequestID: id, Backend: BackendSystemd, UnitName: unit, OwnerToken: tok,
+			StartedAt: time.Now().UTC(), Command: exe, DriverVerb: string(driver.VerbRun),
+			TeardownGraceNs: int64(50 * time.Millisecond),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.mu.Lock()
+		r.units[unit] = &fakeUnit{desc: m.unitDescription(tok), live: true, loadState: "loaded", activeState: "active", subState: "running"}
+		sctx, cancel := context.WithCancel(ctx)
+		var failedOnce bool
+		r.onStop = func(u string) error {
+			if u == unit {
+				r.mu.Lock()
+				r.showHook = func(su string) (string, error, bool) {
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					if su == unit && !failedOnce {
+						failedOnce = true
+						return "", context.Canceled, true
+					}
+					return "", nil, false
+				}
+				r.mu.Unlock()
+				cancel()
+			}
+			return nil
+		}
+		r.mu.Unlock()
+
+		// First Stop cancels after systemctl stop finishes but before result.json is written.
+		if err := m.Stop(sctx, id); err == nil {
+			t.Fatal("expected interrupted Stop to fail")
+		}
+		if _, err := os.Stat(filepath.Join(dir, stopRequestedFile)); err != nil {
+			t.Fatalf("stop.requested missing after interrupted Stop: %v", err)
+		}
+		if _, ok, err := readJ[RunResult](filepath.Join(dir, resultFile)); err != nil || ok {
+			t.Fatalf("result.json should be absent after interrupted Stop: ok=%t err=%v", ok, err)
+		}
+		// Retry on a dead unit with stop.requested present finalizes Stopped/ExitProven.
+		if err := m.Stop(ctx, id); err != nil {
+			t.Fatalf("retry Stop=%v want nil", err)
+		}
+		rh, live, err := m.Reattach(ctx, id)
+		if err != nil || live || rh == nil {
+			t.Fatalf("Reattach after recovery=(%v, %t, %v)", rh, live, err)
+		}
+		if res, err := rh.Wait(ctx); err != nil || !res.Stopped || res.ExitState != ExitProven {
+			t.Fatalf("Wait after recovery=(%+v, %v)", res, err)
+		}
+		if err := m.Stop(ctx, id); err != nil {
+			t.Fatalf("idempotent Stop=%v want nil", err)
+		}
+		if r.stopCount(unit) != 1 {
+			t.Fatalf("expected exactly 1 systemctl stop, got %d", r.stopCount(unit))
+		}
+	})
 }

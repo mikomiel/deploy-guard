@@ -512,6 +512,9 @@ func (m *Manager) stopSystemdUnit(ctx context.Context, id string, meta ScopeMeta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if meta.OwnerToken == "" {
+		return fmt.Errorf("%w: missing owner token for %s", ErrTeardownFailed, meta.UnitName)
+	}
 	defer maskInterrupt()()
 
 	dir := m.scopeDir(id)
@@ -519,6 +522,18 @@ func (m *Manager) stopSystemdUnit(ctx context.Context, id string, meta ScopeMeta
 	grace := time.Duration(meta.TeardownGraceNs)
 	if grace <= 0 {
 		grace = defaultTeardownGrace
+	}
+	// Verify ownership and persist teardown intent before stopping so an interrupted
+	// Stop can safely finish result.json on retry after locks are released.
+	p, err := m.probeSystemdUnit(ctx, meta.UnitName)
+	if err != nil {
+		return err
+	}
+	if p.live && !m.unitOwned(p, meta.OwnerToken) {
+		return fmt.Errorf("%w: refusing to stop unowned systemd unit %s", ErrTeardownFailed, meta.UnitName)
+	}
+	if err := writeFileAtomic(filepath.Join(dir, stopRequestedFile), []byte("1\n")); err != nil {
+		return err
 	}
 	if err := m.stopUnitAndVerifyDead(ctx, meta.UnitName, meta.OwnerToken, grace); err != nil {
 		return err
@@ -536,6 +551,16 @@ func (m *Manager) stopSystemdUnit(ctx context.Context, id string, meta ScopeMeta
 		return err
 	} else if ok {
 		return checkStoppedResult(resP)
+	}
+	if held, _, err := isFileLocked(filepath.Join(dir, startupLockFile)); err != nil {
+		return err
+	} else if held {
+		return fmt.Errorf("%w: startup lock busy after stopping %s", ErrTeardownFailed, meta.UnitName)
+	}
+	if p, perr := m.probeSystemdUnit(ctx, meta.UnitName); perr != nil {
+		return fmt.Errorf("%w: re-probe %s: %w", ErrTeardownFailed, meta.UnitName, perr)
+	} else if p.live {
+		return fmt.Errorf("%w: systemd unit %s live after stop", ErrTeardownFailed, meta.UnitName)
 	}
 	held, lerr := waitFileUnlocked(drvLockP, grace, m.poll)
 	if lerr != nil || held {

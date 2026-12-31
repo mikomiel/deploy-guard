@@ -615,6 +615,7 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	defer maskInterrupt()()
 	switch st {
 	case statusFinished:
 		if meta.Backend == BackendSystemd {
@@ -627,9 +628,15 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 		}
 		return m.stopOrphaned(ctx, id, meta)
 	case statusDead:
+		if meta.Backend == BackendSystemd {
+			if stopped, serr := stopRequested(filepath.Join(dir, stopRequestedFile)); serr != nil {
+				return serr
+			} else if stopped {
+				return m.stopSystemdUnit(ctx, id, meta)
+			}
+		}
 		return ErrScopeNotLive
 	}
-	defer maskInterrupt()()
 
 	if err := writeFileAtomic(filepath.Join(dir, stopRequestedFile), []byte("1\n")); err != nil {
 		return err
