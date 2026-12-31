@@ -84,6 +84,10 @@ func TestBranchAndCommits(t *testing.T) {
 			wri(w, 200, `{"commit":{"id":"`+shaA+`"},"protected":true,"enable_status_check":true,"status_check_contexts":["lint","build"]}`)
 		case "/api/v1/repos/org/repo/branches/rel%2Fv1":
 			wri(w, 200, `{"commit":{"id":"`+shaB+`"},"protected":false,"status_check_contexts":null}`)
+		case "/api/v1/repos/org/repo/branches/chkoff":
+			wri(w, 200, `{"commit":{"id":"`+shaA+`"},"protected":true,"enable_status_check":false,"status_check_contexts":["build"]}`)
+		case "/api/v1/repos/org/repo/branches/unpctx":
+			wri(w, 200, `{"commit":{"id":"`+shaB+`"},"protected":false,"status_check_contexts":["build"]}`)
 		case "/api/v1/repos/org/repo/branches/noprot":
 			wri(w, 200, `{"commit":{"id":"`+shaA+`"}}`)
 		case "/api/v1/repos/org/repo/branches/noesc":
@@ -111,7 +115,15 @@ func TestBranchAndCommits(t *testing.T) {
 			if strings.HasPrefix(r.URL.Path, "/api/v1/") && (q.Get("stat") != "false" || q.Get("verification") != "false" || q.Get("files") != "false") {
 				t.Error("flags")
 			}
-			if q.Get("sha") == "loop" || q.Get("page") == "1" {
+			if q.Get("sha") == "loop" {
+				wri(w, 200, fmt.Sprintf(`[{"sha":"%040x","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]},{"sha":"%040x","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]`, 1, 2))
+			} else if q.Get("sha") == fmt.Sprintf("%040x", 1) {
+				p := 2
+				if q.Get("page") == "3" {
+					p = 3
+				}
+				wri(w, 200, fmt.Sprintf(`[{"sha":"%040x","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]},{"sha":"%040x","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]`, p*2-1, p*2))
+			} else if q.Get("page") == "1" {
 				wri(w, 200, p1)
 			} else {
 				wri(w, 200, p2)
@@ -148,6 +160,12 @@ func TestBranchAndCommits(t *testing.T) {
 		eq(t, "head", err, ErrBadSchema)
 		_, err = tc.c.Commits(bg, "loop", 10)
 		eq(t, "maxPages", err, ErrBadSchema)
+	}
+	if bh, err := fj.BranchHead(bg, "chkoff"); err != nil || bh.SHA != shaA || !bh.Protected || bh.RequiredChecks == nil || len(bh.RequiredChecks) != 0 {
+		t.Fatalf("fj chkoff: %+v %v", bh, err)
+	}
+	if bh, err := fj.BranchHead(bg, "unpctx"); err != nil || bh.SHA != shaB || bh.Protected || bh.RequiredChecks == nil || len(bh.RequiredChecks) != 0 {
+		t.Fatalf("fj unpctx: %+v %v", bh, err)
 	}
 	if bh, err := gh.BranchHead(bg, "en"); err != nil || bh.SHA != shaA || !bh.Protected || !slices.Equal(bh.RequiredChecks, []string{"build", "vet"}) {
 		t.Fatalf("gh en: %+v %v", bh, err)
@@ -302,4 +320,80 @@ func TestSecurityAndErrors(t *testing.T) {
 	if s := aggregateVerdict(shaA, []CheckContext{{"a", vp, false}, {"b", vu, false}}); s.Verdict != vu {
 		t.Fatalf("unavail>pass: %+v", s)
 	}
+}
+
+func TestCommitsAnchorAndOverlap(t *testing.T) {
+	cobj := func(s string) string {
+		return fmt.Sprintf(`{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}`, s)
+	}
+	var page2SHA string
+	var overlap bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("page") == "1" {
+			if overlap {
+				wri(w, 200, "["+cobj(shaC)+","+cobj(shaB)+"]")
+				return
+			}
+			wri(w, 200, "["+cobj(shaA)+","+cobj(shaB)+"]")
+			return
+		}
+		page2SHA = q.Get("sha")
+		if overlap {
+			wri(w, 200, "["+cobj(shaB)+","+cobj(shaA)+"]")
+			return
+		}
+		wri(w, 200, "["+cobj(shaC)+"]")
+	}))
+	t.Cleanup(srv.Close)
+	bg := context.Background()
+	gh, _ := NewGitHubClient(cfg(srv.URL))
+	cs, err := gh.Commits(bg, "main", 3)
+	if err != nil || page2SHA != shaA || len(cs) != 3 || cs[0].SHA != shaA || cs[2].SHA != shaC {
+		t.Fatalf("anchor: sha=%q cs=%+v err=%v", page2SHA, cs, err)
+	}
+	overlap = true
+	_, err = gh.Commits(bg, "main", 3)
+	eq(t, "overlap", err, ErrBadSchema)
+}
+
+func TestCheckRunsDriftAndDupID(t *testing.T) {
+	var calls int
+	var dup bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/check-runs") {
+			wri(w, 200, sj("pending", 0))
+			return
+		}
+		calls++
+		if dup {
+			wri(w, 200, cj(2, ok(1, "a", "success"), ok(1, "a", "success")))
+			return
+		}
+		switch calls {
+		case 1:
+			wri(w, 200, cj(2, ok(1, "a", "success")))
+		case 2, 4:
+			wri(w, 200, cj(2, ok(2, "b", "success")))
+		case 3:
+			wri(w, 200, cj(2, ci(1, "a", "in_progress", "")))
+		default:
+			t.Errorf("unexpected check-runs call %d", calls)
+			wri(w, 500, "")
+		}
+	}))
+	t.Cleanup(srv.Close)
+	bg := context.Background()
+	c := cfg(srv.URL)
+	c.PageLimit = 1
+	gh, _ := NewGitHubClient(c)
+	sum, err := gh.CheckVerdict(bg, shaA)
+	if !errors.Is(err, ErrUnavailable) || sum.Verdict == vp || calls != 4 {
+		t.Fatalf("drift: calls=%d sum=%+v err=%v", calls, sum, err)
+	}
+	dup = true
+	c.PageLimit = 2
+	gh2, _ := NewGitHubClient(c)
+	_, err = gh2.CheckVerdict(bg, shaA)
+	eq(t, "dup id", err, ErrBadSchema)
 }

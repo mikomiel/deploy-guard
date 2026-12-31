@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -247,9 +248,9 @@ func (c *httpClient) BranchHead(ctx context.Context, branch string) (BranchHead,
 	if raw.Protected == nil {
 		return BranchHead{}, ErrBadSchema
 	}
-	sha, req := raw.Commit.ID, raw.StatusCheckContexts
+	sha, req := raw.Commit.ID, []string(nil)
 	if c.github {
-		sha, req = raw.Commit.SHA, nil
+		sha = raw.Commit.SHA
 		if *raw.Protected {
 			if raw.Protection == nil {
 				return BranchHead{}, ErrBadSchema
@@ -267,6 +268,9 @@ func (c *httpClient) BranchHead(ctx context.Context, branch string) (BranchHead,
 	} else if *raw.Protected {
 		if raw.EnableStatusCheck == nil || (*raw.EnableStatusCheck && raw.StatusCheckContexts == nil) {
 			return BranchHead{}, ErrBadSchema
+		}
+		if *raw.EnableStatusCheck {
+			req = raw.StatusCheckContexts
 		}
 	}
 	if !validSHA(sha) {
@@ -286,13 +290,14 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 	if want <= 0 {
 		want = c.pageLimit
 	}
-	expectSHA, out := validSHA(ref), make([]CommitInfo, 0, min(want, c.pageLimit))
+	expectSHA, anchor := validSHA(ref), ref
+	seen, out := make(map[string]bool), make([]CommitInfo, 0, min(want, c.pageLimit))
 	for page := 1; ; page++ {
 		if page > c.maxPages {
 			return nil, ErrBadSchema
 		}
 		q := c.pageValues(page)
-		q.Set("sha", ref)
+		q.Set("sha", anchor)
 		if !c.github {
 			q.Set("stat", "false")
 			q.Set("verification", "false")
@@ -317,9 +322,10 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 		}
 		for _, it := range raw {
 			ts, err := time.Parse(time.RFC3339Nano, it.Commit.Committer.Date)
-			if !validSHA(it.SHA) || err != nil {
+			if !validSHA(it.SHA) || err != nil || seen[it.SHA] {
 				return nil, ErrBadSchema
 			}
+			seen[it.SHA] = true
 			ps := make([]string, len(it.Parents))
 			for i, p := range it.Parents {
 				if !validSHA(p.SHA) {
@@ -331,6 +337,9 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 			if len(out) == want {
 				return out, nil
 			}
+		}
+		if page == 1 && !expectSHA && len(raw) > 0 {
+			anchor = raw[0].SHA
 		}
 		if len(raw) < c.pageLimit {
 			return out, nil
@@ -423,47 +432,75 @@ func (c *httpClient) CheckVerdict(ctx context.Context, ref string) (CheckSummary
 		return CheckSummary{}, ErrBadSchema
 	}
 	if c.github {
+		pass1, total, err := c.fetchCheckRuns(ctx, ref)
+		if err != nil {
+			return CheckSummary{}, err
+		}
+		if total > c.pageLimit {
+			pass2, total2, err := c.fetchCheckRuns(ctx, ref)
+			if err != nil {
+				return CheckSummary{}, err
+			}
+			if total2 != total || !maps.Equal(pass1, pass2) {
+				return CheckSummary{}, ErrUnavailable
+			}
+		}
 		type entry struct {
 			id int64
 			cc CheckContext
 		}
 		byName := make(map[string]entry)
-		err = c.paginate(false, func(page int) (int, string, int, error) {
-			var raw struct {
-				TotalCount *int `json:"total_count"`
-				CheckRuns  []struct {
-					ID         *int64 `json:"id"`
-					Name       string `json:"name"`
-					Status     string `json:"status"`
-					Conclusion string `json:"conclusion"`
-				} `json:"check_runs"`
+		for id, r := range pass1 {
+			v, run, _ := mapCheckRun(r.status, r.conclusion)
+			if p, ok := byName[r.name]; !ok || id > p.id {
+				byName[r.name] = entry{id, CheckContext{r.name, v, run}}
 			}
-			if err := c.getJSON(ctx, c.repoBase+"/commits/"+ref+"/check-runs?"+c.pageValues(page).Encode(), &raw); err != nil {
-				return 0, "", 0, err
-			}
-			if raw.TotalCount == nil || *raw.TotalCount < 0 || raw.CheckRuns == nil {
-				return 0, "", 0, ErrBadSchema
-			}
-			for _, r := range raw.CheckRuns {
-				name := strings.TrimSpace(r.Name)
-				v, run, err := mapCheckRun(r.Status, r.Conclusion)
-				if r.ID == nil || *r.ID < 0 || name == "" || err != nil {
-					return 0, "", 0, ErrBadSchema
-				}
-				if p, ok := byName[name]; !ok || *r.ID > p.id {
-					byName[name] = entry{*r.ID, CheckContext{name, v, run}}
-				}
-			}
-			return *raw.TotalCount, "", len(raw.CheckRuns), nil
-		})
-		if err != nil {
-			return CheckSummary{}, err
 		}
 		for _, e := range byName {
 			checks = append(checks, e.cc)
 		}
 	}
 	return aggregateVerdict(ref, checks), nil
+}
+
+type runSnap struct{ name, status, conclusion string }
+
+func (c *httpClient) fetchCheckRuns(ctx context.Context, ref string) (map[int64]runSnap, int, error) {
+	runs := make(map[int64]runSnap)
+	var total int
+	err := c.paginate(false, func(page int) (int, string, int, error) {
+		var raw struct {
+			TotalCount *int `json:"total_count"`
+			CheckRuns  []struct {
+				ID         *int64 `json:"id"`
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"check_runs"`
+		}
+		if err := c.getJSON(ctx, c.repoBase+"/commits/"+ref+"/check-runs?"+c.pageValues(page).Encode(), &raw); err != nil {
+			return 0, "", 0, err
+		}
+		if raw.TotalCount == nil || *raw.TotalCount < 0 || raw.CheckRuns == nil {
+			return 0, "", 0, ErrBadSchema
+		}
+		for _, r := range raw.CheckRuns {
+			name := strings.TrimSpace(r.Name)
+			if _, _, err := mapCheckRun(r.Status, r.Conclusion); r.ID == nil || *r.ID < 0 || name == "" || err != nil {
+				return 0, "", 0, ErrBadSchema
+			}
+			if _, dup := runs[*r.ID]; dup {
+				return 0, "", 0, ErrBadSchema
+			}
+			runs[*r.ID] = runSnap{name, r.Status, r.Conclusion}
+		}
+		total = *raw.TotalCount
+		return total, "", len(raw.CheckRuns), nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return runs, total, nil
 }
 
 func mapStatusState(st string, warn bool) (contract.Verdict, bool, error) {
