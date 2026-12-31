@@ -6,7 +6,8 @@ ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
 WORKDIR /src
-# Zero third-party dependencies; add go.sum and go mod download when deps are introduced.
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
     go build -trimpath -ldflags "-s -w -X github.com/mikomiel/deploy-guard/internal/buildinfo.versionOverride=${VERSION}" \
