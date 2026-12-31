@@ -4,6 +4,8 @@ package scope
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	j2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -21,7 +24,10 @@ import (
 	"github.com/mikomiel/deploy-guard/internal/driver"
 )
 
-const defPoll = 50 * time.Millisecond
+const (
+	defPoll       = 50 * time.Millisecond
+	scopeTokenEnv = "DEPLOY_GUARD_SCOPE_TOKEN"
+)
 
 var (
 	ErrInvalidConfig      = errors.New("invalid scope config")
@@ -78,9 +84,11 @@ type ScopeMeta struct {
 	RequestID       string    `json:"request_id"`
 	Backend         Backend   `json:"backend"`
 	Pending         bool      `json:"pending,omitzero"`
+	Token           string    `json:"token,omitzero"`
 	UnitName        string    `json:"unit_name,omitzero"`
 	PID             int       `json:"pid,omitzero"`
 	PGID            int       `json:"pgid,omitzero"`
+	StartTicks      string    `json:"start_ticks,omitzero"`
 	StartedAt       time.Time `json:"started_at"`
 	Command         string    `json:"command"`
 	DriverVerb      string    `json:"driver_verb"`
@@ -136,13 +144,17 @@ func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
 			return r, errOr(e, r)
 		}
 	}
+	g := time.Duration(h.meta.TeardownGraceNs)
+	if g <= 0 {
+		g = 5 * time.Second
+	}
 	t := time.NewTicker(h.mgr.poll)
 	defer t.Stop()
 	for {
 		if r, ok, e := h.Result(); e != nil || ok {
 			return r, errOr(e, r)
 		}
-		if !isProcessGroupAlive(h.meta.PID, h.meta.PGID) {
+		if !isProcessGroupAlive(h.meta.PID, h.meta.PGID, h.meta.StartTicks) {
 			lockF, locked, e := tryLockFile(h.mgr.sf(h.meta.RequestID, "reaper.lock"))
 			if e != nil {
 				return RunResult{}, e
@@ -157,6 +169,8 @@ func (h *Handle) Wait(ctx context.Context) (RunResult, error) {
 				unlockFile(lockF)
 				return r, fe
 			}
+		} else if ex, e := h.mgr.outputExceeded(h.meta); e == nil && ex {
+			_ = terminateProcessGroup(h.meta.PID, h.meta.PGID, h.meta.StartTicks, g, h.mgr.poll)
 		}
 		select {
 		case <-ctx.Done():
@@ -189,7 +203,10 @@ func (m *Manager) UnitName(id string) (string, error) {
 	return m.prefix + id + ".service", nil
 }
 
-func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Request) (*Handle, error) {
+func (m *Manager) Start(ctx context.Context, id string, s ExecSpec, req driver.Request) (*Handle, error) {
+	if e := ctx.Err(); e != nil {
+		return nil, e
+	}
 	if e := validID(id); e != nil || (req.RequestID != "" && req.RequestID != id) {
 		return nil, ErrInvalidRequestID
 	}
@@ -204,7 +221,7 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 		s.MaxOutputBytes = driver.MaxMessageBytes
 	}
 	if s.MaxStderrBytes <= 0 {
-		s.MaxStderrBytes = 64 << 10
+		s.MaxStderrBytes = 4 << 20
 	}
 	if s.TeardownGrace <= 0 {
 		s.TeardownGrace = 5 * time.Second
@@ -217,6 +234,11 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 	if e != nil {
 		return nil, e
 	}
+	var tok [16]byte
+	if _, e = rand.Read(tok[:]); e != nil {
+		return nil, e
+	}
+	token := hex.EncodeToString(tok[:])
 	sd := filepath.Join(m.dir, "scopes", id)
 	if e = os.MkdirAll(filepath.Dir(sd), 0o700); e != nil {
 		return nil, e
@@ -249,7 +271,7 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 		}
 		defer out[i].Close()
 	}
-	meta := ScopeMeta{RequestID: id, Backend: BackendProcessGroup, Pending: true, StartedAt: time.Now().UTC(), Command: s.Command, DriverVerb: string(req.Verb), MaxOutputBytes: s.MaxOutputBytes, MaxStderrBytes: s.MaxStderrBytes, TeardownGraceNs: int64(s.TeardownGrace)}
+	meta := ScopeMeta{RequestID: id, Backend: BackendProcessGroup, Pending: true, Token: token, StartedAt: time.Now().UTC(), Command: s.Command, DriverVerb: string(req.Verb), MaxOutputBytes: s.MaxOutputBytes, MaxStderrBytes: s.MaxStderrBytes, TeardownGraceNs: int64(s.TeardownGrace)}
 	if e = writeJ(m.sf(id, "meta.json"), meta); e != nil {
 		return nil, e
 	}
@@ -265,31 +287,65 @@ func (m *Manager) Start(_ context.Context, id string, s ExecSpec, req driver.Req
 			unlockFile(lockF)
 		}
 	}()
+	if e = ctx.Err(); e != nil {
+		return nil, e
+	}
+	env := slices.DeleteFunc(slices.Clone(s.Env), func(v string) bool {
+		return strings.HasPrefix(v, scopeTokenEnv+"=")
+	})
+	env = append(env, scopeTokenEnv+"="+token)
 	cmd := exec.Command(s.Command, append(slices.Clone(s.Args), string(req.Verb))...)
-	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = s.Dir, slices.Clone(s.Env), inf, out[0], out[1]
+	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = s.Dir, env, inf, out[0], out[1]
 	configureProcGroup(cmd)
 	if e = cmd.Start(); e != nil {
 		return nil, e
 	}
 	started = true
 	meta.Pending, meta.PID, meta.PGID = false, cmd.Process.Pid, processPGID(cmd.Process.Pid)
+	meta.StartTicks = processStartTicks(meta.PID)
 	if e = writeJ(m.sf(id, "meta.json"), meta); e != nil {
-		_ = terminateProcessGroup(meta.PID, meta.PGID, s.TeardownGrace, m.poll)
+		termErr := terminateProcessGroup(meta.PID, meta.PGID, meta.StartTicks, s.TeardownGrace, m.poll)
+		_ = cmd.Wait()
 		unlockFile(lockF)
+		if termErr == nil {
+			_ = os.RemoveAll(sd)
+		}
 		return nil, e
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer unlockFile(lockF)
+		watchStop, watchDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			t := time.NewTicker(m.poll)
+			defer t.Stop()
+			for {
+				if ex, e := m.outputExceeded(meta); e == nil && ex {
+					_ = terminateProcessGroup(meta.PID, meta.PGID, meta.StartTicks, s.TeardownGrace, m.poll)
+					return
+				}
+				select {
+				case <-watchStop:
+					return
+				case <-t.C:
+				}
+			}
+		}()
 		err, code := cmd.Wait(), 0
+		close(watchStop)
+		<-watchDone
 		if err != nil {
 			code = -1
 			if ee, ok := errors.AsType[*exec.ExitError](err); ok && ee.Exited() {
 				code = ee.ExitCode()
 			}
 		}
-		for isProcessGroupAlive(meta.PID, meta.PGID) {
+		for isProcessGroupAlive(meta.PID, meta.PGID, meta.StartTicks) {
+			if ex, e := m.outputExceeded(meta); e == nil && ex {
+				_ = terminateProcessGroup(meta.PID, meta.PGID, meta.StartTicks, s.TeardownGrace, m.poll)
+			}
 			time.Sleep(m.poll)
 		}
 		if m.reaperDelay > 0 {
@@ -327,13 +383,22 @@ func (m *Manager) ListLive(_ context.Context) (map[string]bool, error) {
 		if e != nil {
 			return nil, e
 		}
-		if !ok || meta.Pending {
+		if !ok {
 			return nil, fmt.Errorf("%w: incomplete scope %s", ErrScopeNotLive, id)
 		}
 		if meta.Backend == BackendSystemd {
 			return nil, ErrBackendUnavailable
 		}
-		if isProcessGroupAlive(meta.PID, meta.PGID) {
+		if meta.Pending {
+			var found bool
+			if meta, found, e = m.resolvePending(meta); e != nil {
+				return nil, e
+			}
+			if !found {
+				continue
+			}
+		}
+		if isProcessGroupAlive(meta.PID, meta.PGID, meta.StartTicks) {
 			live[id] = true
 		}
 	}
@@ -351,7 +416,13 @@ func (m *Manager) Reattach(_ context.Context, id string) (*Handle, bool, error) 
 		}
 		return &Handle{mgr: m, meta: meta}, false, nil
 	}
-	if !isProcessGroupAlive(meta.PID, meta.PGID) {
+	if meta.Pending {
+		var found bool
+		if meta, found, e = m.resolvePending(meta); e != nil || !found {
+			return nil, false, e
+		}
+	}
+	if !isProcessGroupAlive(meta.PID, meta.PGID, meta.StartTicks) {
 		return nil, false, nil
 	}
 	return &Handle{mgr: m, meta: meta}, true, nil
@@ -364,8 +435,17 @@ func (m *Manager) Stop(_ context.Context, id string) error {
 	}
 	if _, ok, e := readJ[RunResult](m.sf(id, "result.json")); e != nil {
 		return e
-	} else if ok && !isProcessGroupAlive(meta.PID, meta.PGID) {
+	} else if ok {
 		return nil
+	}
+	if meta.Pending {
+		var found bool
+		if meta, found, e = m.resolvePending(meta); e != nil {
+			return e
+		}
+		if !found {
+			return fmt.Errorf("%w: pending scope %s", ErrScopeNotLive, id)
+		}
 	}
 	if meta.PID <= 0 && meta.PGID <= 0 {
 		return ErrTeardownFailed
@@ -380,7 +460,7 @@ func (m *Manager) Stop(_ context.Context, id string) error {
 	if e = writeAtomic(m.sf(id, "stop.requested"), []byte("1\n")); e != nil {
 		return e
 	}
-	if e = terminateProcessGroup(meta.PID, meta.PGID, g, m.poll); e != nil {
+	if e = terminateProcessGroup(meta.PID, meta.PGID, meta.StartTicks, g, m.poll); e != nil {
 		return fmt.Errorf("%w: %w", ErrTeardownFailed, e)
 	}
 	dl := time.Now().Add(max(g, 5*time.Second))
@@ -424,14 +504,14 @@ func (m *Manager) finalize(meta ScopeMeta, code int, stopped bool) (RunResult, e
 	}
 	op, ep := m.sf(meta.RequestID, "stdout.log"), m.sf(meta.RequestID, "stderr.log")
 	raw, outT, outE := readBounded(op, meta.MaxOutputBytes)
-	_, errT, _ := readBounded(ep, meta.MaxStderrBytes)
+	_, errT, errE := readBounded(ep, meta.MaxStderrBytes)
 	r := RunResult{RequestID: meta.RequestID, CompletedAt: time.Now().UTC(), ExitCode: code, Stopped: stopped, StdoutPath: op, StderrPath: ep, StdoutTruncated: outT, StderrTruncated: errT}
 	if !stopped {
 		var ee error
 		switch {
-		case outE != nil:
-			ee = outE
-		case outT:
+		case outE != nil || errE != nil:
+			ee = errors.Join(outE, errE)
+		case outT || errT:
 			ee = ErrOutputTooLarge
 		case code < 0:
 			ee = fmt.Errorf("exit %d", code)
@@ -483,6 +563,63 @@ func (m *Manager) finalize(meta ScopeMeta, code int, stopped bool) (RunResult, e
 	return r, resErr(r)
 }
 
+func (m *Manager) resolvePending(meta ScopeMeta) (ScopeMeta, bool, error) {
+	lockF, locked, e := tryLockFile(m.sf(meta.RequestID, "reaper.lock"))
+	if e != nil {
+		return ScopeMeta{}, false, e
+	}
+	if !locked {
+		return ScopeMeta{}, false, fmt.Errorf("%w: pending scope %s", ErrScopeNotLive, meta.RequestID)
+	}
+	defer unlockFile(lockF)
+	cur, ok, e := readJ[ScopeMeta](m.sf(meta.RequestID, "meta.json"))
+	if e != nil {
+		return ScopeMeta{}, false, e
+	}
+	if !ok {
+		return ScopeMeta{}, false, fmt.Errorf("%w: incomplete scope %s", ErrScopeNotLive, meta.RequestID)
+	}
+	if !cur.Pending {
+		return cur, true, nil
+	}
+	if cur.Backend == BackendSystemd {
+		return ScopeMeta{}, false, ErrBackendUnavailable
+	}
+	if cur.Token == "" || runtime.GOOS != "linux" {
+		return ScopeMeta{}, false, fmt.Errorf("%w: pending scope %s", ErrScopeNotLive, meta.RequestID)
+	}
+	if pid, pgid, st, found := findProcessByToken(cur.Token); found {
+		cur.Pending, cur.PID, cur.PGID, cur.StartTicks = false, pid, pgid, st
+		if e = writeJ(m.sf(cur.RequestID, "meta.json"), cur); e != nil {
+			return ScopeMeta{}, false, e
+		}
+		return cur, true, nil
+	}
+	return cur, false, nil
+}
+
+func (m *Manager) outputExceeded(meta ScopeMeta) (bool, error) {
+	for _, f := range [2]struct {
+		name string
+		lim  int
+	}{{"stdout.log", meta.MaxOutputBytes}, {"stderr.log", meta.MaxStderrBytes}} {
+		if f.lim <= 0 {
+			continue
+		}
+		st, e := os.Stat(m.sf(meta.RequestID, f.name))
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil {
+			return false, e
+		}
+		if st.Size() > int64(f.lim) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
 	if !pgSupported {
 		return ScopeMeta{}, ErrBackendUnavailable
@@ -497,9 +634,6 @@ func (m *Manager) mustMeta(id string) (ScopeMeta, error) {
 	if e == nil && meta.Backend == BackendSystemd {
 		return meta, ErrBackendUnavailable
 	}
-	if e == nil && meta.Pending {
-		return meta, fmt.Errorf("%w: pending scope %s", ErrScopeNotLive, id)
-	}
 	return meta, e
 }
 
@@ -511,10 +645,10 @@ func errOr(e error, r RunResult) error {
 	return resErr(r)
 }
 func resErr(r RunResult) error {
-	if r.Stopped || (!r.StdoutTruncated && r.Error == "") {
+	if r.Stopped || (!r.StdoutTruncated && !r.StderrTruncated && r.Error == "") {
 		return nil
 	}
-	if r.StdoutTruncated {
+	if r.StdoutTruncated || r.StderrTruncated {
 		return fmt.Errorf("%w: %s", ErrOutputTooLarge, r.Error)
 	}
 	if strings.Contains(r.Error, driver.ErrResponseContradiction.Error()) {

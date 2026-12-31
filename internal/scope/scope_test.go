@@ -39,9 +39,18 @@ func TestScopeHelperProcess(t *testing.T) {
 		_, _ = os.Stderr.WriteString("ok\n")
 	case "slow":
 		time.Sleep(400 * time.Millisecond)
-	case "big-slow":
+	case "big-on-term":
+		ch := make(chan os.Signal, 2)
+		signal.Notify(ch, syscall.SIGTERM)
+		_, _ = os.Stderr.WriteString("nt\n")
+		<-ch
 		_, _ = os.Stdout.Write(bytes.Repeat([]byte("y"), 1024))
-		fallthrough
+		time.Sleep(15 * time.Second)
+	case "flood":
+		for range 1500 {
+			_, _ = os.Stderr.Write(bytes.Repeat([]byte("e"), 64))
+			time.Sleep(10 * time.Millisecond)
+		}
 	case "no-term":
 		signal.Notify(make(chan os.Signal, 2), syscall.SIGTERM)
 		_, _ = os.Stderr.WriteString("nt\n")
@@ -126,7 +135,7 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		id, mode string
 		max      int
 		tr       bool
-	}{{"stop", "no-term", 0, false}, {"bigstop", "big-slow", 128, true}} {
+	}{{"stop", "no-term", 0, false}, {"bigstop", "big-on-term", 128, true}} {
 		h := goRun(t, m, tc.id, hs(tc.mode, tc.max, 150*time.Millisecond))
 		time.Sleep(80 * time.Millisecond)
 		chk(t, m.Stop(ctx, tc.id) == nil, tc.id)
@@ -174,6 +183,54 @@ func TestCrossManagerFinalization(t *testing.T) {
 	chk(t, e == nil && r.ExitCode == 0 && r.Response != nil && r.Response.State == contract.StateSucceeded, "delay wait")
 	_, e = dh.Wait(ctx)
 	chk(t, e == nil, "delay owner wait")
+}
+
+func TestReviewRegressions(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	m := mgr(t, dir)
+	selfPID, selfPGID := os.Getpid(), processPGID(os.Getpid())
+
+	_ = os.MkdirAll(filepath.Join(dir, "scopes", "fin"), 0o700)
+	chk(t, writeJ(m.sf("fin", "meta.json"), ScopeMeta{RequestID: "fin", Backend: BackendProcessGroup, PID: selfPID, PGID: selfPGID}) == nil, "fin meta")
+	chk(t, writeJ(m.sf("fin", "result.json"), RunResult{RequestID: "fin", Stopped: true}) == nil, "fin result")
+	chk(t, m.Stop(ctx, "fin") == nil, "fin stop")
+
+	_ = os.MkdirAll(filepath.Join(dir, "scopes", "reuse"), 0o700)
+	chk(t, writeJ(m.sf("reuse", "meta.json"), ScopeMeta{RequestID: "reuse", Backend: BackendProcessGroup, PID: selfPID, PGID: selfPGID, StartTicks: "1"}) == nil, "reuse meta")
+	lv, e := m.ListLive(ctx)
+	rh, ok, er := m.Reattach(ctx, "reuse")
+	chk(t, e == nil && !lv["reuse"] && er == nil && !ok && rh == nil && m.Stop(ctx, "reuse") == nil, "reuse")
+
+	tok := "0123456789abcdef0123456789abcdef"
+	ps := hs("no-term", 0, 150*time.Millisecond)
+	pb, _ := driver.MarshalRequest(driver.Request{Protocol: driver.ProtocolVersion, Verb: driver.VerbRun, RequestID: "pend", Operation: "d"})
+	pc := exec.Command(ps.Command, append(ps.Args, "run")...)
+	pc.Env, pc.Stdin = append(ps.Env, scopeTokenEnv+"="+tok), bytes.NewReader(pb)
+	configureProcGroup(pc)
+	chk(t, pc.Start() == nil, "pend start")
+	defer func() { _ = pc.Process.Kill(); _, _ = pc.Process.Wait() }()
+	_ = os.MkdirAll(filepath.Join(dir, "scopes", "pend"), 0o700)
+	chk(t, writeJ(m.sf("pend", "meta.json"), ScopeMeta{RequestID: "pend", Backend: BackendProcessGroup, Pending: true, Token: tok, MaxOutputBytes: driver.MaxMessageBytes, MaxStderrBytes: 4 << 20, TeardownGraceNs: int64(150 * time.Millisecond)}) == nil, "pend meta")
+	lv, e = m.ListLive(ctx)
+	pm, found, me := readJ[ScopeMeta](m.sf("pend", "meta.json"))
+	chk(t, e == nil && lv["pend"] && me == nil && found && !pm.Pending && pm.PID == pc.Process.Pid && pm.StartTicks != "", "pend list")
+	rh, ok, er = m.Reattach(ctx, "pend")
+	chk(t, er == nil && ok && rh != nil && m.Stop(ctx, "pend") == nil, "pend stop")
+	lv, e = m.ListLive(ctx)
+	chk(t, e == nil && !lv["pend"], "pend dead")
+
+	cc, can := context.WithCancel(ctx)
+	can()
+	_, e = m.Start(cc, "canceled", hs("ok", 0, 0), driver.Request{RequestID: "canceled", Operation: "d"})
+	_, se := os.Stat(filepath.Join(dir, "scopes", "canceled"))
+	chk(t, errors.Is(e, context.Canceled) && errors.Is(se, os.ErrNotExist), "canceled")
+
+	fs := hs("flood", 0, 150*time.Millisecond)
+	fs.MaxStderrBytes = 256
+	start := time.Now()
+	r, e := goRun(t, m, "flood", fs).Wait(ctx)
+	chk(t, errors.Is(e, ErrOutputTooLarge) && r.StderrTruncated && time.Since(start) < 2*time.Second, "flood")
+	chk(t, resErr(RunResult{Stopped: true, StdoutTruncated: true}) == nil && errors.Is(resErr(RunResult{StderrTruncated: true}), ErrOutputTooLarge), "resErr")
 }
 
 func TestSystemdUnavailable(t *testing.T) {
