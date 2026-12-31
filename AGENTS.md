@@ -7,7 +7,9 @@ synthetic data only (for example `/var/lib/deploy-guard` and `example.test`).
 Do not copy real logs, credentials, or host settings.
 
 Before a design change, read `docs/decisions/`. If the task conflicts with an
-active entry, stop and ask the maintainer.
+active entry, stop and ask the maintainer. When a change settles a new design
+decision or deliberate non-goal, propose a new entry in `docs/decisions/`
+rather than rewriting an existing one.
 
 Write structured JSON output to `stdout` and diagnostics to `stderr`. Keep
 untrusted caller input separate from executable paths, driver commands,
