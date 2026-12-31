@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
@@ -29,11 +30,18 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var ids []string
 		stateByID := map[string]contract.RequestState{}
+		deployRefByID := map[string]string{}
 		existing := map[string]bool{}
-		if err := s.loadPairs(ctx, tx, "SELECT id, state FROM requests ORDER BY id ASC", nil, func(id, st string) {
+		if err := s.queryTx(ctx, tx, "SELECT id, state, deploy_ref FROM requests ORDER BY id ASC", nil, func(r *sql.Rows) error {
+			var id, st, ref string
+			if err := r.Scan(&id, &st, &ref); err != nil {
+				return err
+			}
 			ids = append(ids, id)
 			stateByID[id] = contract.RequestState(st)
+			deployRefByID[id] = ref
 			existing[id] = true
+			return nil
 		}); err != nil {
 			return fmt.Errorf("load requests for reconcile: %w", err)
 		}
@@ -48,6 +56,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			snapshots = append(snapshots, wal.DBSnapshot{
 				RequestID: id,
 				State:     stateByID[id],
+				DeployRef: deployRefByID[id],
 				Resources: resByID[id],
 			})
 		}
@@ -80,23 +89,39 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 					if err := s.insertReconciledTx(ctx, tx, act, resJSON, plansJSON, ts); err != nil {
 						return err
 					}
-				} else if len(act.UnresolvedPlans) > 0 || act.TargetState == contract.StateSucceeded {
-					if err := s.execTx(
-						ctx, tx,
-						"UPDATE requests SET state = ?, outcome = ?, reason = ?, unresolved_plans_json = ?, updated_at = ? WHERE id = ?",
-						string(act.TargetState), string(act.Outcome), act.Reason, plansJSON, ts, act.RequestID,
-					); err != nil {
+				} else {
+					cols := []string{"state = ?", "outcome = ?", "reason = ?"}
+					args := []any{string(act.TargetState), string(act.Outcome), act.Reason}
+					if len(act.UnresolvedPlans) > 0 || act.TargetState == contract.StateSucceeded {
+						cols = append(cols, "unresolved_plans_json = ?")
+						args = append(args, plansJSON)
+					}
+					if act.DeployRef != "" {
+						cols = append(cols, "deploy_ref = ?")
+						args = append(args, act.DeployRef)
+					}
+					cols = append(cols, "updated_at = ?")
+					args = append(args, ts, act.RequestID)
+					if err := s.execTx(ctx, tx, "UPDATE requests SET "+strings.Join(cols, ", ")+" WHERE id = ?", args...); err != nil {
 						return fmt.Errorf("adopt terminal %s: %w", act.RequestID, err)
 					}
-				} else if err := s.execTx(
-					ctx, tx,
-					"UPDATE requests SET state = ?, outcome = ?, reason = ?, updated_at = ? WHERE id = ?",
-					string(act.TargetState), string(act.Outcome), act.Reason, ts, act.RequestID,
-				); err != nil {
-					return fmt.Errorf("adopt terminal %s: %w", act.RequestID, err)
 				}
 				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
 					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
+				}
+				if act.LatchFailedDeploy && act.TargetKey != "" && act.DeployRef != "" {
+					fdReason := act.Reason
+					if fdReason == "" {
+						fdReason = "deploy finished with state " + string(act.TargetState)
+					}
+					if err := s.execTx(
+						ctx, tx,
+						`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
+						 VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`,
+						act.TargetKey, act.DeployRef, fdReason, act.RequestID, ts,
+					); err != nil {
+						return fmt.Errorf("record failed deploy for %s: %w", act.RequestID, err)
+					}
 				}
 				applied = append(applied, act)
 			case wal.ActionReleaseUnstartedClaim:
@@ -130,20 +155,22 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				if err := s.insertReconciledTx(ctx, tx, act, resJSON, "[]", ts); err != nil {
 					return err
 				}
-			} else if act.Reason != "" {
-				if err := s.execTx(
-					ctx, tx,
-					"UPDATE requests SET state = ?, outcome = ?, reason = ?, updated_at = ? WHERE id = ?",
-					string(act.TargetState), string(act.Outcome), act.Reason, ts, act.RequestID,
-				); err != nil {
+			} else {
+				cols := []string{"state = ?", "outcome = ?"}
+				args := []any{string(act.TargetState), string(act.Outcome)}
+				if act.Reason != "" {
+					cols = append(cols, "reason = ?")
+					args = append(args, act.Reason)
+				}
+				if act.DeployRef != "" {
+					cols = append(cols, "deploy_ref = ?")
+					args = append(args, act.DeployRef)
+				}
+				cols = append(cols, "updated_at = ?")
+				args = append(args, ts, act.RequestID)
+				if err := s.execTx(ctx, tx, "UPDATE requests SET "+strings.Join(cols, ", ")+" WHERE id = ?", args...); err != nil {
 					return fmt.Errorf("reconcile %s: %w", act.RequestID, err)
 				}
-			} else if err := s.execTx(
-				ctx, tx,
-				"UPDATE requests SET state = ?, outcome = ?, updated_at = ? WHERE id = ?",
-				string(act.TargetState), string(act.Outcome), ts, act.RequestID,
-			); err != nil {
-				return fmt.Errorf("reconcile %s: %w", act.RequestID, err)
 			}
 			if err := s.reconcileLocksTx(ctx, tx, act, ts); err != nil {
 				return err
@@ -165,14 +192,22 @@ func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.Reco
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(created_seq), 0) + 1 FROM requests").Scan(&nextSeq); err != nil {
 		return fmt.Errorf("allocate created_seq for %s: %w", act.RequestID, err)
 	}
+	class, prio := string(contract.ClassOperator), 0
+	if act.DeployRef != "" {
+		class, prio = string(contract.ClassDeploy), 1
+	}
+	target := act.TargetKey
+	if target == "" {
+		target = "reconciled"
+	}
 	if err := s.execTx(
 		ctx, tx,
 		`INSERT INTO requests (
 			id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
-			join_key, resources_json, state, outcome, not_before, reason, superseded_by,
+			join_key, deploy_ref, resources_json, state, outcome, not_before, reason, superseded_by,
 			unresolved_plans_json, created_at, updated_at
-		) VALUES (?, ?, 'wal-reconcile', ?, 'operator', 0, 'reconciled', 'reconciled', '', ?, ?, ?, '', ?, '', ?, ?, ?)`,
-		act.RequestID, nextSeq, "wal-reconcile:"+act.RequestID, resJSON,
+		) VALUES (?, ?, 'wal-reconcile', ?, ?, ?, 'reconciled', ?, '', ?, ?, ?, ?, '', ?, '', ?, ?, ?)`,
+		act.RequestID, nextSeq, "wal-reconcile:"+act.RequestID, class, prio, target, act.DeployRef, resJSON,
 		string(act.TargetState), string(act.Outcome), act.Reason, plansJSON, ts, ts,
 	); err != nil {
 		return fmt.Errorf("insert reconciled request %s: %w", act.RequestID, err)

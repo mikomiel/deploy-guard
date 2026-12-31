@@ -757,3 +757,269 @@ func TestCoordinatorStartErrorClassification(t *testing.T) {
 		t.Fatalf("locks after ambiguous start errors = (%v, %v), want 2 held", locks, err)
 	}
 }
+
+func TestCoordinatorReviewRegressions(t *testing.T) {
+	t.Run("restart_live_deploy_fails_and_latches", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("reg-live", contract.ClassDeploy, "svc-reg-live", "host:rl.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.SetDeployRef(ctx, req.ID, "ref-rl", h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+		finish := make(chan struct{})
+		h.backend.put(req.ID, newFakeScope(req.ID, true, func(context.Context) (scope.RunResult, error) {
+			<-finish
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StateFailed)}, nil
+		}))
+		ch, unsub := h.coord.Subscribe(req.ID)
+		defer unsub()
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		close(finish)
+		waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+
+		if held, err := h.st.IsFailedDeployHeld(ctx, "svc-reg-live", "ref-rl"); err != nil || !held {
+			t.Fatalf("expected ref-rl held, got (%t, %v)", held, err)
+		}
+		next := h.enqueue("reg-live-2", contract.ClassDeploy, "svc-reg-live", "host:rl.example.test")
+		h.resolver.specs[next.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-rl"}
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step(next): %v", err)
+		}
+		if got, err := h.st.Get(ctx, next.ID); err != nil || got.State != contract.StateFailed || got.Outcome != contract.OutcomeRefused {
+			t.Fatalf("next = (%+v, %v), want failed/refused", got, err)
+		}
+	})
+
+	t.Run("restart_finished_failed_deploy_latches", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("reg-fin", contract.ClassDeploy, "svc-reg-fin", "host:rf.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.SetDeployRef(ctx, req.ID, "ref-rf", h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StatePartial, "plan-rf")}, nil
+		}))
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if held, err := h.st.IsFailedDeployHeld(ctx, "svc-reg-fin", "ref-rf"); err != nil || !held {
+			t.Fatalf("expected ref-rf held, got (%t, %v)", held, err)
+		}
+	})
+
+	t.Run("lost_deploy_observed_failed_latches", func(t *testing.T) {
+		h := newHarness(t, true)
+		ctx := context.Background()
+		req := h.enqueue("reg-obs", contract.ClassDeploy, "svc-reg-obs", "host:ro.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.SetDeployRef(ctx, req.ID, "ref-ro", h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.observer.fn = func(_ context.Context, r driver.Request) (driver.Response, error) {
+			return driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: r.RequestID,
+				Outcome: contract.OutcomeOK, State: contract.StateFailed,
+				Observed: &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StateFailed},
+			}, nil
+		}
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if held, err := h.st.IsFailedDeployHeld(ctx, "svc-reg-obs", "ref-ro"); err != nil || !held {
+			t.Fatalf("expected ref-ro held, got (%t, %v)", held, err)
+		}
+	})
+
+	t.Run("db_outage_complete_wal_latch_replayed_on_db2", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("reg-wal", contract.ClassDeploy, "svc-reg-wal", "host:rw.example.test")
+		h.resolver.specs[req.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-rw"}
+		ch, unsub := h.coord.Subscribe(req.ID)
+		defer unsub()
+
+		release := make(chan struct{})
+		h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			<-release
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StateFailed)}, nil
+		}))
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step: %v", err)
+		}
+		waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventStarted })
+		if err := h.st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventWALFallback })
+
+		db2, err := store.OpenSQLite(ctx, filepath.Join(h.dir, "queue-reg-wal.sqlite"), h.walLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		if err := h.coord.SwapStore(db2); err != nil {
+			t.Fatal(err)
+		}
+		h.backend.mu.Lock()
+		h.backend.scopes[req.ID].live = false
+		h.backend.mu.Unlock()
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile(db2): %v", err)
+		}
+		if held, err := db2.IsFailedDeployHeld(ctx, "svc-reg-wal", "ref-rw"); err != nil || !held {
+			t.Fatalf("expected ref-rw held on db2, got (%t, %v)", held, err)
+		}
+		next, err := h.coord.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c", IdempotencyKey: "k-next", Operation: "deploy", TargetKey: "svc-reg-wal",
+			Class: contract.ClassDeploy, Resources: []string{"host:rw.example.test"}, Now: h.now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.resolver.specs[next.Request.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-rw"}
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step(next on db2): %v", err)
+		}
+		if got, err := db2.Get(ctx, next.Request.ID); err != nil || got.State != contract.StateFailed || got.Outcome != contract.OutcomeRefused {
+			t.Fatalf("next on db2 = (%+v, %v), want failed/refused", got, err)
+		}
+	})
+
+	t.Run("restart_finished_unproven_or_invalid_keeps_uncertain_healthy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			res  scope.RunResult
+			err  error
+		}{
+			{"unproven", scope.RunResult{ExitState: scope.ExitUnproven}, nil},
+			{"invalid", scope.RunResult{ExitState: scope.ExitProven, Response: &driver.Response{Protocol: "wrong"}}, nil},
+			{"too_large", scope.RunResult{ExitState: scope.ExitProven}, scope.ErrOutputTooLarge},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t, false)
+				ctx := context.Background()
+				stuck := h.enqueue("stuck-"+tc.name, contract.ClassDeploy, "svc-stuck", "host:stuck.example.test")
+				if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.st.MarkStarted(ctx, stuck.ID, h.now); err != nil {
+					t.Fatal(err)
+				}
+				other := h.enqueue("other-"+tc.name, contract.ClassCheck, "svc-other", "host:other.example.test")
+				res := tc.res
+				res.RequestID = stuck.ID
+				h.backend.put(stuck.ID, newFakeScope(stuck.ID, false, func(context.Context) (scope.RunResult, error) {
+					return res, tc.err
+				}))
+				h.backend.put(other.ID, newFakeScope(other.ID, false, func(context.Context) (scope.RunResult, error) {
+					return scope.RunResult{RequestID: other.ID, ExitState: scope.ExitProven, Response: runResp(other.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+				}))
+
+				runCtx, cancel := context.WithCancel(ctx)
+				otherCh, unsub := h.coord.Subscribe(other.ID)
+				defer unsub()
+				done := make(chan error, 1)
+				go func() { done <- h.coord.Run(runCtx) }()
+				waitEvent(t, otherCh, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("Run err = %v, want context.Canceled", err)
+				}
+
+				snap, err := h.coord.Snapshot(ctx)
+				if err != nil || !snap.Healthy || snap.NeedsReconcile || snap.UncertainCount != 1 || len(snap.Reservations) != 1 {
+					t.Fatalf("snap = (%+v, %v), want healthy with 1 uncertain lock", snap, err)
+				}
+				gotStuck, err := h.st.Get(ctx, stuck.ID)
+				if err != nil || gotStuck.State != contract.StateUncertain {
+					t.Fatalf("stuck = (%+v, %v), want uncertain", gotStuck, err)
+				}
+				gotOther, err := h.st.Get(ctx, other.ID)
+				if err != nil || gotOther.State != contract.StateSucceeded {
+					t.Fatalf("other = (%+v, %v), want succeeded", gotOther, err)
+				}
+			})
+		}
+	})
+
+	t.Run("override_db_outage_appends_wal_override_and_reconciles", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("reg-ov", contract.ClassDeploy, "svc-reg-ov", "host:rov.example.test")
+		var st *fakeScopeState
+		st = newFakeScope(req.ID, false, func(ctx context.Context) (scope.RunResult, error) {
+			select {
+			case <-st.stopCh:
+				return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Stopped: true}, nil
+			case <-ctx.Done():
+				return scope.RunResult{}, ctx.Err()
+			}
+		})
+		h.backend.put(req.ID, st)
+		ch, unsub := h.coord.Subscribe(req.ID)
+		defer unsub()
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step: %v", err)
+		}
+		waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventStarted })
+		if err := h.st.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.coord.Override(ctx, req.ID, "emergency stop", contract.OutcomeCanceled); err == nil {
+			t.Fatalf("expected Override error during DB outage")
+		}
+		var ovCount int
+		for _, ev := range h.walLog.Events() {
+			if ev.RequestID == req.ID && ev.Kind == wal.EventOverride {
+				ovCount++
+			}
+		}
+		if ovCount != 1 {
+			t.Fatalf("WAL EventOverride count = %d, want 1", ovCount)
+		}
+
+		db2, err := store.OpenSQLite(ctx, filepath.Join(h.dir, "queue-reg-ov.sqlite"), h.walLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		if err := h.coord.SwapStore(db2); err != nil {
+			t.Fatal(err)
+		}
+		if snap, err := h.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap before reconcile = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+		}
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile(db2): %v", err)
+		}
+		got, err := db2.Get(ctx, req.ID)
+		if err != nil || got.State != contract.StateFailed || got.Outcome != contract.OutcomeCanceled || got.Reason != "emergency stop" {
+			t.Fatalf("db2 row = (%+v, %v), want failed/canceled", got, err)
+		}
+		if locks, err := db2.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("db2 locks = (%v, %v), want empty", locks, err)
+		}
+	})
+}

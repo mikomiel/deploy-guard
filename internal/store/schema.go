@@ -47,6 +47,7 @@ var schemaStatements = []string{
 		operation TEXT NOT NULL,
 		target_key TEXT NOT NULL,
 		join_key TEXT NOT NULL DEFAULT '',
+		deploy_ref TEXT NOT NULL DEFAULT '',
 		resources_json TEXT NOT NULL,
 		state TEXT NOT NULL,
 		outcome TEXT NOT NULL DEFAULT '',
@@ -159,19 +160,32 @@ func (s *Store) Close() error {
 func (s *Store) initSchema(ctx context.Context) error {
 	now := time.Now().UTC().Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		for _, stmt := range schemaStatements {
+		if _, err := tx.ExecContext(ctx, schemaStatements[0]); err != nil {
+			return fmt.Errorf("init schema migrations: %w", err)
+		}
+		var currentVersion int
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&currentVersion); err != nil {
+			return fmt.Errorf("read schema version: %w", err)
+		}
+		for _, stmt := range schemaStatements[1:] {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("init schema: %w", err)
 			}
 		}
-		_, err := tx.ExecContext(
-			ctx,
-			s.rebind("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT (version) DO NOTHING"),
-			1,
-			now,
-		)
-		if err != nil {
-			return fmt.Errorf("record schema migration: %w", err)
+		if currentVersion == 1 {
+			if _, err := tx.ExecContext(ctx, "ALTER TABLE requests ADD COLUMN deploy_ref TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("migrate schema v1 to v2: %w", err)
+			}
+		}
+		for _, v := range []int{1, 2} {
+			if _, err := tx.ExecContext(
+				ctx,
+				s.rebind("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT (version) DO NOTHING"),
+				v,
+				now,
+			); err != nil {
+				return fmt.Errorf("record schema migration %d: %w", v, err)
+			}
 		}
 		return nil
 	})

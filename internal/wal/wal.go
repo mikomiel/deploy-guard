@@ -76,15 +76,18 @@ func (k EventKind) Valid() bool {
 
 // Event is a single committed WAL entry.
 type Event struct {
-	Seq             uint64                `json:"seq"`
-	Time            time.Time             `json:"time"`
-	Kind            EventKind             `json:"kind"`
-	RequestID       string                `json:"request_id"`
-	State           contract.RequestState `json:"state,omitzero"`
-	Outcome         contract.Outcome      `json:"outcome,omitzero"`
-	Resources       []string              `json:"resources,omitzero"`
-	Reason          string                `json:"reason,omitzero"`
-	UnresolvedPlans []string              `json:"unresolved_plans,omitzero"`
+	Seq               uint64                `json:"seq"`
+	Time              time.Time             `json:"time"`
+	Kind              EventKind             `json:"kind"`
+	RequestID         string                `json:"request_id"`
+	State             contract.RequestState `json:"state,omitzero"`
+	Outcome           contract.Outcome      `json:"outcome,omitzero"`
+	TargetKey         string                `json:"target_key,omitzero"`
+	DeployRef         string                `json:"deploy_ref,omitzero"`
+	LatchFailedDeploy bool                  `json:"latch_failed_deploy,omitzero"`
+	Resources         []string              `json:"resources,omitzero"`
+	Reason            string                `json:"reason,omitzero"`
+	UnresolvedPlans   []string              `json:"unresolved_plans,omitzero"`
 }
 
 func cloneEvent(ev Event) Event {
@@ -105,6 +108,13 @@ func validRequestID(id string) bool {
 	return true
 }
 
+func validOptionalText(s string) bool {
+	if s == "" {
+		return true
+	}
+	return strings.TrimSpace(s) == s && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
 func validateEvent(ev Event, requireCanonical bool) error {
 	if ev.Seq == 0 {
 		return fmt.Errorf("%w: seq must be > 0", ErrInvalidEvent)
@@ -117,6 +127,29 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	}
 	if !validRequestID(ev.RequestID) {
 		return fmt.Errorf("%w: invalid request_id %q", ErrInvalidEvent, ev.RequestID)
+	}
+	if !validOptionalText(ev.TargetKey) {
+		return fmt.Errorf("%w: invalid target_key %q", ErrInvalidEvent, ev.TargetKey)
+	}
+	if !validOptionalText(ev.DeployRef) {
+		return fmt.Errorf("%w: invalid deploy_ref %q", ErrInvalidEvent, ev.DeployRef)
+	}
+	if (ev.TargetKey != "" || ev.DeployRef != "") && ev.Kind != EventStart && ev.Kind != EventTerminal {
+		return fmt.Errorf("%w: target_key/deploy_ref not allowed on %q", ErrInvalidEvent, ev.Kind)
+	}
+	if ev.DeployRef != "" && ev.TargetKey == "" {
+		return fmt.Errorf("%w: deploy_ref requires target_key", ErrInvalidEvent)
+	}
+	if ev.LatchFailedDeploy {
+		if ev.Kind != EventTerminal {
+			return fmt.Errorf("%w: latch_failed_deploy requires terminal event", ErrInvalidEvent)
+		}
+		if ev.TargetKey == "" || ev.DeployRef == "" {
+			return fmt.Errorf("%w: latch_failed_deploy requires target_key and deploy_ref", ErrInvalidEvent)
+		}
+		if ev.State != contract.StateFailed && ev.State != contract.StatePartial {
+			return fmt.Errorf("%w: latch_failed_deploy requires failed or partial state, got %q", ErrInvalidEvent, ev.State)
+		}
 	}
 	if requireCanonical && len(ev.Resources) > 0 {
 		canon, err := contract.CanonicalResources(ev.Resources...)

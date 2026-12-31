@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 )
@@ -22,7 +23,7 @@ var (
 	ErrCannotCancel        = errors.New("request cannot be canceled")
 )
 
-const requestColumns = `id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key, join_key, resources_json, state, outcome, not_before, reason, superseded_by, unresolved_plans_json, created_at, updated_at`
+const requestColumns = `id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key, join_key, deploy_ref, resources_json, state, outcome, not_before, reason, superseded_by, unresolved_plans_json, created_at, updated_at`
 
 // EnqueueInput describes a request to insert, replay, or join in the queue.
 type EnqueueInput struct {
@@ -31,6 +32,7 @@ type EnqueueInput struct {
 	Operation      string
 	TargetKey      string
 	JoinKey        string
+	DeployRef      string
 	Class          contract.RequestClass
 	Resources      []string
 	NeedsApproval  bool
@@ -49,6 +51,7 @@ type Request struct {
 	Operation       string
 	TargetKey       string
 	JoinKey         string
+	DeployRef       string
 	Resources       []string
 	State           contract.RequestState
 	Outcome         contract.Outcome
@@ -103,6 +106,9 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 	if strings.TrimSpace(in.JoinKey) != in.JoinKey {
 		return EnqueueResult{}, fmt.Errorf("%w: join_key must not have surrounding whitespace", ErrInvalidRequest)
 	}
+	if err := validateOptionalText("deploy_ref", in.DeployRef); err != nil {
+		return EnqueueResult{}, err
+	}
 	priority, err := in.Class.Priority()
 	if err != nil {
 		return EnqueueResult{}, err
@@ -139,6 +145,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 				req.Operation != in.Operation ||
 				req.TargetKey != in.TargetKey ||
 				req.JoinKey != in.JoinKey ||
+				req.DeployRef != in.DeployRef ||
 				!slices.Equal(req.Resources, canon) {
 				return fmt.Errorf("%w: caller %q key %q already bound to request %s with different payload",
 					ErrIdempotencyConflict, in.CallerID, in.IdempotencyKey, existingID)
@@ -155,7 +162,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 			joinErr := tx.QueryRowContext(
 				ctx,
 				s.rebind(`SELECT id FROM requests
-					WHERE join_key = ? AND state = ? AND class = ? AND operation = ? AND target_key = ? AND resources_json = ?
+					WHERE join_key = ? AND state = ? AND class = ? AND operation = ? AND target_key = ? AND deploy_ref = ? AND resources_json = ?
 					ORDER BY created_seq ASC
 					LIMIT 1`),
 				in.JoinKey,
@@ -163,6 +170,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 				string(in.Class),
 				in.Operation,
 				in.TargetKey,
+				in.DeployRef,
 				resJSON,
 			).Scan(&joinID)
 			if joinErr == nil {
@@ -197,11 +205,11 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 			ctx,
 			s.rebind(`INSERT INTO requests (
 				id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
-				join_key, resources_json, state, outcome, not_before, reason, superseded_by,
+				join_key, deploy_ref, resources_json, state, outcome, not_before, reason, superseded_by,
 				unresolved_plans_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', '', '[]', ?, ?)`),
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', '', '[]', ?, ?)`),
 			id, nextSeq, in.CallerID, in.IdempotencyKey, string(in.Class), priority, in.Operation, in.TargetKey,
-			in.JoinKey, resJSON, string(state), notBeforeStr, nowStr, nowStr,
+			in.JoinKey, in.DeployRef, resJSON, string(state), notBeforeStr, nowStr, nowStr,
 		)
 		if err != nil {
 			return fmt.Errorf("insert request: %w", err)
@@ -220,6 +228,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 				Operation:       in.Operation,
 				TargetKey:       in.TargetKey,
 				JoinKey:         in.JoinKey,
+				DeployRef:       in.DeployRef,
 				Resources:       slices.Clone(canon),
 				State:           state,
 				NotBefore:       notBefore,
@@ -434,6 +443,53 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 	return res, nil
 }
 
+// SetDeployRef durably records ref on a running request before execution
+// begins. It is idempotent for the same ref and rejects conflicting refs.
+func (s *Store) SetDeployRef(ctx context.Context, requestID, ref string, now time.Time) (Request, error) {
+	if err := requireNonEmptyTrimmed("request_id", requestID); err != nil {
+		return Request{}, err
+	}
+	if err := requireNonEmptyTrimmed("deploy_ref", ref); err != nil {
+		return Request{}, err
+	}
+	if err := validateOptionalText("deploy_ref", ref); err != nil {
+		return Request{}, err
+	}
+	normNow := normalizeNow(now)
+	nowStr := normNow.Format(fixedTimeLayout)
+	var req Request
+	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var getErr error
+		req, getErr = s.getRequestTx(ctx, tx, requestID)
+		if getErr != nil {
+			return getErr
+		}
+		if req.State != contract.StateRunning {
+			return fmt.Errorf("%w: set deploy_ref on %s in %s", contract.ErrInvalidTransition, requestID, req.State)
+		}
+		if req.DeployRef == ref {
+			return nil
+		}
+		if req.DeployRef != "" {
+			return fmt.Errorf("%w: deploy_ref already set for %s", ErrInvalidRequest, requestID)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			s.rebind("UPDATE requests SET deploy_ref = ?, updated_at = ? WHERE id = ?"),
+			ref, nowStr, requestID,
+		); err != nil {
+			return fmt.Errorf("set deploy_ref for %s: %w", requestID, err)
+		}
+		req.DeployRef = ref
+		req.UpdatedAt = normNow
+		return nil
+	})
+	if err != nil {
+		return Request{}, err
+	}
+	return req, nil
+}
+
 // RecordFailedDeploy records a rollback refusal hold for (targetKey, ref),
 // preserving any existing hold on the same pair and on all other refs.
 func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string, now time.Time) error {
@@ -588,6 +644,7 @@ func scanRequest(scan func(...any) error) (Request, error) {
 		&req.Operation,
 		&req.TargetKey,
 		&req.JoinKey,
+		&req.DeployRef,
 		&resourcesJSON,
 		&stateStr,
 		&outcomeStr,
@@ -663,6 +720,16 @@ func newRequestID() (string, error) {
 func requireNonEmptyTrimmed(name, val string) error {
 	if val == "" || strings.TrimSpace(val) != val {
 		return fmt.Errorf("%w: %s must be non-empty without surrounding whitespace", ErrInvalidRequest, name)
+	}
+	return nil
+}
+
+func validateOptionalText(name, val string) error {
+	if val == "" {
+		return nil
+	}
+	if strings.TrimSpace(val) != val || strings.ContainsFunc(val, unicode.IsControl) {
+		return fmt.Errorf("%w: %s must be trimmed without control characters", ErrInvalidRequest, name)
 	}
 	return nil
 }

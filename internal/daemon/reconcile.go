@@ -53,7 +53,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 		h, isLive, err := c.backend.Reattach(ctx, req.ID)
 		if err != nil {
 			if req.State == contract.StateRunning {
-				if _, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "reattach failed: "+trimReason(err.Error())); uErr != nil && firstErr == nil {
+				if _, uErr := c.markUncertainOrWAL(ctx, req, "reattach failed: "+trimReason(err.Error())); uErr != nil && firstErr == nil {
 					firstErr = uErr
 				}
 			}
@@ -61,7 +61,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 		}
 		switch {
 		case h != nil && isLive:
-			c.startWatcher(c.runCtxOr(ctx), req, "", h, true)
+			c.startWatcher(c.runCtxOr(ctx), req, h, true)
 			c.emit(Event{
 				Time:      c.now(),
 				Kind:      EventReattached,
@@ -71,7 +71,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 			})
 		case h != nil && !isLive:
 			res, waitErr := h.Wait(ctx)
-			if _, fErr := c.finalizeRunResult(ctx, req, "", res, waitErr, true); fErr != nil && firstErr == nil {
+			if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true); fErr != nil && firstErr == nil {
 				firstErr = fErr
 			}
 		default:
@@ -125,7 +125,7 @@ func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.
 // WAL write errors.
 func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request) (store.Request, error, error) {
 	if req.State == contract.StateRunning {
-		updated, err := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "scope missing during reconcile")
+		updated, err := c.markUncertainOrWAL(ctx, req, "scope missing during reconcile")
 		if err != nil {
 			return req, nil, err
 		}
@@ -212,7 +212,7 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (
 	if reason == "" {
 		reason = trimReason(obs.Observed.Detail)
 	}
-	done, storeErr := c.completeOrWAL(ctx, req, "", eff, contract.OutcomeOK, reason, obs.UnresolvedPlans, obs.Contention, trimReason(obs.Summary), true, false)
+	done, storeErr := c.completeOrWAL(ctx, req, eff, contract.OutcomeOK, reason, obs.UnresolvedPlans, obs.Contention, trimReason(obs.Summary), true, true)
 	if storeErr != nil {
 		return req, nil, storeErr
 	}

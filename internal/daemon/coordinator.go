@@ -520,26 +520,53 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		if isValidationError(err) {
 			outcome = contract.OutcomeInvalidRequest
 		}
-		_, compErr := c.completeOrWAL(ctx, req, "", contract.StateFailed, outcome, trimReason(err.Error()), nil, "", "", false, false)
+		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, outcome, trimReason(err.Error()), nil, "", "", false, false)
 		return true, errors.Join(err, compErr)
 	}
 
-	if req.Class == contract.ClassDeploy && spec.Ref != "" {
+	if req.DeployRef != "" && spec.Ref != "" && spec.Ref != req.DeployRef {
+		mismatchErr := fmt.Errorf("%w: resolved ref %q conflicts with deploy_ref %q", store.ErrInvalidRequest, spec.Ref, req.DeployRef)
+		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(mismatchErr.Error()), nil, "", "", false, false)
+		return true, errors.Join(mismatchErr, compErr)
+	}
+	effRef := spec.Ref
+	if effRef == "" {
+		effRef = req.DeployRef
+	}
+	if req.Class == contract.ClassDeploy && effRef != "" {
 		var (
 			held    bool
 			holdErr error
 		)
 		c.withStore(func(s *store.Store) {
-			held, holdErr = s.IsFailedDeployHeld(ctx, req.TargetKey, spec.Ref)
+			held, holdErr = s.IsFailedDeployHeld(ctx, req.TargetKey, effRef)
 		})
 		if holdErr != nil {
-			_, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "failed deploy hold check error: "+trimReason(holdErr.Error()))
+			_, uErr := c.markUncertainOrWAL(ctx, req, "failed deploy hold check error: "+trimReason(holdErr.Error()))
 			return true, errors.Join(holdErr, uErr)
 		}
 		if held {
-			reason := fmt.Sprintf("ref %s is held after a prior failed deploy", spec.Ref)
-			_, compErr := c.completeOrWAL(ctx, req, spec.Ref, contract.StateFailed, contract.OutcomeRefused, reason, nil, "", "", false, false)
+			reason := fmt.Sprintf("ref %s is held after a prior failed deploy", effRef)
+			_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeRefused, reason, nil, "", "", false, false)
 			return true, compErr
+		}
+		if req.DeployRef == "" {
+			var (
+				updated store.Request
+				setErr  error
+			)
+			c.withStore(func(s *store.Store) {
+				updated, setErr = s.SetDeployRef(ctx, req.ID, effRef, c.now())
+			})
+			if setErr != nil {
+				outcome := contract.OutcomeRefused
+				if isValidationError(setErr) {
+					outcome = contract.OutcomeInvalidRequest
+				}
+				_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, outcome, trimReason(setErr.Error()), nil, "", "", false, false)
+				return true, errors.Join(setErr, compErr)
+			}
+			req = updated
 		}
 	}
 
@@ -547,20 +574,20 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 	handle, err := c.backend.Start(ctx, req.ID, spec.Exec, driverReq)
 	if err != nil {
 		if isPreLaunchStartError(err) {
-			_, compErr := c.completeOrWAL(ctx, req, spec.Ref, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(err.Error()), nil, "", "", false, false)
+			_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(err.Error()), nil, "", "", false, false)
 			return true, errors.Join(err, compErr)
 		}
-		_, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "scope start uncertain: "+trimReason(err.Error()))
+		_, uErr := c.markUncertainOrWAL(ctx, req, "scope start uncertain: "+trimReason(err.Error()))
 		return true, errors.Join(err, uErr)
 	}
 	if handle == nil {
 		startErr := fmt.Errorf("%w: backend returned nil handle", scope.ErrScopeNotLive)
-		_, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "scope start returned nil handle")
+		_, uErr := c.markUncertainOrWAL(ctx, req, "scope start returned nil handle")
 		return true, errors.Join(startErr, uErr)
 	}
 
-	startErr := c.markStartedOrWAL(ctx, req.ID)
-	c.startWatcher(c.runCtxOr(ctx), req, spec.Ref, handle, false)
+	startErr := c.markStartedOrWAL(ctx, req)
+	c.startWatcher(c.runCtxOr(ctx), req, handle, false)
 	return true, startErr
 }
 
@@ -586,7 +613,7 @@ func prepareDriverRequest(dreq driver.Request, req store.Request) driver.Request
 	return dreq
 }
 
-func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, ref string, handle ScopeHandle, viaReconcile bool) {
+func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, handle ScopeHandle, viaReconcile bool) {
 	c.mu.Lock()
 	if _, exists := c.watchers[req.ID]; exists {
 		c.mu.Unlock()
@@ -618,7 +645,7 @@ func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, 
 		if skip {
 			return
 		}
-		_, _ = c.finalizeRunResult(watchCtx, req, ref, res, waitErr, viaReconcile)
+		_, _ = c.finalizeRunResult(watchCtx, req, res, waitErr, viaReconcile)
 	}()
 }
 
@@ -668,18 +695,38 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		}
 	}
 
+	writeCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	now := c.now()
+
 	var (
 		req store.Request
 		err error
 	)
 	c.withStore(func(s *store.Store) {
-		req, err = s.Override(ctx, id, reason, out, c.now())
+		req, err = s.Override(writeCtx, id, reason, out, now)
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrReconcileRequired) {
+			c.setHealth(false, true)
+		} else if isDBFallbackEligible(err) {
+			walErr := c.appendWALOverrideIfNeeded(ctx, id, reason, out, now)
+			c.setHealth(false, true)
+			c.emit(Event{
+				Time:      now,
+				Kind:      EventWALFallback,
+				RequestID: id,
+				State:     contract.StateFailed,
+				Outcome:   out,
+				Reason:    reason,
+				Err:       errors.Join(err, walErr).Error(),
+			})
+			return store.Request{}, errors.Join(err, walErr)
+		}
 		return store.Request{}, err
 	}
 	c.emit(Event{
-		Time:      c.now(),
+		Time:      now,
 		Kind:      EventOverridden,
 		RequestID: req.ID,
 		State:     req.State,
@@ -837,10 +884,10 @@ func mapRunResult(req store.Request, res scope.RunResult, waitErr error) mappedR
 	}
 }
 
-func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, ref string, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
+func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
 	if mapped.uncertain {
-		outReq, err := c.markUncertainOrWAL(ctx, req.ID, req.Resources, mapped.reason)
+		outReq, err := c.markUncertainOrWAL(ctx, req, mapped.reason)
 		if err == nil && mapped.contention != "" {
 			c.emit(Event{
 				Time:       c.now(),
@@ -855,22 +902,22 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 		}
 		return outReq, err
 	}
-	return c.completeOrWAL(ctx, req, ref, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, true)
+	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, true)
 }
 
-func (c *Coordinator) markStartedOrWAL(ctx context.Context, id string) error {
+func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request) error {
 	writeCtx, cancel := c.writeContext(ctx)
 	defer cancel()
 
 	var err error
 	c.withStore(func(s *store.Store) {
-		_, err = s.MarkStarted(writeCtx, id, c.now())
+		_, err = s.MarkStarted(writeCtx, req.ID, c.now())
 	})
 	if err == nil {
 		c.emit(Event{
 			Time:      c.now(),
 			Kind:      EventStarted,
-			RequestID: id,
+			RequestID: req.ID,
 			State:     contract.StateRunning,
 		})
 		return nil
@@ -878,12 +925,12 @@ func (c *Coordinator) markStartedOrWAL(ctx context.Context, id string) error {
 	if errors.Is(err, store.ErrReconcileRequired) {
 		c.setHealth(false, true)
 	} else if isDBFallbackEligible(err) {
-		walErr := c.appendWALStartIfNeeded(writeCtx, id)
+		walErr := c.appendWALStartIfNeeded(writeCtx, req)
 		c.setHealth(false, true)
 		c.emit(Event{
 			Time:      c.now(),
 			Kind:      EventWALFallback,
-			RequestID: id,
+			RequestID: req.ID,
 			State:     contract.StateRunning,
 			Err:       errors.Join(err, walErr).Error(),
 		})
@@ -892,39 +939,72 @@ func (c *Coordinator) markStartedOrWAL(ctx context.Context, id string) error {
 	return err
 }
 
-func (c *Coordinator) markUncertainOrWAL(ctx context.Context, id string, fallbackRes []string, reason string) (store.Request, error) {
+func (c *Coordinator) markUncertainOrWAL(ctx context.Context, req store.Request, reason string) (store.Request, error) {
 	writeCtx, cancel := c.writeContext(ctx)
 	defer cancel()
 	reason = trimReason(reason)
 	now := c.now()
-
-	var (
-		req store.Request
-		err error
-	)
-	c.withStore(func(s *store.Store) {
-		req, err = s.MarkUncertain(writeCtx, id, reason, now)
-	})
-	if err == nil {
+	if req.State == contract.StateUncertain {
 		c.emit(Event{
 			Time:      now,
 			Kind:      EventUncertain,
 			RequestID: req.ID,
 			State:     req.State,
 			Outcome:   req.Outcome,
-			Reason:    reason,
+			Reason:    req.Reason,
+			Detail:    reason,
 		})
 		return req, nil
+	}
+
+	var (
+		updated store.Request
+		err     error
+	)
+	c.withStore(func(s *store.Store) {
+		updated, err = s.MarkUncertain(writeCtx, req.ID, reason, now)
+	})
+	if err == nil {
+		c.emit(Event{
+			Time:      now,
+			Kind:      EventUncertain,
+			RequestID: updated.ID,
+			State:     updated.State,
+			Outcome:   updated.Outcome,
+			Reason:    reason,
+		})
+		return updated, nil
+	}
+	if errors.Is(err, contract.ErrInvalidTransition) {
+		var (
+			cur    store.Request
+			getErr error
+		)
+		c.withStore(func(s *store.Store) {
+			cur, getErr = s.Get(writeCtx, req.ID)
+		})
+		if getErr == nil && cur.State == contract.StateUncertain {
+			c.emit(Event{
+				Time:      now,
+				Kind:      EventUncertain,
+				RequestID: cur.ID,
+				State:     cur.State,
+				Outcome:   cur.Outcome,
+				Reason:    cur.Reason,
+				Detail:    reason,
+			})
+			return cur, nil
+		}
 	}
 	if errors.Is(err, store.ErrReconcileRequired) {
 		c.setHealth(false, true)
 	} else if isDBFallbackEligible(err) {
-		walErr := c.appendWALUncertainIfNeeded(writeCtx, id, fallbackRes, reason, now)
+		walErr := c.appendWALUncertainIfNeeded(writeCtx, req.ID, req.Resources, reason, now)
 		c.setHealth(false, true)
 		c.emit(Event{
 			Time:      now,
 			Kind:      EventWALFallback,
-			RequestID: id,
+			RequestID: req.ID,
 			State:     contract.StateUncertain,
 			Outcome:   contract.OutcomeUncertain,
 			Reason:    reason,
@@ -938,7 +1018,6 @@ func (c *Coordinator) markUncertainOrWAL(ctx context.Context, id string, fallbac
 func (c *Coordinator) completeOrWAL(
 	ctx context.Context,
 	req store.Request,
-	ref string,
 	state contract.RequestState,
 	outcome contract.Outcome,
 	reason string,
@@ -960,32 +1039,22 @@ func (c *Coordinator) completeOrWAL(
 	)
 	c.withStore(func(s *store.Store) {
 		done, err = s.Complete(writeCtx, store.CompleteInput{
-			RequestID:       req.ID,
-			State:           state,
-			Outcome:         outcome,
-			Reason:          reason,
-			UnresolvedPlans: canonPlans,
-			ViaReconcile:    viaReconcile,
-			Now:             now,
+			RequestID:          req.ID,
+			State:              state,
+			Outcome:            outcome,
+			Reason:             reason,
+			UnresolvedPlans:    canonPlans,
+			ViaReconcile:       viaReconcile,
+			RecordFailedDeploy: recordFailedDeploy,
+			Now:                now,
 		})
 	})
 	if err == nil {
-		var fdErr error
-		if recordFailedDeploy && req.Class == contract.ClassDeploy && ref != "" &&
-			(state == contract.StateFailed || state == contract.StatePartial) {
-			fdReason := reason
-			if fdReason == "" {
-				fdReason = "deploy finished with state " + string(state)
-			}
-			c.withStore(func(s *store.Store) {
-				fdErr = s.RecordFailedDeploy(writeCtx, req.TargetKey, ref, fdReason, req.ID, now)
-			})
-		}
 		kind := EventCompleted
 		if outcome == contract.OutcomeRefused {
 			kind = EventRefused
 		}
-		ev := Event{
+		c.emit(Event{
 			Time:       now,
 			Kind:       kind,
 			RequestID:  done.ID,
@@ -994,17 +1063,17 @@ func (c *Coordinator) completeOrWAL(
 			Contention: contention,
 			Reason:     reason,
 			Detail:     detail,
-		}
-		if fdErr != nil {
-			ev.Err = fdErr.Error()
-		}
-		c.emit(ev)
-		return done, fdErr
+		})
+		return done, nil
 	}
 	if errors.Is(err, store.ErrReconcileRequired) {
 		c.setHealth(false, true)
 	} else if isDBFallbackEligible(err) {
-		walErr := c.appendWALTerminalIfNeeded(writeCtx, req.ID, state, outcome, reason, canonPlans, now)
+		latch := recordFailedDeploy &&
+			req.Class == contract.ClassDeploy &&
+			req.DeployRef != "" &&
+			(state == contract.StateFailed || state == contract.StatePartial)
+		walErr := c.appendWALTerminalIfNeeded(writeCtx, req.ID, state, outcome, reason, canonPlans, latch, req.TargetKey, req.DeployRef, now)
 		c.setHealth(false, true)
 		c.emit(Event{
 			Time:       now,
@@ -1053,20 +1122,25 @@ func (c *Coordinator) summarizeWAL(id string) walRequestSummary {
 	return sum
 }
 
-func (c *Coordinator) appendWALStartIfNeeded(ctx context.Context, id string) error {
+func (c *Coordinator) appendWALStartIfNeeded(ctx context.Context, req store.Request) error {
 	walCtx, cancel := c.writeContext(ctx)
 	defer cancel()
 	c.walMu.Lock()
 	defer c.walMu.Unlock()
-	sum := c.summarizeWAL(id)
+	sum := c.summarizeWAL(req.ID)
 	if !sum.claimed || sum.started || sum.uncertain || sum.terminal {
 		return nil
 	}
-	_, err := c.wal.Append(walCtx, wal.Event{
+	ev := wal.Event{
 		Time:      c.now(),
 		Kind:      wal.EventStart,
-		RequestID: id,
-	})
+		RequestID: req.ID,
+	}
+	if req.DeployRef != "" {
+		ev.TargetKey = req.TargetKey
+		ev.DeployRef = req.DeployRef
+	}
+	_, err := c.wal.Append(walCtx, ev)
 	return err
 }
 
@@ -1100,7 +1174,36 @@ func (c *Coordinator) appendWALUncertainIfNeeded(ctx context.Context, id string,
 	return err
 }
 
-func (c *Coordinator) appendWALTerminalIfNeeded(ctx context.Context, id string, state contract.RequestState, outcome contract.Outcome, reason string, plans []string, now time.Time) error {
+func (c *Coordinator) appendWALTerminalIfNeeded(ctx context.Context, id string, state contract.RequestState, outcome contract.Outcome, reason string, plans []string, latch bool, targetKey, deployRef string, now time.Time) error {
+	walCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	c.walMu.Lock()
+	defer c.walMu.Unlock()
+	sum := c.summarizeWAL(id)
+	if sum.terminal {
+		return nil
+	}
+	ev := wal.Event{
+		Time:            now,
+		Kind:            wal.EventTerminal,
+		RequestID:       id,
+		State:           state,
+		Outcome:         outcome,
+		Reason:          reason,
+		UnresolvedPlans: plans,
+	}
+	if targetKey != "" && deployRef != "" {
+		ev.TargetKey = targetKey
+		ev.DeployRef = deployRef
+		if latch {
+			ev.LatchFailedDeploy = true
+		}
+	}
+	_, err := c.wal.Append(walCtx, ev)
+	return err
+}
+
+func (c *Coordinator) appendWALOverrideIfNeeded(ctx context.Context, id, reason string, out contract.Outcome, now time.Time) error {
 	walCtx, cancel := c.writeContext(ctx)
 	defer cancel()
 	c.walMu.Lock()
@@ -1110,13 +1213,12 @@ func (c *Coordinator) appendWALTerminalIfNeeded(ctx context.Context, id string, 
 		return nil
 	}
 	_, err := c.wal.Append(walCtx, wal.Event{
-		Time:            now,
-		Kind:            wal.EventTerminal,
-		RequestID:       id,
-		State:           state,
-		Outcome:         outcome,
-		Reason:          reason,
-		UnresolvedPlans: plans,
+		Time:      now,
+		Kind:      wal.EventOverride,
+		RequestID: id,
+		State:     contract.StateFailed,
+		Outcome:   out,
+		Reason:    reason,
 	})
 	return err
 }
