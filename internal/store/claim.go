@@ -272,6 +272,9 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 			if (t.kind == "" && st != nil) || (st != nil && (st.terminal || (t.kind == wal.EventUncertain && st.uncertain))) {
 				return recErr("wal ahead for %s", t.id)
 			}
+			if t.kind == wal.EventTerminal && st != nil && st.uncertain && !t.viaRec {
+				return recErr("wal uncertain for %s", t.id)
+			}
 		}
 		if t.kind != "" {
 			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
@@ -353,6 +356,9 @@ func (s *Store) Supersede(ctx context.Context, id, by, reason string, now time.T
 	if err := requireNonEmptyTrimmed("superseded_by", by); err != nil {
 		return Request{}, err
 	}
+	if by == id {
+		return Request{}, fmt.Errorf("%w: superseded_by equals request_id", ErrInvalidRequest)
+	}
 	return s.apply(ctx, trans{id: id, sup: by, reason: reason, state: contract.StateSuperseded, outcome: contract.OutcomeCanceled, now: now})
 }
 
@@ -367,7 +373,7 @@ func (s *Store) Expire(ctx context.Context, id, reason string, now time.Time) (R
 func (s *Store) ListReservations(ctx context.Context) ([]Reservation, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT resource, request_id, acquired_at FROM reservations ORDER BY resource ASC")
 	out := make([]Reservation, 0)
-	return out, scanRows(rows, err, func(r *sql.Rows) error {
+	if err := scanRows(rows, err, func(r *sql.Rows) error {
 		var x Reservation
 		var ts string
 		if err := r.Scan(&x.Resource, &x.RequestID, &ts); err != nil {
@@ -380,7 +386,10 @@ func (s *Store) ListReservations(ctx context.Context) ([]Reservation, error) {
 		x.AcquiredAt = p.UTC()
 		out = append(out, x)
 		return nil
-	})
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) loadPairs(ctx context.Context, tx *sql.Tx, q string, args []any, fn func(string, string)) error {

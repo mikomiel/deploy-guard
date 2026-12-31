@@ -368,6 +368,8 @@ func runClaimSuite(t *testing.T, newH func(*testing.T, bool) claimH) {
 			h.Fatal(u.Outcome)
 		}
 		s1, r1, x1 := h.q("s", tcChk, "r:s"), h.q("r", tcChk, "r:r"), h.enq("e", tcChk, time.Time{}, true, "r:e")
+		_, selfErr := h.s.Supersede(tcCtx, s1, s1, "self", tcT0)
+		h.is(selfErr, tcReq)
 		a, er := h.s.Supersede(tcCtx, s1, "rn", "d", tcT0)
 		h.stIs(a, er, contract.StateSuperseded)
 		a, er = h.s.Refuse(tcCtx, r1, "p", tcT0)
@@ -423,7 +425,11 @@ func runClaimSuite(t *testing.T, newH func(*testing.T, bool) claimH) {
 		}
 		_, a := h2.s.MarkStarted(tcCtx, idU, tcT0)
 		_, b := h2.s.MarkUncertain(tcCtx, idU, "d", tcT0)
-		h2.all([]error{tcRec, tcInv}, a, b)
+		_, c := h2.s.Complete(tcCtx, ci(idU, tcSFl, tcCa))
+		h2.all([]error{tcRec, tcInv}, a, b, c)
+		uRow, uErr := h2.s.Get(tcCtx, idU)
+		h2.stIs(uRow, uErr, contract.StateRunning)
+		h2.resIs("r:o", "r:t", "r:u")
 		if h2.w.LastSeq() != seq {
 			h2.Fatal("WAL grew")
 		}
