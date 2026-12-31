@@ -166,6 +166,9 @@ func (s *Store) MarkUncertain(ctx context.Context, requestID, reason string, now
 		if err := contract.ValidateTransition(req.State, contract.StateUncertain, contract.TransitionOptions{}); err != nil {
 			return err
 		}
+		if err := s.ensureNoWALEvents(requestID, wal.EventUncertain, wal.EventTerminal, wal.EventOverride); err != nil {
+			return err
+		}
 		locks, err := s.loadLockPairsTx(ctx, tx)
 		if err != nil {
 			return err
@@ -224,6 +227,9 @@ func (s *Store) Complete(ctx context.Context, in CompleteInput) (Request, error)
 		if err := contract.ValidateTransition(req.State, in.State, contract.TransitionOptions{ViaReconcile: in.ViaReconcile}); err != nil {
 			return err
 		}
+		if err := s.ensureNoWALEvents(in.RequestID, wal.EventTerminal, wal.EventOverride); err != nil {
+			return err
+		}
 		if _, err := s.wal.Append(ctx, wal.Event{
 			Time: normNow, Kind: wal.EventTerminal, RequestID: in.RequestID,
 			State: in.State, Outcome: in.Outcome, Reason: in.Reason, UnresolvedPlans: unresolved,
@@ -253,6 +259,9 @@ func (s *Store) Override(ctx context.Context, requestID, reason string, outcome 
 	}
 	return s.withWALReqTx(ctx, requestID, now, func(tx *sql.Tx, req *Request, normNow time.Time, nowStr string) error {
 		if err := contract.ValidateTransition(req.State, contract.StateFailed, contract.TransitionOptions{ViaReconcile: req.State == contract.StateUncertain}); err != nil {
+			return err
+		}
+		if err := s.ensureNoWALEvents(requestID, wal.EventTerminal, wal.EventOverride); err != nil {
 			return err
 		}
 		if _, err := s.wal.Append(ctx, wal.Event{
@@ -435,12 +444,27 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 	return actions, nil
 }
 
+// ensureNoWALActivity rejects any WAL event for requestID because
+// PlanReconciliation rejects any terminal DB row with any WAL entry lacking a
+// WAL terminal (including a lone EventClaim).
 func (s *Store) ensureNoWALActivity(requestID string) error {
 	if s.wal == nil {
 		return nil
 	}
 	for _, ev := range s.wal.Events() {
 		if ev.RequestID == requestID {
+			return fmt.Errorf("%w: wal already has %s for %s; reconcile first", contract.ErrInvalidTransition, ev.Kind, requestID)
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureNoWALEvents(requestID string, forbidden ...wal.EventKind) error {
+	if s.wal == nil {
+		return nil
+	}
+	for _, ev := range s.wal.Events() {
+		if ev.RequestID == requestID && slices.Contains(forbidden, ev.Kind) {
 			return fmt.Errorf("%w: wal already has %s for %s; reconcile first", contract.ErrInvalidTransition, ev.Kind, requestID)
 		}
 	}

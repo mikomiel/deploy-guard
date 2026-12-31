@@ -556,6 +556,117 @@ func runClaimSuite(t *testing.T, open openStoreFunc, execSQL execSQLFunc) {
 		}
 	})
 
+	t.Run("wal_ahead_of_db_blocks_duplicate_events", func(t *testing.T) {
+		w := openWALForTest(t, "ahead.wal")
+		s := open(t, w)
+		defer func() { _ = s.Close() }()
+
+		enqueueAndClaim := func(key, res string) store.Request {
+			t.Helper()
+			req := mustEnqueueReq(t, s, key, contract.ClassDeploy, []string{res}, time.Time{}, t0)
+			got, err := s.ClaimNext(ctx, t0)
+			if err != nil || !got.Claimed || got.Request.ID != req.ID {
+				t.Fatalf("ClaimNext(%s): got %+v err=%v want %s", key, got, err, req.ID)
+			}
+			return req
+		}
+		assertLockHeld := func(label, res, reqID string) {
+			t.Helper()
+			locks, err := s.ListReservations(ctx)
+			if err != nil {
+				t.Fatalf("ListReservations(%s): %v", label, err)
+			}
+			for _, l := range locks {
+				if l.Resource == res && l.RequestID == reqID {
+					return
+				}
+			}
+			t.Fatalf("%s: lock %s not held by %s: %+v", label, res, reqID, locks)
+		}
+
+		termReq := enqueueAndClaim("ahead-term", "host:ahead-term")
+		if _, err := w.Append(ctx, wal.Event{
+			Time: t0, Kind: wal.EventTerminal, RequestID: termReq.ID,
+			State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Reason: "already done",
+		}); err != nil {
+			t.Fatalf("append term: %v", err)
+		}
+		eventsBefore := len(w.Events())
+		_, err := s.MarkUncertain(ctx, termReq.ID, "retry", t0)
+		wantErr(t, "MarkUncertain after WAL terminal", err, contract.ErrInvalidTransition)
+		_, err = s.Complete(ctx, store.CompleteInput{RequestID: termReq.ID, State: contract.StateFailed, Outcome: contract.OutcomeRefused, Reason: "retry", Now: t0})
+		wantErr(t, "Complete after WAL terminal", err, contract.ErrInvalidTransition)
+		_, err = s.Override(ctx, termReq.ID, "retry", contract.OutcomeCanceled, t0)
+		wantErr(t, "Override after WAL terminal", err, contract.ErrInvalidTransition)
+		if got := len(w.Events()); got != eventsBefore {
+			t.Fatalf("WAL grew after terminal rejections: got %d want %d", got, eventsBefore)
+		}
+		if g, err := s.Get(ctx, termReq.ID); err != nil || g.State != contract.StateRunning {
+			t.Fatalf("termReq mutated: %+v err=%v", g, err)
+		}
+		assertLockHeld("termReq", "host:ahead-term", termReq.ID)
+
+		ovReq := enqueueAndClaim("ahead-ov", "host:ahead-ov")
+		if _, err := w.Append(ctx, wal.Event{
+			Time: t0, Kind: wal.EventOverride, RequestID: ovReq.ID,
+			State: contract.StateFailed, Outcome: contract.OutcomeCanceled, Reason: "already aborted",
+		}); err != nil {
+			t.Fatalf("append override: %v", err)
+		}
+		eventsBefore = len(w.Events())
+		_, err = s.Complete(ctx, store.CompleteInput{RequestID: ovReq.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Reason: "retry", Now: t0})
+		wantErr(t, "Complete after WAL override", err, contract.ErrInvalidTransition)
+		_, err = s.Override(ctx, ovReq.ID, "retry", contract.OutcomeCanceled, t0)
+		wantErr(t, "Override after WAL override", err, contract.ErrInvalidTransition)
+		_, err = s.MarkUncertain(ctx, ovReq.ID, "retry", t0)
+		wantErr(t, "MarkUncertain after WAL override", err, contract.ErrInvalidTransition)
+		if got := len(w.Events()); got != eventsBefore {
+			t.Fatalf("WAL grew after override rejections: got %d want %d", got, eventsBefore)
+		}
+		if g, err := s.Get(ctx, ovReq.ID); err != nil || g.State != contract.StateRunning {
+			t.Fatalf("ovReq mutated: %+v err=%v", g, err)
+		}
+		assertLockHeld("ovReq", "host:ahead-ov", ovReq.ID)
+
+		uncReq := enqueueAndClaim("ahead-unc", "host:ahead-unc")
+		if _, err := w.Append(ctx, wal.Event{
+			Time: t0, Kind: wal.EventUncertain, RequestID: uncReq.ID,
+			State: contract.StateUncertain, Outcome: contract.OutcomeUncertain,
+			Resources: []string{"host:ahead-unc"}, Reason: "already uncertain",
+		}); err != nil {
+			t.Fatalf("append uncertain: %v", err)
+		}
+		eventsBefore = len(w.Events())
+		_, err = s.MarkUncertain(ctx, uncReq.ID, "retry", t0)
+		wantErr(t, "MarkUncertain after WAL uncertain", err, contract.ErrInvalidTransition)
+		if got := len(w.Events()); got != eventsBefore {
+			t.Fatalf("WAL grew after uncertain rejection: got %d want %d", got, eventsBefore)
+		}
+		if g, err := s.Get(ctx, uncReq.ID); err != nil || g.State != contract.StateRunning {
+			t.Fatalf("uncReq mutated: %+v err=%v", g, err)
+		}
+		assertLockHeld("uncReq", "host:ahead-unc", uncReq.ID)
+
+		if _, err := s.Reconcile(ctx, nil, t0.Add(time.Second)); err != nil {
+			t.Fatalf("Reconcile ahead: %v", err)
+		}
+		if g, err := s.Get(ctx, termReq.ID); err != nil || g.State != contract.StateSucceeded {
+			t.Fatalf("reconciled termReq: %+v err=%v, want succeeded", g, err)
+		}
+		if g, err := s.Get(ctx, ovReq.ID); err != nil || g.State != contract.StateFailed {
+			t.Fatalf("reconciled ovReq: %+v err=%v, want failed", g, err)
+		}
+		if g, err := s.Get(ctx, uncReq.ID); err != nil || g.State != contract.StateUncertain {
+			t.Fatalf("reconciled uncReq: %+v err=%v, want uncertain", g, err)
+		}
+		if _, err := s.Override(ctx, uncReq.ID, "cleanup", contract.OutcomeCanceled, t0); err != nil {
+			t.Fatalf("Override(uncReq): %v", err)
+		}
+		if locks, err := s.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("expected 0 locks after reconcile+cleanup, got %+v err=%v", locks, err)
+		}
+	})
+
 	t.Run("concurrent_claim_next_race", func(t *testing.T) {
 		w := openWALForTest(t, "race.wal")
 		s := open(t, w)
