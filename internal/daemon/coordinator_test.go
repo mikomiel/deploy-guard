@@ -1,0 +1,759 @@
+package daemon_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/daemon"
+	"github.com/mikomiel/deploy-guard/internal/driver"
+	"github.com/mikomiel/deploy-guard/internal/scope"
+	"github.com/mikomiel/deploy-guard/internal/store"
+	"github.com/mikomiel/deploy-guard/internal/wal"
+)
+
+type fakeHandle struct {
+	meta   scope.ScopeMeta
+	waitFn func(context.Context) (scope.RunResult, error)
+}
+
+func (h *fakeHandle) Meta() scope.ScopeMeta { return h.meta }
+
+func (h *fakeHandle) Wait(ctx context.Context) (scope.RunResult, error) {
+	return h.waitFn(ctx)
+}
+
+type fakeScopeState struct {
+	handle   *fakeHandle
+	live     bool
+	stopped  bool
+	stopErr  error
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+func newFakeScope(id string, live bool, waitFn func(context.Context) (scope.RunResult, error)) *fakeScopeState {
+	st := &fakeScopeState{live: live, stopCh: make(chan struct{})}
+	st.handle = &fakeHandle{
+		meta:   scope.ScopeMeta{RequestID: id, Backend: scope.BackendProcessGroup},
+		waitFn: waitFn,
+	}
+	return st
+}
+
+type fakeBackend struct {
+	mu       sync.Mutex
+	scopes   map[string]*fakeScopeState
+	starts   int
+	stops    int
+	startFn  func(context.Context, string, scope.ExecSpec, driver.Request) (daemon.ScopeHandle, error)
+	reattach map[string]error
+}
+
+func newFakeBackend() *fakeBackend {
+	return &fakeBackend{
+		scopes:   make(map[string]*fakeScopeState),
+		reattach: make(map[string]error),
+	}
+}
+
+func (b *fakeBackend) Start(ctx context.Context, id string, s scope.ExecSpec, req driver.Request) (daemon.ScopeHandle, error) {
+	b.mu.Lock()
+	b.starts++
+	fn := b.startFn
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, id, s, req)
+	}
+	st := b.scopes[id]
+	if st == nil {
+		return nil, scope.ErrScopeNotFound
+	}
+	b.mu.Lock()
+	st.live = true
+	b.mu.Unlock()
+	return st.handle, nil
+}
+
+func (b *fakeBackend) ListLive(context.Context) (map[string]bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]bool)
+	for id, st := range b.scopes {
+		if st.live {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+func (b *fakeBackend) Reattach(_ context.Context, id string) (daemon.ScopeHandle, bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.reattach[id]; err != nil {
+		return nil, false, err
+	}
+	st := b.scopes[id]
+	if st == nil {
+		return nil, false, nil
+	}
+	return st.handle, st.live, nil
+}
+
+func (b *fakeBackend) Stop(_ context.Context, id string) error {
+	b.mu.Lock()
+	b.stops++
+	st := b.scopes[id]
+	if st == nil {
+		b.mu.Unlock()
+		return scope.ErrScopeNotFound
+	}
+	if st.stopErr != nil {
+		err := st.stopErr
+		b.mu.Unlock()
+		return err
+	}
+	st.live = false
+	st.stopped = true
+	b.mu.Unlock()
+	st.stopOnce.Do(func() { close(st.stopCh) })
+	return nil
+}
+
+func (b *fakeBackend) put(id string, st *fakeScopeState) {
+	b.mu.Lock()
+	b.scopes[id] = st
+	b.mu.Unlock()
+}
+
+func (b *fakeBackend) counts() (starts, stops int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.starts, b.stops
+}
+
+type fakeResolver struct {
+	mu    sync.Mutex
+	specs map[string]daemon.TargetSpec
+	errs  map[string]error
+}
+
+func newFakeResolver() *fakeResolver {
+	return &fakeResolver{
+		specs: make(map[string]daemon.TargetSpec),
+		errs:  make(map[string]error),
+	}
+}
+
+func (r *fakeResolver) Resolve(_ context.Context, req store.Request) (daemon.TargetSpec, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.errs[req.ID]; err != nil {
+		return daemon.TargetSpec{}, err
+	}
+	if spec, ok := r.specs[req.ID]; ok {
+		return spec, nil
+	}
+	return daemon.TargetSpec{
+		Exec: scope.ExecSpec{Command: "/usr/bin/true"},
+	}, nil
+}
+
+type fakeObserver struct {
+	mu    sync.Mutex
+	calls int
+	fn    func(context.Context, driver.Request) (driver.Response, error)
+}
+
+func (o *fakeObserver) Observe(ctx context.Context, req driver.Request) (driver.Response, error) {
+	o.mu.Lock()
+	o.calls++
+	fn := o.fn
+	o.mu.Unlock()
+	if fn == nil {
+		return driver.Response{}, errors.New("unexpected observe call")
+	}
+	return fn(ctx, req)
+}
+
+func (o *fakeObserver) callCount() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.calls
+}
+
+type harness struct {
+	t        *testing.T
+	dir      string
+	walLog   *wal.Log
+	st       *store.Store
+	backend  *fakeBackend
+	resolver *fakeResolver
+	observer *fakeObserver
+	coord    *daemon.Coordinator
+	now      time.Time
+}
+
+func newHarness(t *testing.T, withObserver bool) *harness {
+	t.Helper()
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "daemon.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	st, err := store.OpenSQLite(context.Background(), filepath.Join(dir, "queue1.sqlite"), w)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	b := newFakeBackend()
+	r := newFakeResolver()
+	var obs *fakeObserver
+	var obsIf daemon.Observer
+	if withObserver {
+		obs = &fakeObserver{}
+		obsIf = obs
+	}
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	c, err := daemon.New(daemon.Config{
+		Store:        st,
+		WAL:          w,
+		Backend:      b,
+		Resolver:     r,
+		Observer:     obsIf,
+		PollInterval: 10 * time.Millisecond,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	return &harness{
+		t: t, dir: dir, walLog: w, st: st,
+		backend: b, resolver: r, observer: obs, coord: c, now: now,
+	}
+}
+
+func (h *harness) enqueue(key string, class contract.RequestClass, target string, resources ...string) store.Request {
+	h.t.Helper()
+	res, err := h.coord.Enqueue(context.Background(), store.EnqueueInput{
+		CallerID:       "test-caller",
+		IdempotencyKey: key,
+		Operation:      "deploy",
+		TargetKey:      target,
+		Class:          class,
+		Resources:      resources,
+		Now:            h.now,
+	})
+	if err != nil {
+		h.t.Fatalf("Enqueue(%s): %v", key, err)
+	}
+	return res.Request
+}
+
+func runResp(id string, out contract.Outcome, st contract.RequestState, plans ...string) *driver.Response {
+	return &driver.Response{
+		Protocol:        driver.ProtocolVersion,
+		Verb:            driver.VerbRun,
+		RequestID:       id,
+		Outcome:         out,
+		State:           st,
+		UnresolvedPlans: plans,
+	}
+}
+
+func waitEvent(t *testing.T, ch <-chan daemon.Event, match func(daemon.Event) bool) daemon.Event {
+	t.Helper()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("event channel closed before matching event")
+			}
+			if match(ev) {
+				return ev
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for event")
+		}
+	}
+}
+
+func TestCoordinatorHappyPathAndEvents(t *testing.T) {
+	if daemon.WrapScopeManager(nil) != nil {
+		t.Fatalf("WrapScopeManager(nil) must return nil")
+	}
+	h := newHarness(t, false)
+	ctx := context.Background()
+	req := h.enqueue("happy-1", contract.ClassDeploy, "service-alpha", "host:node-01.example.test")
+	ch, unsub := h.coord.Subscribe(req.ID)
+	defer unsub()
+	defer unsub() // idempotent
+
+	h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{
+			RequestID: req.ID,
+			ExitState: scope.ExitProven,
+			Response:  runResp(req.ID, contract.OutcomeOK, contract.StateSucceeded),
+		}, nil
+	}))
+
+	claimed, err := h.coord.Step(ctx)
+	if err != nil || !claimed {
+		t.Fatalf("Step = (%t, %v), want (true, nil)", claimed, err)
+	}
+	waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+
+	got, err := h.st.Get(ctx, req.ID)
+	if err != nil || got.State != contract.StateSucceeded || got.Outcome != contract.OutcomeOK {
+		t.Fatalf("got = (%+v, %v), want succeeded/ok", got, err)
+	}
+	snap, err := h.coord.Snapshot(ctx)
+	if err != nil || !snap.Healthy || snap.NeedsReconcile || len(snap.Reservations) != 0 || len(snap.ActiveRequestIDs) != 0 {
+		t.Fatalf("snap = (%+v, %v), want healthy with no locks", snap, err)
+	}
+
+	// Verify Run closes subscriber channels cleanly on exit.
+	runCtx, cancel := context.WithCancel(ctx)
+	allCh, allUnsub := h.coord.Subscribe("")
+	defer allUnsub()
+	done := make(chan error, 1)
+	go func() { done <- h.coord.Run(runCtx) }()
+	waitEvent(t, allCh, func(ev daemon.Event) bool { return ev.Kind == daemon.EventReconciled })
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected subscriber channel closed after Run exit")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for subscriber channel close")
+	}
+}
+
+func TestCoordinatorPartialAndFailClosedDowngrade(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+	allCh, unsub := h.coord.Subscribe("")
+	defer unsub()
+
+	r1 := h.enqueue("partial-1", contract.ClassDeploy, "svc-a", "host:a.example.test")
+	r2 := h.enqueue("downgrade-1", contract.ClassDeploy, "svc-b", "host:b.example.test")
+	h.backend.put(r1.ID, newFakeScope(r1.ID, false, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{RequestID: r1.ID, ExitState: scope.ExitProven, Response: runResp(r1.ID, contract.OutcomeOK, contract.StatePartial, "plan-a")}, nil
+	}))
+	h.backend.put(r2.ID, newFakeScope(r2.ID, false, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{RequestID: r2.ID, ExitState: scope.ExitProven, Response: runResp(r2.ID, contract.OutcomeOK, contract.StateSucceeded, "plan-b")}, nil
+	}))
+
+	for range 2 {
+		if claimed, err := h.coord.Step(ctx); err != nil || !claimed {
+			t.Fatalf("Step = (%t, %v)", claimed, err)
+		}
+	}
+	done := map[string]contract.RequestState{}
+	for len(done) < 2 {
+		ev := waitEvent(t, allCh, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+		done[ev.RequestID] = ev.State
+	}
+	for id, want := range map[string]string{r1.ID: "plan-a", r2.ID: "plan-b"} {
+		got, err := h.st.Get(ctx, id)
+		if err != nil || got.State != contract.StatePartial || !slices.Equal(got.UnresolvedPlans, []string{want}) {
+			t.Fatalf("row %s = (%+v, %v), want partial with [%s]", id, got, err, want)
+		}
+	}
+}
+
+func TestCoordinatorFailedDeployLatchAndForeignMarker(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+
+	// 1. Failed deploy with ref records latch.
+	r1 := h.enqueue("dep-fail", contract.ClassDeploy, "svc-latch", "host:l1.example.test")
+	h.resolver.specs[r1.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-v1"}
+	ch1, u1 := h.coord.Subscribe(r1.ID)
+	defer u1()
+	h.backend.put(r1.ID, newFakeScope(r1.ID, false, func(context.Context) (scope.RunResult, error) {
+		resp := runResp(r1.ID, contract.OutcomeRefused, contract.StateRefused)
+		resp.Contention = contract.ContentionForeignMarkerHeld
+		resp.ContentionOwner = "external-run"
+		resp.Summary = "marker held"
+		return scope.RunResult{RequestID: r1.ID, ExitState: scope.ExitProven, Response: resp}, nil
+	}))
+	if _, err := h.coord.Step(ctx); err != nil {
+		t.Fatalf("Step(dep-fail): %v", err)
+	}
+	ev := waitEvent(t, ch1, func(ev daemon.Event) bool { return ev.Kind == daemon.EventRefused })
+	if ev.Contention != contract.ContentionForeignMarkerHeld || ev.State != contract.StateFailed || ev.Outcome != contract.OutcomeRefused {
+		t.Fatalf("unexpected foreign marker event: %+v", ev)
+	}
+	held, err := h.st.IsFailedDeployHeld(ctx, "svc-latch", "ref-v1")
+	if err != nil || !held {
+		t.Fatalf("IsFailedDeployHeld = (%t, %v), want (true, nil)", held, err)
+	}
+
+	// 2. Subsequent deploy of the same ref is refused without starting a scope.
+	r2 := h.enqueue("dep-held", contract.ClassDeploy, "svc-latch", "host:l1.example.test")
+	h.resolver.specs[r2.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-v1"}
+	startsBefore, _ := h.backend.counts()
+	if claimed, err := h.coord.Step(ctx); err != nil || !claimed {
+		t.Fatalf("Step(dep-held) = (%t, %v)", claimed, err)
+	}
+	startsAfter, _ := h.backend.counts()
+	if startsAfter != startsBefore {
+		t.Fatalf("held deploy must not launch scope: starts %d -> %d", startsBefore, startsAfter)
+	}
+	got2, err := h.st.Get(ctx, r2.ID)
+	if err != nil || got2.State != contract.StateFailed || got2.Outcome != contract.OutcomeRefused {
+		t.Fatalf("got2 = (%+v, %v), want failed/refused", got2, err)
+	}
+}
+
+func TestCoordinatorBusyRetryableContention(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+	release := make(chan struct{})
+	r1 := h.enqueue("busy-1", contract.ClassDeploy, "svc-busy", "host:shared.example.test")
+	r2 := h.enqueue("busy-2", contract.ClassDeploy, "svc-busy", "host:shared.example.test")
+	ch1, u1 := h.coord.Subscribe(r1.ID)
+	defer u1()
+	ch2, u2 := h.coord.Subscribe(r2.ID)
+	defer u2()
+
+	h.backend.put(r1.ID, newFakeScope(r1.ID, false, func(ctx context.Context) (scope.RunResult, error) {
+		select {
+		case <-release:
+			return scope.RunResult{RequestID: r1.ID, ExitState: scope.ExitProven, Response: runResp(r1.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+		case <-ctx.Done():
+			return scope.RunResult{}, ctx.Err()
+		}
+	}))
+	if claimed, err := h.coord.Step(ctx); err != nil || !claimed {
+		t.Fatalf("Step(r1) = (%t, %v)", claimed, err)
+	}
+	claimed, err := h.coord.Step(ctx)
+	if err != nil || claimed {
+		t.Fatalf("Step(r2) = (%t, %v), want (false, nil)", claimed, err)
+	}
+	ev := waitEvent(t, ch2, func(ev daemon.Event) bool { return ev.Kind == daemon.EventContention })
+	if ev.Contention != contract.ContentionBusyRetryable {
+		t.Fatalf("got contention %q, want %q", ev.Contention, contract.ContentionBusyRetryable)
+	}
+	close(release)
+	waitEvent(t, ch1, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+}
+
+func TestCoordinatorRestartReattachLiveAndShutdownLeavesAlive(t *testing.T) {
+	h := newHarness(t, true)
+	ctx := context.Background()
+	req := h.enqueue("live-restart", contract.ClassDeploy, "svc-live", "host:live.example.test")
+
+	// Simulate crash after ClaimNext + Start committed to WAL/DB.
+	claim, err := h.st.ClaimNext(ctx, h.now)
+	if err != nil || !claim.Claimed {
+		t.Fatalf("ClaimNext: %+v %v", claim, err)
+	}
+	if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+
+	finish := make(chan struct{})
+	h.backend.put(req.ID, newFakeScope(req.ID, true, func(ctx context.Context) (scope.RunResult, error) {
+		select {
+		case <-finish:
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+		case <-ctx.Done():
+			return scope.RunResult{}, ctx.Err()
+		}
+	}))
+
+	// Daemon 1 starts, reattaches live scope, then cancels without Stop or uncertain.
+	runCtx, cancel := context.WithCancel(ctx)
+	allCh, u := h.coord.Subscribe(req.ID)
+	defer u()
+	done := make(chan error, 1)
+	go func() { done <- h.coord.Run(runCtx) }()
+	waitEvent(t, allCh, func(ev daemon.Event) bool { return ev.Kind == daemon.EventReattached })
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+	starts, stops := h.backend.counts()
+	if starts != 0 || stops != 0 {
+		t.Fatalf("expected 0 starts and 0 stops on shutdown, got starts=%d stops=%d", starts, stops)
+	}
+	if got, err := h.st.Get(ctx, req.ID); err != nil || got.State != contract.StateRunning {
+		t.Fatalf("row after shutdown = (%+v, %v), want running", got, err)
+	}
+
+	// Daemon 2 reattaches and completes once scope finishes.
+	c2, err := daemon.New(daemon.Config{
+		Store: h.st, WAL: h.walLog, Backend: h.backend, Resolver: h.resolver, Observer: h.observer,
+		PollInterval: 10 * time.Millisecond, Now: func() time.Time { return h.now },
+	})
+	if err != nil {
+		t.Fatalf("daemon.New(2): %v", err)
+	}
+	ch2, u2 := c2.Subscribe(req.ID)
+	defer u2()
+	if err := c2.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(2): %v", err)
+	}
+	close(finish)
+	waitEvent(t, ch2, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+	if starts, _ = h.backend.counts(); starts != 0 || h.observer.callCount() != 0 {
+		t.Fatalf("expected 0 starts and 0 observe calls, got starts=%d observe=%d", starts, h.observer.callCount())
+	}
+}
+
+func TestCoordinatorRestartFinishedScopeSkipsObserveAndRerun(t *testing.T) {
+	h := newHarness(t, true)
+	ctx := context.Background()
+	req := h.enqueue("fin-restart", contract.ClassDeploy, "svc-fin", "host:fin.example.test")
+	if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+	h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+	}))
+	if err := h.coord.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	got, err := h.st.Get(ctx, req.ID)
+	if err != nil || got.State != contract.StateSucceeded {
+		t.Fatalf("got = (%+v, %v), want succeeded", got, err)
+	}
+	starts, _ := h.backend.counts()
+	if starts != 0 || h.observer.callCount() != 0 {
+		t.Fatalf("expected 0 starts and 0 observe calls, got starts=%d observe=%d", starts, h.observer.callCount())
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+		t.Fatalf("locks = (%v, %v), want empty", locks, err)
+	}
+}
+
+func TestCoordinatorLostScopeObserve(t *testing.T) {
+	h := newHarness(t, true)
+	ctx := context.Background()
+	req := h.enqueue("lost-1", contract.ClassDeploy, "svc-lost", "host:lost.example.test")
+	if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+
+	// First observation reports Alive=true -> stays uncertain holding lock.
+	h.observer.fn = func(_ context.Context, r driver.Request) (driver.Response, error) {
+		if r.Verb != driver.VerbObserve || r.ScopeID != req.ID {
+			t.Fatalf("unexpected observe req: %+v", r)
+		}
+		return driver.Response{
+			Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: r.RequestID,
+			Outcome: contract.OutcomeOK, Observed: &driver.ObserveStatus{Alive: true},
+		}, nil
+	}
+	if err := h.coord.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(alive): %v", err)
+	}
+	got, err := h.st.Get(ctx, req.ID)
+	if err != nil || got.State != contract.StateUncertain {
+		t.Fatalf("got = (%+v, %v), want uncertain", got, err)
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 1 {
+		t.Fatalf("locks = (%v, %v), want 1 held", locks, err)
+	}
+
+	// Second observation reports exited + succeeded -> resolves ViaReconcile and releases lock.
+	h.observer.fn = func(_ context.Context, r driver.Request) (driver.Response, error) {
+		return driver.Response{
+			Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: r.RequestID,
+			Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+			Observed: &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StateSucceeded},
+		}, nil
+	}
+	resolved, err := h.coord.ReconcileUncertain(ctx, req.ID)
+	if err != nil || resolved.State != contract.StateSucceeded {
+		t.Fatalf("ReconcileUncertain = (%+v, %v), want succeeded", resolved, err)
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+		t.Fatalf("locks = (%v, %v), want empty", locks, err)
+	}
+}
+
+func TestCoordinatorOverrideStopAndTeardownFailure(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+
+	// 1. Failed Stop aborts override and keeps reservations held.
+	rFail := h.enqueue("ov-fail", contract.ClassDeploy, "svc-ovf", "host:ovf.example.test")
+	var stFail *fakeScopeState
+	stFail = newFakeScope(rFail.ID, false, func(ctx context.Context) (scope.RunResult, error) {
+		select {
+		case <-stFail.stopCh:
+			return scope.RunResult{RequestID: rFail.ID, ExitState: scope.ExitProven, Stopped: true}, nil
+		case <-ctx.Done():
+			return scope.RunResult{}, ctx.Err()
+		}
+	})
+	stFail.stopErr = scope.ErrTeardownFailed
+	h.backend.put(rFail.ID, stFail)
+	if _, err := h.coord.Step(ctx); err != nil {
+		t.Fatalf("Step(ov-fail): %v", err)
+	}
+	if _, err := h.coord.Override(ctx, rFail.ID, "abort", contract.OutcomeCanceled); !errors.Is(err, scope.ErrTeardownFailed) {
+		t.Fatalf("Override err = %v, want ErrTeardownFailed", err)
+	}
+	if got, err := h.st.Get(ctx, rFail.ID); err != nil || got.State != contract.StateRunning {
+		t.Fatalf("row after failed stop = (%+v, %v), want running", got, err)
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 1 {
+		t.Fatalf("locks after failed stop = (%v, %v), want 1", locks, err)
+	}
+	// Cleanly stop watcher via a succeeded override once Stop succeeds.
+	h.backend.mu.Lock()
+	stFail.stopErr = nil
+	h.backend.mu.Unlock()
+	ov, err := h.coord.Override(ctx, rFail.ID, "operator canceled", contract.OutcomeCanceled)
+	if err != nil || ov.State != contract.StateFailed || ov.Outcome != contract.OutcomeCanceled {
+		t.Fatalf("Override = (%+v, %v), want failed/canceled", ov, err)
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+		t.Fatalf("locks after override = (%v, %v), want empty", locks, err)
+	}
+
+	// 2. Also exercise live Stop path with a separate running scope.
+	rLive := h.enqueue("ov-live", contract.ClassDeploy, "svc-ovl", "host:ovl.example.test")
+	stLive := newFakeScope(rLive.ID, false, nil)
+	stLive.handle.waitFn = func(context.Context) (scope.RunResult, error) {
+		<-stLive.stopCh
+		return scope.RunResult{RequestID: rLive.ID, ExitState: scope.ExitProven, Stopped: true}, nil
+	}
+	h.backend.put(rLive.ID, stLive)
+	if _, err := h.coord.Step(ctx); err != nil {
+		t.Fatalf("Step(ov-live): %v", err)
+	}
+	ov2, err := h.coord.Override(ctx, rLive.ID, "stop live", contract.OutcomeCanceled)
+	if err != nil || ov2.State != contract.StateFailed || ov2.Outcome != contract.OutcomeCanceled {
+		t.Fatalf("Override(live) = (%+v, %v), want failed/canceled", ov2, err)
+	}
+}
+
+func TestCoordinatorDBOutageWALFallbackAndSwapStore(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+	req := h.enqueue("wal-fb", contract.ClassDeploy, "svc-fb", "host:fb.example.test")
+	ch, unsub := h.coord.Subscribe(req.ID)
+	defer unsub()
+
+	release := make(chan struct{})
+	h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+		<-release
+		return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+	}))
+	if _, err := h.coord.Step(ctx); err != nil {
+		t.Fatalf("Step: %v", err)
+	}
+	waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventStarted })
+
+	// Simulate DB outage before finalize.
+	if err := h.st.Close(); err != nil {
+		t.Fatalf("Close db1: %v", err)
+	}
+	close(release)
+	waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventWALFallback })
+
+	termCount := 0
+	for _, ev := range h.walLog.Events() {
+		if ev.RequestID == req.ID && ev.Kind == wal.EventTerminal {
+			termCount++
+		}
+	}
+	if termCount != 1 {
+		t.Fatalf("WAL terminal count = %d, want 1", termCount)
+	}
+
+	// Swap in a fresh lagging DB2 sharing the WAL; Reconcile aligns DB2 to WAL.
+	db2, err := store.OpenSQLite(ctx, filepath.Join(h.dir, "queue2.sqlite"), h.walLog)
+	if err != nil {
+		t.Fatalf("OpenSQLite(db2): %v", err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	if err := h.coord.SwapStore(db2); err != nil {
+		t.Fatalf("SwapStore: %v", err)
+	}
+	if snap, err := h.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile {
+		t.Fatalf("snap before reconcile = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+	}
+	h.backend.mu.Lock()
+	h.backend.scopes[req.ID].live = false
+	h.backend.mu.Unlock()
+	if err := h.coord.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(db2): %v", err)
+	}
+	got, err := db2.Get(ctx, req.ID)
+	if err != nil || got.State != contract.StateSucceeded || got.Outcome != contract.OutcomeOK {
+		t.Fatalf("db2 row = (%+v, %v), want succeeded/ok", got, err)
+	}
+	if snap, err := h.coord.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile || len(snap.Reservations) != 0 {
+		t.Fatalf("snap after swap/reconcile = (%+v, %v)", snap, err)
+	}
+}
+
+func TestCoordinatorStartErrorClassification(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+
+	// 1. Pre-launch error marks failed/invalid_request and releases reservations.
+	rInvalid := h.enqueue("start-invalid", contract.ClassDeploy, "svc-s1", "host:s1.example.test")
+	h.backend.startFn = func(context.Context, string, scope.ExecSpec, driver.Request) (daemon.ScopeHandle, error) {
+		return nil, scope.ErrInvalidConfig
+	}
+	if _, err := h.coord.Step(ctx); !errors.Is(err, scope.ErrInvalidConfig) {
+		t.Fatalf("Step(invalid) err = %v, want ErrInvalidConfig", err)
+	}
+	gotInv, err := h.st.Get(ctx, rInvalid.ID)
+	if err != nil || gotInv.State != contract.StateFailed || gotInv.Outcome != contract.OutcomeInvalidRequest {
+		t.Fatalf("gotInv = (%+v, %v), want failed/invalid_request", gotInv, err)
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+		t.Fatalf("locks after pre-launch error = (%v, %v), want empty", locks, err)
+	}
+
+	// 2. ErrScopeExists and ambiguous I/O mark uncertain holding reservations.
+	for _, tc := range []struct {
+		key string
+		err error
+	}{
+		{"start-exists", scope.ErrScopeExists},
+		{"start-ambig", errors.New("broken pipe")},
+	} {
+		req := h.enqueue(tc.key, contract.ClassDeploy, "svc-"+tc.key, "host:"+tc.key+".example.test")
+		h.backend.startFn = func(context.Context, string, scope.ExecSpec, driver.Request) (daemon.ScopeHandle, error) {
+			return nil, tc.err
+		}
+		if _, err := h.coord.Step(ctx); !errors.Is(err, tc.err) {
+			t.Fatalf("Step(%s) err = %v, want %v", tc.key, err, tc.err)
+		}
+		got, err := h.st.Get(ctx, req.ID)
+		if err != nil || got.State != contract.StateUncertain {
+			t.Fatalf("got(%s) = (%+v, %v), want uncertain", tc.key, got, err)
+		}
+	}
+	if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 2 {
+		t.Fatalf("locks after ambiguous start errors = (%v, %v), want 2 held", locks, err)
+	}
+}

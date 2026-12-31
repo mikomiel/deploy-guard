@@ -1,0 +1,1187 @@
+// Package daemon runs the single-loop coordinator and reconciler over the
+// durable store, write-ahead log, and detached scope backend.
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/driver"
+	"github.com/mikomiel/deploy-guard/internal/scope"
+	"github.com/mikomiel/deploy-guard/internal/store"
+	"github.com/mikomiel/deploy-guard/internal/wal"
+)
+
+const (
+	defaultPollInterval = 50 * time.Millisecond
+	subscriberBufSize   = 32
+	walFallbackTimeout  = 5 * time.Second
+)
+
+// ErrInvalidConfig reports missing or invalid coordinator configuration.
+var ErrInvalidConfig = errors.New("invalid coordinator config")
+
+// Event kind values emitted on Coordinator subscriber channels.
+const (
+	EventClaimed      = "claimed"
+	EventStarted      = "started"
+	EventContention   = "contention"
+	EventRefused      = "refused"
+	EventUncertain    = "uncertain"
+	EventCompleted    = "completed"
+	EventOverridden   = "overridden"
+	EventReconciled   = "reconciled"
+	EventReattached   = "reattached"
+	EventStoreSwapped = "store_swapped"
+	EventWALFallback  = "wal_fallback"
+)
+
+// ScopeHandle represents a detached execution scope handle.
+type ScopeHandle interface {
+	Meta() scope.ScopeMeta
+	Wait(ctx context.Context) (scope.RunResult, error)
+}
+
+// ScopeBackend launches, lists, reattaches, and stops detached scopes.
+type ScopeBackend interface {
+	Start(ctx context.Context, id string, s scope.ExecSpec, req driver.Request) (ScopeHandle, error)
+	ListLive(ctx context.Context) (map[string]bool, error)
+	Reattach(ctx context.Context, id string) (ScopeHandle, bool, error)
+	Stop(ctx context.Context, id string) error
+}
+
+type scopeManagerAdapter struct {
+	mgr *scope.Manager
+}
+
+// WrapScopeManager adapts a *scope.Manager to ScopeBackend, returning nil when
+// m is nil.
+func WrapScopeManager(m *scope.Manager) ScopeBackend {
+	if m == nil {
+		return nil
+	}
+	return &scopeManagerAdapter{mgr: m}
+}
+
+func (a *scopeManagerAdapter) Start(ctx context.Context, id string, s scope.ExecSpec, req driver.Request) (ScopeHandle, error) {
+	h, err := a.mgr.Start(ctx, id, s, req)
+	if err != nil || h == nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (a *scopeManagerAdapter) ListLive(ctx context.Context) (map[string]bool, error) {
+	return a.mgr.ListLive(ctx)
+}
+
+func (a *scopeManagerAdapter) Reattach(ctx context.Context, id string) (ScopeHandle, bool, error) {
+	h, live, err := a.mgr.Reattach(ctx, id)
+	if err != nil || h == nil {
+		return nil, live, err
+	}
+	return h, live, nil
+}
+
+func (a *scopeManagerAdapter) Stop(ctx context.Context, id string) error {
+	return a.mgr.Stop(ctx, id)
+}
+
+// TargetSpec describes how to launch a claimed request in a detached scope.
+type TargetSpec struct {
+	Exec      scope.ExecSpec
+	DriverReq driver.Request
+	Ref       string
+}
+
+// TargetResolver maps a persisted request to its execution specification.
+type TargetResolver interface {
+	Resolve(ctx context.Context, req store.Request) (TargetSpec, error)
+}
+
+// Observer performs read-only driver observation for uncertain requests.
+type Observer interface {
+	Observe(ctx context.Context, req driver.Request) (driver.Response, error)
+}
+
+// Event reports a coordinator lifecycle or contention transition.
+type Event struct {
+	Time       time.Time
+	Kind       string
+	RequestID  string
+	State      contract.RequestState
+	Outcome    contract.Outcome
+	Contention contract.ContentionCode
+	Reason     string
+	Detail     string
+	Err        string
+}
+
+// StatusSnapshot summarizes coordinator health, queue depth, and active locks.
+type StatusSnapshot struct {
+	Healthy          bool
+	NeedsReconcile   bool
+	QueueDepth       int
+	RunningCount     int
+	UncertainCount   int
+	ActiveRequestIDs []string
+	Reservations     []store.Reservation
+}
+
+// Config configures a Coordinator.
+type Config struct {
+	Store        *store.Store
+	WAL          *wal.Log
+	Backend      ScopeBackend
+	Resolver     TargetResolver
+	Observer     Observer
+	PollInterval time.Duration
+	Now          func() time.Time
+}
+
+type subscriber struct {
+	requestID string
+	ch        chan Event
+	closed    bool
+}
+
+type watcherEntry struct {
+	done chan struct{}
+}
+
+// Coordinator drives claim, launch, watch, override, and reconciliation loops.
+// Lock order: storeMu -> mu. walMu is a leaf lock used only for WAL fallback
+// checks and appends. Neither storeMu nor mu is held across blocking I/O.
+type Coordinator struct {
+	storeMu sync.RWMutex
+	store   *store.Store
+
+	walMu sync.Mutex
+	wal   *wal.Log
+
+	backend  ScopeBackend
+	resolver TargetResolver
+	observer Observer
+	poll     time.Duration
+	nowFn    func() time.Time
+
+	mu             sync.Mutex
+	healthy        bool
+	needsReconcile bool
+	runCtx         context.Context
+	watchers       map[string]*watcherEntry
+	overriding     map[string]bool
+	subs           map[*subscriber]struct{}
+	subsClosed     bool
+
+	wg sync.WaitGroup
+}
+
+// New validates cfg and constructs a Coordinator requiring reconciliation before
+// its first claim.
+func New(cfg Config) (*Coordinator, error) {
+	if cfg.Store == nil {
+		return nil, fmt.Errorf("%w: store is required", ErrInvalidConfig)
+	}
+	if cfg.WAL == nil {
+		return nil, fmt.Errorf("%w: wal is required", ErrInvalidConfig)
+	}
+	if cfg.Backend == nil {
+		return nil, fmt.Errorf("%w: backend is required", ErrInvalidConfig)
+	}
+	if cfg.Resolver == nil {
+		return nil, fmt.Errorf("%w: resolver is required", ErrInvalidConfig)
+	}
+	poll := cfg.PollInterval
+	if poll <= 0 {
+		poll = defaultPollInterval
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &Coordinator{
+		store:          cfg.Store,
+		wal:            cfg.WAL,
+		backend:        cfg.Backend,
+		resolver:       cfg.Resolver,
+		observer:       cfg.Observer,
+		poll:           poll,
+		nowFn:          nowFn,
+		needsReconcile: true,
+		watchers:       make(map[string]*watcherEntry),
+		overriding:     make(map[string]bool),
+		subs:           make(map[*subscriber]struct{}),
+	}, nil
+}
+
+func (c *Coordinator) now() time.Time {
+	return c.nowFn().UTC()
+}
+
+func (c *Coordinator) withStore(fn func(*store.Store)) {
+	c.storeMu.RLock()
+	defer c.storeMu.RUnlock()
+	fn(c.store)
+}
+
+func (c *Coordinator) setHealth(healthy, needsReconcile bool) {
+	c.mu.Lock()
+	c.healthy = healthy
+	c.needsReconcile = needsReconcile
+	c.mu.Unlock()
+}
+
+func (c *Coordinator) needsReconcileFlag() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.needsReconcile
+}
+
+func (c *Coordinator) hasWatcher(id string) bool {
+	c.mu.Lock()
+	_, ok := c.watchers[id]
+	c.mu.Unlock()
+	return ok
+}
+
+func (c *Coordinator) runCtxOr(fallback context.Context) context.Context {
+	c.mu.Lock()
+	rc := c.runCtx
+	c.mu.Unlock()
+	if rc != nil {
+		return rc
+	}
+	return fallback
+}
+
+// Subscribe returns a buffered event stream filtered by requestID (or all
+// events when requestID is empty) and an idempotent unsubscribe callback.
+func (c *Coordinator) Subscribe(requestID string) (<-chan Event, func()) {
+	sub := &subscriber{
+		requestID: requestID,
+		ch:        make(chan Event, subscriberBufSize),
+	}
+	c.mu.Lock()
+	if c.subsClosed {
+		sub.closed = true
+		close(sub.ch)
+		c.mu.Unlock()
+		return sub.ch, func() {}
+	}
+	c.subs[sub] = struct{}{}
+	c.mu.Unlock()
+
+	unsub := func() {
+		c.mu.Lock()
+		if !sub.closed {
+			sub.closed = true
+			delete(c.subs, sub)
+			close(sub.ch)
+		}
+		c.mu.Unlock()
+	}
+	return sub.ch, unsub
+}
+
+func (c *Coordinator) emit(ev Event) {
+	if ev.Time.IsZero() {
+		ev.Time = c.now()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.subsClosed {
+		return
+	}
+	for sub := range c.subs {
+		if sub.closed || (sub.requestID != "" && sub.requestID != ev.RequestID) {
+			continue
+		}
+		select {
+		case sub.ch <- ev:
+		default:
+		}
+	}
+}
+
+func (c *Coordinator) closeSubscribers() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.subsClosed {
+		return
+	}
+	c.subsClosed = true
+	for sub := range c.subs {
+		if !sub.closed {
+			sub.closed = true
+			delete(c.subs, sub)
+			close(sub.ch)
+		}
+	}
+}
+
+// SwapStore replaces the active Store and marks the coordinator unhealthy until
+// Reconcile succeeds against the new store.
+func (c *Coordinator) SwapStore(s *store.Store) error {
+	if s == nil {
+		return fmt.Errorf("%w: store is required", ErrInvalidConfig)
+	}
+	c.storeMu.Lock()
+	c.store = s
+	c.mu.Lock()
+	c.needsReconcile = true
+	c.healthy = false
+	c.mu.Unlock()
+	c.storeMu.Unlock()
+	c.emit(Event{
+		Time:   c.now(),
+		Kind:   EventStoreSwapped,
+		Detail: "store swapped; reconciliation required",
+	})
+	return nil
+}
+
+// Enqueue forwards to the active Store under storeMu.RLock.
+func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store.EnqueueResult, error) {
+	if in.Now.IsZero() {
+		in.Now = c.now()
+	}
+	var (
+		res store.EnqueueResult
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		res, err = s.Enqueue(ctx, in)
+	})
+	return res, err
+}
+
+// Approve forwards to the active Store under storeMu.RLock.
+func (c *Coordinator) Approve(ctx context.Context, requestID string) (store.Request, error) {
+	var (
+		req store.Request
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		req, err = s.Approve(ctx, requestID, c.now())
+	})
+	return req, err
+}
+
+// CancelCaller forwards to the active Store under storeMu.RLock.
+func (c *Coordinator) CancelCaller(ctx context.Context, requestID, callerID, idempotencyKey string) (store.CancelResult, error) {
+	var (
+		res store.CancelResult
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		res, err = s.CancelCaller(ctx, requestID, callerID, idempotencyKey, c.now())
+	})
+	return res, err
+}
+
+// Snapshot returns health, queue depth, active requests, and current locks.
+func (c *Coordinator) Snapshot(ctx context.Context) (StatusSnapshot, error) {
+	var (
+		queue  []store.Request
+		active []store.Request
+		res    []store.Reservation
+		err    error
+	)
+	c.withStore(func(s *store.Store) {
+		if queue, err = s.ListQueue(ctx); err != nil {
+			return
+		}
+		if active, err = s.ListActive(ctx); err != nil {
+			return
+		}
+		res, err = s.ListReservations(ctx)
+	})
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
+	c.mu.Lock()
+	healthy, needsReconcile := c.healthy, c.needsReconcile
+	c.mu.Unlock()
+	snap := StatusSnapshot{
+		Healthy:          healthy,
+		NeedsReconcile:   needsReconcile,
+		QueueDepth:       len(queue),
+		ActiveRequestIDs: make([]string, 0, len(active)),
+		Reservations:     res,
+	}
+	for _, req := range active {
+		snap.ActiveRequestIDs = append(snap.ActiveRequestIDs, req.ID)
+		switch req.State {
+		case contract.StateRunning:
+			snap.RunningCount++
+		case contract.StateUncertain:
+			snap.UncertainCount++
+		}
+	}
+	return snap, nil
+}
+
+// Run reconciles once and polls Step until ctx is canceled. On cancellation it
+// leaves live detached scopes running without calling Stop or marking them
+// uncertain, waits for watcher goroutines to exit, and closes subscribers.
+func (c *Coordinator) Run(ctx context.Context) error {
+	c.mu.Lock()
+	c.runCtx = ctx
+	c.mu.Unlock()
+	defer func() {
+		c.wg.Wait()
+		c.mu.Lock()
+		c.runCtx = nil
+		c.mu.Unlock()
+		c.closeSubscribers()
+	}()
+
+	if err := c.Reconcile(ctx); err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(c.poll)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		claimed, err := c.Step(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if claimed && err == nil {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// Step reconciles if needed, claims the next eligible request, launches its
+// detached scope, and starts a watcher goroutine.
+func (c *Coordinator) Step(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if c.needsReconcileFlag() {
+		if err := c.Reconcile(ctx); err != nil {
+			return false, err
+		}
+	}
+
+	var (
+		claim store.ClaimResult
+		err   error
+	)
+	c.withStore(func(s *store.Store) {
+		claim, err = s.ClaimNext(ctx, c.now())
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrReconcileRequired) {
+			c.setHealth(false, true)
+		}
+		return false, err
+	}
+	if !claim.Claimed {
+		if ct := claim.Contention; ct != nil {
+			c.emit(Event{
+				Time:       c.now(),
+				Kind:       EventContention,
+				RequestID:  ct.RequestID,
+				Contention: ct.Code,
+				Detail:     contentionDetail(ct),
+			})
+		}
+		return false, nil
+	}
+
+	req := claim.Request
+	c.emit(Event{
+		Time:      c.now(),
+		Kind:      EventClaimed,
+		RequestID: req.ID,
+		State:     req.State,
+	})
+
+	spec, err := c.resolver.Resolve(ctx, req)
+	if err != nil {
+		outcome := contract.OutcomeRefused
+		if isValidationError(err) {
+			outcome = contract.OutcomeInvalidRequest
+		}
+		_, compErr := c.completeOrWAL(ctx, req, "", contract.StateFailed, outcome, trimReason(err.Error()), nil, "", "", false, false)
+		return true, errors.Join(err, compErr)
+	}
+
+	if req.Class == contract.ClassDeploy && spec.Ref != "" {
+		var (
+			held    bool
+			holdErr error
+		)
+		c.withStore(func(s *store.Store) {
+			held, holdErr = s.IsFailedDeployHeld(ctx, req.TargetKey, spec.Ref)
+		})
+		if holdErr != nil {
+			_, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "failed deploy hold check error: "+trimReason(holdErr.Error()))
+			return true, errors.Join(holdErr, uErr)
+		}
+		if held {
+			reason := fmt.Sprintf("ref %s is held after a prior failed deploy", spec.Ref)
+			_, compErr := c.completeOrWAL(ctx, req, spec.Ref, contract.StateFailed, contract.OutcomeRefused, reason, nil, "", "", false, false)
+			return true, compErr
+		}
+	}
+
+	driverReq := prepareDriverRequest(spec.DriverReq, req)
+	handle, err := c.backend.Start(ctx, req.ID, spec.Exec, driverReq)
+	if err != nil {
+		if isPreLaunchStartError(err) {
+			_, compErr := c.completeOrWAL(ctx, req, spec.Ref, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(err.Error()), nil, "", "", false, false)
+			return true, errors.Join(err, compErr)
+		}
+		_, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "scope start uncertain: "+trimReason(err.Error()))
+		return true, errors.Join(err, uErr)
+	}
+	if handle == nil {
+		startErr := fmt.Errorf("%w: backend returned nil handle", scope.ErrScopeNotLive)
+		_, uErr := c.markUncertainOrWAL(ctx, req.ID, req.Resources, "scope start returned nil handle")
+		return true, errors.Join(startErr, uErr)
+	}
+
+	startErr := c.markStartedOrWAL(ctx, req.ID)
+	c.startWatcher(c.runCtxOr(ctx), req, spec.Ref, handle, false)
+	return true, startErr
+}
+
+func prepareDriverRequest(dreq driver.Request, req store.Request) driver.Request {
+	if dreq.Protocol == "" {
+		dreq.Protocol = driver.ProtocolVersion
+	}
+	if dreq.Verb == "" {
+		dreq.Verb = driver.VerbRun
+	}
+	if dreq.RequestID == "" {
+		dreq.RequestID = req.ID
+	}
+	if dreq.Operation == "" {
+		dreq.Operation = req.Operation
+	}
+	if dreq.Target == "" {
+		dreq.Target = req.TargetKey
+	}
+	if len(dreq.Resources) == 0 {
+		dreq.Resources = slices.Clone(req.Resources)
+	}
+	return dreq
+}
+
+func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, ref string, handle ScopeHandle, viaReconcile bool) {
+	c.mu.Lock()
+	if _, exists := c.watchers[req.ID]; exists {
+		c.mu.Unlock()
+		return
+	}
+	entry := &watcherEntry{done: make(chan struct{})}
+	c.watchers[req.ID] = entry
+	c.wg.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			if c.watchers[req.ID] == entry {
+				delete(c.watchers, req.ID)
+			}
+			c.mu.Unlock()
+			close(entry.done)
+			c.wg.Done()
+		}()
+		res, waitErr := handle.Wait(watchCtx)
+		if watchCtx.Err() != nil {
+			// Leave detached scope alive for the next daemon restart.
+			return
+		}
+		c.mu.Lock()
+		skip := c.overriding[req.ID]
+		c.mu.Unlock()
+		if skip {
+			return
+		}
+		_, _ = c.finalizeRunResult(watchCtx, req, ref, res, waitErr, viaReconcile)
+	}()
+}
+
+// Override stops any live scope for id before recording an operator override.
+// If stopping fails, the request is not overridden and reservations remain held.
+func (c *Coordinator) Override(ctx context.Context, id, reason string, out contract.Outcome) (store.Request, error) {
+	reason = trimReason(reason)
+	if reason == "" {
+		return store.Request{}, fmt.Errorf("%w: reason is required", store.ErrInvalidRequest)
+	}
+	if out != contract.OutcomeCanceled && out != contract.OutcomeRefused {
+		return store.Request{}, fmt.Errorf("%w: invalid override outcome %q", store.ErrInvalidRequest, out)
+	}
+
+	c.mu.Lock()
+	if c.overriding[id] {
+		c.mu.Unlock()
+		return store.Request{}, fmt.Errorf("%w: override already in progress for %s", store.ErrInvalidRequest, id)
+	}
+	c.overriding[id] = true
+	entry := c.watchers[id]
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.overriding, id)
+		c.mu.Unlock()
+	}()
+
+	needStop := entry != nil
+	if !needStop {
+		_, live, err := c.backend.Reattach(ctx, id)
+		if err != nil && !errors.Is(err, scope.ErrScopeNotFound) {
+			return store.Request{}, fmt.Errorf("reattach before override %s: %w", id, err)
+		}
+		needStop = live
+	}
+	if needStop {
+		if err := c.backend.Stop(ctx, id); err != nil {
+			return store.Request{}, fmt.Errorf("stop before override %s: %w", id, err)
+		}
+	}
+	if entry != nil {
+		select {
+		case <-entry.done:
+		case <-ctx.Done():
+			return store.Request{}, ctx.Err()
+		}
+	}
+
+	var (
+		req store.Request
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		req, err = s.Override(ctx, id, reason, out, c.now())
+	})
+	if err != nil {
+		return store.Request{}, err
+	}
+	c.emit(Event{
+		Time:      c.now(),
+		Kind:      EventOverridden,
+		RequestID: req.ID,
+		State:     req.State,
+		Outcome:   req.Outcome,
+		Reason:    reason,
+	})
+	return req, nil
+}
+
+type mappedResult struct {
+	uncertain  bool
+	state      contract.RequestState
+	outcome    contract.Outcome
+	plans      []string
+	reason     string
+	detail     string
+	contention contract.ContentionCode
+}
+
+func mapRunResult(req store.Request, res scope.RunResult, waitErr error) mappedResult {
+	if errors.Is(waitErr, scope.ErrTeardownFailed) || errors.Is(waitErr, scope.ErrOutputTooLarge) {
+		return mappedResult{uncertain: true, reason: trimReason(waitErr.Error())}
+	}
+	if res.ExitState != scope.ExitProven {
+		reason := trimReason(res.Error)
+		if reason == "" && waitErr != nil {
+			reason = trimReason(waitErr.Error())
+		}
+		if reason == "" {
+			reason = "scope exit unproven"
+		}
+		return mappedResult{uncertain: true, reason: reason}
+	}
+	if res.Response == nil {
+		reason := trimReason(res.Error)
+		if reason == "" && waitErr != nil {
+			reason = trimReason(waitErr.Error())
+		}
+		if reason == "" {
+			reason = "missing driver response"
+		}
+		return mappedResult{uncertain: true, reason: reason}
+	}
+
+	resp := res.Response
+	expected := driver.Request{
+		Protocol:  driver.ProtocolVersion,
+		Verb:      driver.VerbRun,
+		RequestID: req.ID,
+		Operation: req.Operation,
+	}
+	if err := resp.ValidateFor(expected); err != nil {
+		return mappedResult{
+			uncertain:  true,
+			reason:     "invalid driver response: " + trimReason(err.Error()),
+			contention: resp.Contention,
+		}
+	}
+
+	detail := trimReason(resp.Summary)
+	if resp.ContentionOwner != "" {
+		owner := "owner=" + resp.ContentionOwner
+		if detail == "" {
+			detail = owner
+		} else {
+			detail = detail + " (" + owner + ")"
+		}
+	}
+
+	switch resp.Outcome {
+	case contract.OutcomeUncertain:
+		reason := trimReason(resp.Summary)
+		if reason == "" {
+			reason = "driver reported uncertain outcome"
+		}
+		return mappedResult{uncertain: true, reason: reason, detail: detail, contention: resp.Contention}
+	case contract.OutcomeCanceled:
+		if resp.State == contract.StatePartial && len(resp.UnresolvedPlans) > 0 {
+			return mappedResult{
+				state:      contract.StatePartial,
+				outcome:    contract.OutcomeCanceled,
+				plans:      slices.Clone(resp.UnresolvedPlans),
+				reason:     trimReason(resp.Summary),
+				detail:     detail,
+				contention: resp.Contention,
+			}
+		}
+		return mappedResult{
+			state:      contract.StateFailed,
+			outcome:    contract.OutcomeCanceled,
+			plans:      slices.Clone(resp.UnresolvedPlans),
+			reason:     trimReason(resp.Summary),
+			detail:     detail,
+			contention: resp.Contention,
+		}
+	case contract.OutcomeRefused, contract.OutcomeInvalidRequest:
+		return mappedResult{
+			state:      contract.StateFailed,
+			outcome:    resp.Outcome,
+			plans:      slices.Clone(resp.UnresolvedPlans),
+			reason:     trimReason(resp.Summary),
+			detail:     detail,
+			contention: resp.Contention,
+		}
+	case contract.OutcomeOK:
+		switch resp.State {
+		case contract.StateSucceeded:
+			if len(resp.UnresolvedPlans) > 0 {
+				reason := trimReason(resp.Summary)
+				if reason == "" {
+					reason = "downgraded succeeded with unresolved plans"
+				}
+				return mappedResult{
+					state:      contract.StatePartial,
+					outcome:    contract.OutcomeOK,
+					plans:      slices.Clone(resp.UnresolvedPlans),
+					reason:     reason,
+					detail:     detail,
+					contention: resp.Contention,
+				}
+			}
+			return mappedResult{
+				state:      contract.StateSucceeded,
+				outcome:    contract.OutcomeOK,
+				reason:     trimReason(resp.Summary),
+				detail:     detail,
+				contention: resp.Contention,
+			}
+		case contract.StatePartial:
+			if len(resp.UnresolvedPlans) == 0 {
+				return mappedResult{uncertain: true, reason: "partial response missing unresolved plans", detail: detail, contention: resp.Contention}
+			}
+			return mappedResult{
+				state:      contract.StatePartial,
+				outcome:    contract.OutcomeOK,
+				plans:      slices.Clone(resp.UnresolvedPlans),
+				reason:     trimReason(resp.Summary),
+				detail:     detail,
+				contention: resp.Contention,
+			}
+		case contract.StateFailed:
+			return mappedResult{
+				state:      contract.StateFailed,
+				outcome:    contract.OutcomeOK,
+				plans:      slices.Clone(resp.UnresolvedPlans),
+				reason:     trimReason(resp.Summary),
+				detail:     detail,
+				contention: resp.Contention,
+			}
+		default:
+			return mappedResult{uncertain: true, reason: fmt.Sprintf("unsupported run state %q", resp.State), detail: detail, contention: resp.Contention}
+		}
+	default:
+		return mappedResult{uncertain: true, reason: fmt.Sprintf("unsupported outcome %q", resp.Outcome), detail: detail, contention: resp.Contention}
+	}
+}
+
+func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, ref string, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
+	mapped := mapRunResult(req, res, waitErr)
+	if mapped.uncertain {
+		outReq, err := c.markUncertainOrWAL(ctx, req.ID, req.Resources, mapped.reason)
+		if err == nil && mapped.contention != "" {
+			c.emit(Event{
+				Time:       c.now(),
+				Kind:       EventContention,
+				RequestID:  req.ID,
+				State:      contract.StateUncertain,
+				Outcome:    contract.OutcomeUncertain,
+				Contention: mapped.contention,
+				Reason:     mapped.reason,
+				Detail:     mapped.detail,
+			})
+		}
+		return outReq, err
+	}
+	return c.completeOrWAL(ctx, req, ref, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, true)
+}
+
+func (c *Coordinator) markStartedOrWAL(ctx context.Context, id string) error {
+	writeCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+
+	var err error
+	c.withStore(func(s *store.Store) {
+		_, err = s.MarkStarted(writeCtx, id, c.now())
+	})
+	if err == nil {
+		c.emit(Event{
+			Time:      c.now(),
+			Kind:      EventStarted,
+			RequestID: id,
+			State:     contract.StateRunning,
+		})
+		return nil
+	}
+	if errors.Is(err, store.ErrReconcileRequired) {
+		c.setHealth(false, true)
+	} else if isDBFallbackEligible(err) {
+		walErr := c.appendWALStartIfNeeded(writeCtx, id)
+		c.setHealth(false, true)
+		c.emit(Event{
+			Time:      c.now(),
+			Kind:      EventWALFallback,
+			RequestID: id,
+			State:     contract.StateRunning,
+			Err:       errors.Join(err, walErr).Error(),
+		})
+		return errors.Join(err, walErr)
+	}
+	return err
+}
+
+func (c *Coordinator) markUncertainOrWAL(ctx context.Context, id string, fallbackRes []string, reason string) (store.Request, error) {
+	writeCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	reason = trimReason(reason)
+	now := c.now()
+
+	var (
+		req store.Request
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		req, err = s.MarkUncertain(writeCtx, id, reason, now)
+	})
+	if err == nil {
+		c.emit(Event{
+			Time:      now,
+			Kind:      EventUncertain,
+			RequestID: req.ID,
+			State:     req.State,
+			Outcome:   req.Outcome,
+			Reason:    reason,
+		})
+		return req, nil
+	}
+	if errors.Is(err, store.ErrReconcileRequired) {
+		c.setHealth(false, true)
+	} else if isDBFallbackEligible(err) {
+		walErr := c.appendWALUncertainIfNeeded(writeCtx, id, fallbackRes, reason, now)
+		c.setHealth(false, true)
+		c.emit(Event{
+			Time:      now,
+			Kind:      EventWALFallback,
+			RequestID: id,
+			State:     contract.StateUncertain,
+			Outcome:   contract.OutcomeUncertain,
+			Reason:    reason,
+			Err:       errors.Join(err, walErr).Error(),
+		})
+		return store.Request{}, errors.Join(err, walErr)
+	}
+	return store.Request{}, err
+}
+
+func (c *Coordinator) completeOrWAL(
+	ctx context.Context,
+	req store.Request,
+	ref string,
+	state contract.RequestState,
+	outcome contract.Outcome,
+	reason string,
+	plans []string,
+	contention contract.ContentionCode,
+	detail string,
+	viaReconcile bool,
+	recordFailedDeploy bool,
+) (store.Request, error) {
+	writeCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	reason = trimReason(reason)
+	canonPlans := canonicalPlans(plans)
+	now := c.now()
+
+	var (
+		done store.Request
+		err  error
+	)
+	c.withStore(func(s *store.Store) {
+		done, err = s.Complete(writeCtx, store.CompleteInput{
+			RequestID:       req.ID,
+			State:           state,
+			Outcome:         outcome,
+			Reason:          reason,
+			UnresolvedPlans: canonPlans,
+			ViaReconcile:    viaReconcile,
+			Now:             now,
+		})
+	})
+	if err == nil {
+		var fdErr error
+		if recordFailedDeploy && req.Class == contract.ClassDeploy && ref != "" &&
+			(state == contract.StateFailed || state == contract.StatePartial) {
+			fdReason := reason
+			if fdReason == "" {
+				fdReason = "deploy finished with state " + string(state)
+			}
+			c.withStore(func(s *store.Store) {
+				fdErr = s.RecordFailedDeploy(writeCtx, req.TargetKey, ref, fdReason, req.ID, now)
+			})
+		}
+		kind := EventCompleted
+		if outcome == contract.OutcomeRefused {
+			kind = EventRefused
+		}
+		ev := Event{
+			Time:       now,
+			Kind:       kind,
+			RequestID:  done.ID,
+			State:      done.State,
+			Outcome:    done.Outcome,
+			Contention: contention,
+			Reason:     reason,
+			Detail:     detail,
+		}
+		if fdErr != nil {
+			ev.Err = fdErr.Error()
+		}
+		c.emit(ev)
+		return done, fdErr
+	}
+	if errors.Is(err, store.ErrReconcileRequired) {
+		c.setHealth(false, true)
+	} else if isDBFallbackEligible(err) {
+		walErr := c.appendWALTerminalIfNeeded(writeCtx, req.ID, state, outcome, reason, canonPlans, now)
+		c.setHealth(false, true)
+		c.emit(Event{
+			Time:       now,
+			Kind:       EventWALFallback,
+			RequestID:  req.ID,
+			State:      state,
+			Outcome:    outcome,
+			Contention: contention,
+			Reason:     reason,
+			Detail:     detail,
+			Err:        errors.Join(err, walErr).Error(),
+		})
+		return store.Request{}, errors.Join(err, walErr)
+	}
+	return store.Request{}, err
+}
+
+type walRequestSummary struct {
+	claimed   bool
+	started   bool
+	uncertain bool
+	terminal  bool
+	resources []string
+}
+
+func (c *Coordinator) summarizeWAL(id string) walRequestSummary {
+	var sum walRequestSummary
+	for _, ev := range c.wal.Events() {
+		if ev.RequestID != id {
+			continue
+		}
+		switch ev.Kind {
+		case wal.EventClaim:
+			sum.claimed = true
+		case wal.EventReserve:
+			sum.resources = append(sum.resources, ev.Resources...)
+		case wal.EventStart:
+			sum.started = true
+		case wal.EventUncertain:
+			sum.uncertain = true
+			sum.resources = append(sum.resources, ev.Resources...)
+		case wal.EventTerminal, wal.EventOverride:
+			sum.terminal = true
+		}
+	}
+	return sum
+}
+
+func (c *Coordinator) appendWALStartIfNeeded(ctx context.Context, id string) error {
+	walCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	c.walMu.Lock()
+	defer c.walMu.Unlock()
+	sum := c.summarizeWAL(id)
+	if !sum.claimed || sum.started || sum.uncertain || sum.terminal {
+		return nil
+	}
+	_, err := c.wal.Append(walCtx, wal.Event{
+		Time:      c.now(),
+		Kind:      wal.EventStart,
+		RequestID: id,
+	})
+	return err
+}
+
+func (c *Coordinator) appendWALUncertainIfNeeded(ctx context.Context, id string, fallbackRes []string, reason string, now time.Time) error {
+	walCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	c.walMu.Lock()
+	defer c.walMu.Unlock()
+	sum := c.summarizeWAL(id)
+	if sum.uncertain || sum.terminal {
+		return nil
+	}
+	var merged []string
+	merged = append(merged, sum.resources...)
+	merged = append(merged, fallbackRes...)
+	var res []string
+	if len(merged) > 0 {
+		if canon, err := contract.CanonicalResources(merged...); err == nil {
+			res = canon
+		}
+	}
+	_, err := c.wal.Append(walCtx, wal.Event{
+		Time:      now,
+		Kind:      wal.EventUncertain,
+		RequestID: id,
+		State:     contract.StateUncertain,
+		Outcome:   contract.OutcomeUncertain,
+		Resources: res,
+		Reason:    reason,
+	})
+	return err
+}
+
+func (c *Coordinator) appendWALTerminalIfNeeded(ctx context.Context, id string, state contract.RequestState, outcome contract.Outcome, reason string, plans []string, now time.Time) error {
+	walCtx, cancel := c.writeContext(ctx)
+	defer cancel()
+	c.walMu.Lock()
+	defer c.walMu.Unlock()
+	sum := c.summarizeWAL(id)
+	if sum.terminal {
+		return nil
+	}
+	_, err := c.wal.Append(walCtx, wal.Event{
+		Time:            now,
+		Kind:            wal.EventTerminal,
+		RequestID:       id,
+		State:           state,
+		Outcome:         outcome,
+		Reason:          reason,
+		UnresolvedPlans: plans,
+	})
+	return err
+}
+
+func (c *Coordinator) writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() != nil {
+		return context.WithTimeout(context.WithoutCancel(ctx), walFallbackTimeout)
+	}
+	return ctx, func() {}
+}
+
+func isDBFallbackEligible(err error) bool {
+	return err != nil &&
+		!errors.Is(err, contract.ErrInvalidTransition) &&
+		!errors.Is(err, store.ErrInvalidRequest) &&
+		!errors.Is(err, store.ErrNotFound) &&
+		!errors.Is(err, store.ErrWALRequired) &&
+		!errors.Is(err, store.ErrReconcileRequired)
+}
+
+func isPreLaunchStartError(err error) bool {
+	return errors.Is(err, scope.ErrInvalidConfig) ||
+		errors.Is(err, scope.ErrInvalidRequestID) ||
+		errors.Is(err, scope.ErrBackendUnavailable) ||
+		errors.Is(err, driver.ErrInvalidProtocol) ||
+		errors.Is(err, driver.ErrInvalidVerb) ||
+		errors.Is(err, driver.ErrInvalidRequest) ||
+		errors.Is(err, driver.ErrInvalidStage) ||
+		errors.Is(err, driver.ErrStageCycle) ||
+		errors.Is(err, driver.ErrMessageTooLarge)
+}
+
+func isValidationError(err error) bool {
+	return isPreLaunchStartError(err) ||
+		errors.Is(err, store.ErrInvalidRequest) ||
+		errors.Is(err, contract.ErrInvalidState) ||
+		errors.Is(err, contract.ErrInvalidClass) ||
+		errors.Is(err, contract.ErrInvalidResource) ||
+		errors.Is(err, contract.ErrEmptyResources)
+}
+
+func canonicalPlans(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Clip(slices.Compact(out))
+}
+
+func contentionDetail(ct *store.Contention) string {
+	return fmt.Sprintf("resources=%s holders=%s",
+		strings.Join(ct.ConflictingResources, ","),
+		strings.Join(ct.HolderRequestIDs, ","),
+	)
+}
+
+func trimReason(s string) string {
+	return strings.TrimSpace(s)
+}

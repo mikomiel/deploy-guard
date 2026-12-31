@@ -14,6 +14,7 @@ import (
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/store"
+	"github.com/mikomiel/deploy-guard/internal/wal"
 )
 
 func TestStoreSQLite(t *testing.T) {
@@ -384,5 +385,124 @@ func runStoreSuite(t *testing.T, open func(*testing.T) *store.Store, testReopen 
 			t.Fatalf("duplicate request ID %s", ids[i])
 		}
 		seen[ids[i]] = true
+	}
+}
+
+func TestListActive(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	dir := t.TempDir()
+
+	w, err := wal.Open(filepath.Join(dir, "active.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			t.Errorf("wal.Close: %v", err)
+		}
+	})
+	s, err := store.OpenSQLite(ctx, filepath.Join(dir, "active.sqlite"), w)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	empty, err := s.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive(empty): %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty active slice, got %#v", empty)
+	}
+
+	enqueue := func(key string, class contract.RequestClass, needsApproval bool, notBefore time.Time) store.Request {
+		t.Helper()
+		res, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID:       "active-test",
+			IdempotencyKey: key,
+			Operation:      "op",
+			TargetKey:      key,
+			Class:          class,
+			Resources:      []string{"res:" + key},
+			NeedsApproval:  needsApproval,
+			NotBefore:      notBefore,
+			Now:            t0,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue(%s): %v", key, err)
+		}
+		return res.Request
+	}
+
+	// Non-active rows: waiting_approval, expired, refused, queued, canceled, superseded.
+	waitReq := enqueue("wait", contract.ClassOperator, true, time.Time{})
+	expReq := enqueue("exp", contract.ClassCheck, true, time.Time{})
+	refReq := enqueue("ref", contract.ClassCheck, true, time.Time{})
+	_ = enqueue("queued", contract.ClassOperator, false, t0.Add(time.Hour))
+	canReq := enqueue("can", contract.ClassCheck, false, t0.Add(time.Hour))
+	supReq := enqueue("sup", contract.ClassCheck, false, t0.Add(time.Hour))
+
+	// Lower priority earlier created_seq must still sort before higher priority later created_seq.
+	checkReq := enqueue("check-active", contract.ClassCheck, false, time.Time{})
+	opReq := enqueue("op-active", contract.ClassOperator, false, time.Time{})
+	doneReq := enqueue("done", contract.ClassDeploy, false, time.Time{})
+	failReq := enqueue("fail", contract.ClassConverge, false, time.Time{})
+
+	if _, err := s.Expire(ctx, expReq.ID, "window elapsed", t0); err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	if _, err := s.Refuse(ctx, refReq.ID, "policy", t0); err != nil {
+		t.Fatalf("Refuse: %v", err)
+	}
+	if _, err := s.CancelCaller(ctx, canReq.ID, "active-test", "can", t0); err != nil {
+		t.Fatalf("CancelCaller: %v", err)
+	}
+	if _, err := s.Supersede(ctx, supReq.ID, opReq.ID, "newer", t0); err != nil {
+		t.Fatalf("Supersede: %v", err)
+	}
+
+	for range 4 {
+		c, err := s.ClaimNext(ctx, t0)
+		if err != nil || !c.Claimed {
+			t.Fatalf("ClaimNext: claimed=%t err=%v", c.Claimed, err)
+		}
+	}
+	if _, err := s.MarkUncertain(ctx, opReq.ID, "lost handle", t0); err != nil {
+		t.Fatalf("MarkUncertain: %v", err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: doneReq.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: t0,
+	}); err != nil {
+		t.Fatalf("Complete(done): %v", err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: failReq.ID, State: contract.StateFailed, Outcome: contract.OutcomeOK, Reason: "boom", Now: t0,
+	}); err != nil {
+		t.Fatalf("Complete(fail): %v", err)
+	}
+	// Keep waitReq explicitly referenced as waiting_approval.
+	if gotWait, err := s.Get(ctx, waitReq.ID); err != nil || gotWait.State != contract.StateWaitingApproval {
+		t.Fatalf("waitReq = (%+v, %v)", gotWait, err)
+	}
+
+	active, err := s.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	gotIDs := make([]string, len(active))
+	for i, r := range active {
+		gotIDs[i] = r.ID
+	}
+	wantIDs := []string{checkReq.ID, opReq.ID}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("ListActive ids = %v, want %v", gotIDs, wantIDs)
+	}
+	if active[0].State != contract.StateRunning || active[1].State != contract.StateUncertain {
+		t.Fatalf("ListActive states = (%s, %s), want (running, uncertain)", active[0].State, active[1].State)
 	}
 }

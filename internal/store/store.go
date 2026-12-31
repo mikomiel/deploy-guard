@@ -281,6 +281,29 @@ func (s *Store) ListQueue(ctx context.Context) (out []Request, err error) {
 	return out, nil
 }
 
+// ListActive returns running and uncertain requests ordered by created_seq
+// ascending.
+func (s *Store) ListActive(ctx context.Context) ([]Request, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind("SELECT "+requestColumns+" FROM requests WHERE state IN (?, ?) ORDER BY created_seq ASC"),
+		string(contract.StateRunning),
+		string(contract.StateUncertain),
+	)
+	out := make([]Request, 0)
+	if err := scanRows(rows, err, func(r *sql.Rows) error {
+		req, scanErr := scanRequest(r.Scan)
+		if scanErr != nil {
+			return fmt.Errorf("scan active request: %w", scanErr)
+		}
+		out = append(out, req)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("list active: %w", err)
+	}
+	return out, nil
+}
+
 // Approve transitions a waiting_approval request to queued.
 func (s *Store) Approve(ctx context.Context, requestID string, now time.Time) (Request, error) {
 	normNow := normalizeNow(now)
