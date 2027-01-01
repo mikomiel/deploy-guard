@@ -7,6 +7,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -147,6 +148,8 @@ type Config struct {
 	Backend      ScopeBackend
 	Resolver     TargetResolver
 	Observer     Observer
+	Logger       *slog.Logger
+	OnEvent      func(Event)
 	PollInterval time.Duration
 	Now          func() time.Time
 }
@@ -182,6 +185,8 @@ type Coordinator struct {
 	backend  ScopeBackend
 	resolver TargetResolver
 	observer Observer
+	logger   *slog.Logger
+	onEvent  func(Event)
 	poll     time.Duration
 	nowFn    func() time.Time
 
@@ -223,12 +228,18 @@ func New(cfg Config) (*Coordinator, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &Coordinator{
 		store:          cfg.Store,
 		wal:            cfg.WAL,
 		backend:        cfg.Backend,
 		resolver:       cfg.Resolver,
 		observer:       cfg.Observer,
+		logger:         logger,
+		onEvent:        cfg.OnEvent,
 		poll:           poll,
 		nowFn:          nowFn,
 		needsReconcile: true,
@@ -401,19 +412,56 @@ func (c *Coordinator) emit(ev Event) {
 		ev.Time = c.now()
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.subsClosed {
-		return
-	}
-	for sub := range c.subs {
-		if sub.closed || (sub.requestID != "" && sub.requestID != ev.RequestID) {
-			continue
-		}
-		select {
-		case sub.ch <- ev:
-		default:
+	if !c.subsClosed {
+		for sub := range c.subs {
+			if sub.closed || (sub.requestID != "" && sub.requestID != ev.RequestID) {
+				continue
+			}
+			select {
+			case sub.ch <- ev:
+			default:
+			}
 		}
 	}
+	c.mu.Unlock()
+	if c.onEvent != nil {
+		c.onEvent(ev)
+	}
+	c.logEvent(ev)
+}
+
+func (c *Coordinator) logEvent(ev Event) {
+	level := slog.LevelInfo
+	switch ev.Kind {
+	case EventWALFallback:
+		level = slog.LevelError
+	case EventContention, EventRefused, EventUncertain, EventStoreSwapped:
+		level = slog.LevelWarn
+	}
+	attrs := make([]slog.Attr, 0, 8)
+	attrs = append(attrs, slog.String("kind", ev.Kind))
+	if ev.RequestID != "" {
+		attrs = append(attrs, slog.String("request_id", ev.RequestID))
+	}
+	if ev.State != "" {
+		attrs = append(attrs, slog.String("state", string(ev.State)))
+	}
+	if ev.Outcome != "" {
+		attrs = append(attrs, slog.String("outcome", string(ev.Outcome)))
+	}
+	if ev.Contention != "" {
+		attrs = append(attrs, slog.String("contention", string(ev.Contention)))
+	}
+	if ev.Reason != "" {
+		attrs = append(attrs, slog.String("reason", ev.Reason))
+	}
+	if ev.Detail != "" {
+		attrs = append(attrs, slog.String("detail", ev.Detail))
+	}
+	if ev.Err != "" {
+		attrs = append(attrs, slog.String("err", ev.Err))
+	}
+	c.logger.LogAttrs(context.Background(), level, "coordinator event", attrs...)
 }
 
 func (c *Coordinator) closeSubscribers() {
@@ -475,7 +523,7 @@ func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store
 		c.mu.Unlock()
 		res, err = s.Enqueue(ctx, in)
 	})
-	if err != nil && (c.wal.LastSeq() != beforeSeq || errors.Is(err, store.ErrReconcileRequired)) {
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
 		c.markUnhealthy()
 	}
 	c.walMu.Unlock()
@@ -501,7 +549,7 @@ func (c *Coordinator) Approve(ctx context.Context, requestID string) (store.Requ
 		c.mu.Unlock()
 		req, err = s.Approve(ctx, requestID, c.now())
 	})
-	if err != nil && (c.wal.LastSeq() != beforeSeq || errors.Is(err, store.ErrReconcileRequired)) {
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
 		c.markUnhealthy()
 	}
 	c.walMu.Unlock()
@@ -527,11 +575,96 @@ func (c *Coordinator) CancelCaller(ctx context.Context, requestID, callerID, ide
 		c.mu.Unlock()
 		res, err = s.CancelCaller(ctx, requestID, callerID, idempotencyKey, c.now())
 	})
-	if err != nil && (c.wal.LastSeq() != beforeSeq || errors.Is(err, store.ErrReconcileRequired)) {
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
 		c.markUnhealthy()
 	}
 	c.walMu.Unlock()
 	return res, err
+}
+
+// GetRequest reads a single persisted request from the active Store.
+func (c *Coordinator) GetRequest(ctx context.Context, id string) (store.Request, error) {
+	var (
+		req store.Request
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		req, err = s.Get(ctx, id)
+	})
+	return req, err
+}
+
+// ListQueue returns queued and waiting-approval requests from the active Store.
+func (c *Coordinator) ListQueue(ctx context.Context) ([]store.Request, error) {
+	var (
+		out []store.Request
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		out, err = s.ListQueue(ctx)
+	})
+	return out, err
+}
+
+// ListActive returns running and uncertain requests from the active Store.
+func (c *Coordinator) ListActive(ctx context.Context) ([]store.Request, error) {
+	var (
+		out []store.Request
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		out, err = s.ListActive(ctx)
+	})
+	return out, err
+}
+
+// ListFailedDeploys returns held rollback-refusal entries for targetKey.
+func (c *Coordinator) ListFailedDeploys(ctx context.Context, targetKey string) ([]store.FailedDeploy, error) {
+	var (
+		out []store.FailedDeploy
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		out, err = s.ListFailedDeploys(ctx, targetKey)
+	})
+	return out, err
+}
+
+// RecordFailedDeploy records a rollback-refusal hold under storeMu.RLock -> mu,
+// failing closed with store.ErrReconcileRequired until the store is reconciled.
+func (c *Coordinator) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string) error {
+	var err error
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
+		err = s.RecordFailedDeploy(ctx, targetKey, ref, trimReason(reason), requestID, c.now())
+	})
+	return err
+}
+
+// ClearFailedDeploy clears a rollback-refusal hold under storeMu.RLock -> mu,
+// failing closed with store.ErrReconcileRequired until the store is reconciled.
+func (c *Coordinator) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (bool, error) {
+	var (
+		cleared bool
+		err     error
+	)
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
+		cleared, err = s.ClearFailedDeploy(ctx, targetKey, ref)
+	})
+	return cleared, err
 }
 
 // Snapshot returns health, queue depth, active requests, and current locks.
@@ -775,7 +908,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 				}
 				updated, setErr = s.SetDeployRef(setCtx, req.ID, effRef, c.now())
 			})
-			walAhead := setErr != nil && (c.wal.LastSeq() != beforeSeq || errors.Is(setErr, store.ErrReconcileRequired))
+			walAhead := setErr != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(setErr, store.ErrReconcileRequired) && !errors.Is(setErr, errReconcileStale)))
 			if walAhead {
 				c.markUnhealthy()
 			}
@@ -1370,7 +1503,7 @@ func (c *Coordinator) completeOrWAL(
 	latch := recordFailedDeploy &&
 		req.Class == contract.ClassDeploy &&
 		req.DeployRef != "" &&
-		(state == contract.StateFailed || state == contract.StatePartial)
+		state == contract.StateFailed
 
 	var (
 		done     store.Request
