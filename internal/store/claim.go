@@ -50,9 +50,18 @@ type CompleteInput struct {
 	Now                time.Time
 }
 
+type callerKey struct {
+	caller string
+	key    string
+}
+
 type walSummary struct {
-	claimed, reserved, started, uncertain, terminal bool
-	resources                                       []string
+	enqueued, approved, claimed, reserved, started, uncertain, terminal bool
+	initialState, queueState                                            contract.RequestState
+	class                                                               contract.RequestClass
+	operation, targetKey, joinKey, callerDeployRef                      string
+	enqueuedResources, resources                                        []string
+	callers                                                             map[callerKey]bool
 }
 
 func recErr(msg string, a ...any) error {
@@ -60,20 +69,66 @@ func recErr(msg string, a ...any) error {
 }
 
 func (s *Store) foldWAL() map[string]*walSummary {
-	return foldWALEvents(s.wal.Events())
+	fold, _ := foldWALWithCallers(s.wal.Events())
+	return fold
 }
 
-func foldWALEvents(events []wal.Event) map[string]*walSummary {
+func foldWALWithCallers(events []wal.Event) (map[string]*walSummary, map[callerKey]string) {
 	out := map[string]*walSummary{}
+	byCaller := map[callerKey]string{}
 	for _, ev := range events {
 		st := out[ev.RequestID]
 		if st == nil {
-			st = &walSummary{}
+			st = &walSummary{callers: map[callerKey]bool{}}
 			out[ev.RequestID] = st
 		}
 		switch ev.Kind {
+		case wal.EventEnqueue:
+			st.enqueued = true
+			st.initialState = ev.State
+			st.queueState = ev.State
+			st.enqueuedResources = append(st.enqueuedResources, ev.Resources...)
+			if ev.RequestMeta != nil {
+				st.class = ev.RequestMeta.Class
+				st.operation = ev.RequestMeta.Operation
+				st.targetKey = ev.RequestMeta.TargetKey
+				st.joinKey = ev.RequestMeta.JoinKey
+				st.callerDeployRef = ev.RequestMeta.CallerDeployRef
+				ck := callerKey{ev.RequestMeta.CallerID, ev.RequestMeta.IdempotencyKey}
+				st.callers[ck] = false
+				byCaller[ck] = ev.RequestID
+			}
+		case wal.EventJoin:
+			if ev.Caller != nil {
+				ck := callerKey{ev.Caller.CallerID, ev.Caller.IdempotencyKey}
+				st.callers[ck] = false
+				byCaller[ck] = ev.RequestID
+			}
+		case wal.EventApprove:
+			st.approved = true
+			st.queueState = contract.StateQueued
+		case wal.EventCancelCaller:
+			if ev.Caller != nil {
+				ck := callerKey{ev.Caller.CallerID, ev.Caller.IdempotencyKey}
+				st.callers[ck] = true
+				byCaller[ck] = ev.RequestID
+			}
+			if ev.State == contract.StateCanceled {
+				st.terminal = true
+			}
 		case wal.EventClaim:
 			st.claimed = true
+			if ev.RequestMeta != nil {
+				if len(ev.RequestMeta.Callers) > 0 {
+					for _, c := range ev.RequestMeta.Callers {
+						ck := callerKey{c.CallerID, c.IdempotencyKey}
+						st.callers[ck] = c.Canceled
+						byCaller[ck] = ev.RequestID
+					}
+				} else {
+					byCaller[callerKey{ev.RequestMeta.CallerID, ev.RequestMeta.IdempotencyKey}] = ev.RequestID
+				}
+			}
 		case wal.EventReserve:
 			st.reserved, st.resources = true, append(st.resources, ev.Resources...)
 		case wal.EventStart:
@@ -88,19 +143,43 @@ func foldWALEvents(events []wal.Event) map[string]*walSummary {
 		if len(st.resources) > 1 {
 			st.resources = sortedCompact(st.resources)
 		}
+		if len(st.enqueuedResources) > 1 {
+			st.enqueuedResources = sortedCompact(st.enqueuedResources)
+		}
 	}
-	return out
+	return out, byCaller
 }
 
-func (s *Store) ensureNoWALActivity(id string) error {
-	// PlanReconciliation rejects any DB-terminal row with WAL activity lacking a WAL terminal (including a lone EventClaim).
-	if s.wal != nil && s.foldWAL()[id] != nil {
-		return recErr("wal activity for %s", id)
+func (s *Store) checkWALCallersMatchDB(ctx context.Context, tx *sql.Tx, requestID string, st *walSummary) error {
+	if st == nil || len(st.callers) == 0 {
+		return nil
+	}
+	dbCallers := map[callerKey]bool{}
+	if err := s.queryTx(ctx, tx,
+		"SELECT caller_id, idempotency_key, canceled FROM request_callers WHERE request_id = ?",
+		[]any{requestID},
+		func(r *sql.Rows) error {
+			var cID, iKey string
+			var canceled int
+			if err := r.Scan(&cID, &iKey, &canceled); err != nil {
+				return err
+			}
+			dbCallers[callerKey{cID, iKey}] = canceled != 0
+			return nil
+		},
+	); err != nil {
+		return fmt.Errorf("load callers for %s: %w", requestID, err)
+	}
+	for ck, wantCanceled := range st.callers {
+		gotCanceled, ok := dbCallers[ck]
+		if !ok || gotCanceled != wantCanceled {
+			return recErr("wal callers ahead for %s", requestID)
+		}
 	}
 	return nil
 }
 
-func checkWALReadyForClaimTx(fold map[string]*walSummary, queued map[string]bool, active map[string]contract.RequestState, res map[string]string, locks map[string]int) error {
+func checkWALReadyForClaimTx(fold map[string]*walSummary, queued, waiting map[string]bool, active map[string]contract.RequestState, res map[string]string, locks map[string]int) error {
 	for _, id := range slices.Sorted(maps.Keys(active)) {
 		if active[id] == contract.StateUncertain && locks[id] == 0 {
 			return recErr("uncertain request %s holds no reservations", id)
@@ -109,21 +188,39 @@ func checkWALReadyForClaimTx(fold map[string]*walSummary, queued map[string]bool
 	for _, id := range slices.Sorted(maps.Keys(fold)) {
 		st := fold[id]
 		if st.terminal {
-			if queued[id] || active[id] != "" || locks[id] > 0 {
+			if queued[id] || waiting[id] || active[id] != "" || locks[id] > 0 {
 				return recErr("terminal ahead for %s", id)
 			}
 			continue
 		}
-		if !st.reserved && !st.started && !st.uncertain {
+		if st.reserved || st.started || st.uncertain {
+			if active[id] == "" || (st.uncertain && active[id] != contract.StateUncertain) {
+				return recErr("active/uncertain ahead for %s (%s)", id, active[id])
+			}
+			for _, r := range st.resources {
+				if res[r] != id {
+					return recErr("missing reservation %s for %s", r, id)
+				}
+			}
 			continue
 		}
-		if active[id] == "" || (st.uncertain && active[id] != contract.StateUncertain) {
-			return recErr("active/uncertain ahead for %s (%s)", id, active[id])
-		}
-		for _, r := range st.resources {
-			if res[r] != id {
-				return recErr("missing reservation %s for %s", r, id)
+		if st.claimed {
+			if (st.enqueued && !queued[id]) || waiting[id] {
+				return recErr("claim ahead for %s", id)
 			}
+			continue
+		}
+		if st.enqueued {
+			if st.queueState == contract.StateQueued && !queued[id] {
+				return recErr("enqueue(queued) ahead for %s", id)
+			}
+			if st.queueState == contract.StateWaitingApproval && !waiting[id] {
+				return recErr("enqueue(waiting_approval) ahead for %s", id)
+			}
+			continue
+		}
+		if st.approved && !queued[id] {
+			return recErr("approve ahead for %s", id)
 		}
 	}
 	return nil
@@ -138,13 +235,23 @@ func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, erro
 	var out ClaimResult
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var cands []Request
-		queued, res, locks, active := map[string]bool{}, map[string]string{}, map[string]int{}, map[string]contract.RequestState{}
+		queued, waiting, res, locks, active := map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]int{}, map[string]contract.RequestState{}
 		if e := s.queryTx(ctx, tx, "SELECT "+requestColumns+" FROM requests WHERE state=? ORDER BY priority ASC, created_seq ASC", []any{string(contract.StateQueued)}, func(r *sql.Rows) error {
 			req, e := scanRequest(r.Scan)
 			if e == nil {
 				cands, queued[req.ID] = append(cands, req), true
 			}
 			return e
+		}); e != nil {
+			return e
+		}
+		if e := s.queryTx(ctx, tx, "SELECT id FROM requests WHERE state=?", []any{string(contract.StateWaitingApproval)}, func(r *sql.Rows) error {
+			var id string
+			if e := r.Scan(&id); e != nil {
+				return e
+			}
+			waiting[id] = true
+			return nil
 		}); e != nil {
 			return e
 		}
@@ -155,7 +262,7 @@ func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, erro
 			return e
 		}
 		fold := s.foldWAL()
-		if e := checkWALReadyForClaimTx(fold, queued, active, res, locks); e != nil {
+		if e := checkWALReadyForClaimTx(fold, queued, waiting, active, res, locks); e != nil {
 			return e
 		}
 		ready := func(c Request) bool { return c.NotBefore.IsZero() || !c.NotBefore.After(now) }
@@ -189,6 +296,7 @@ func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, erro
 			}
 			if st := fold[c.ID]; st == nil || !st.claimed {
 				callers := make([]wal.CallerRecord, 0)
+				dbCallers := map[callerKey]bool{}
 				if e := s.queryTx(ctx, tx,
 					"SELECT caller_id, idempotency_key, canceled FROM request_callers WHERE request_id = ? ORDER BY caller_id ASC, idempotency_key ASC",
 					[]any{c.ID},
@@ -199,11 +307,20 @@ func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, erro
 							return scanErr
 						}
 						cr.Canceled = canceled != 0
+						dbCallers[callerKey{cr.CallerID, cr.IdempotencyKey}] = cr.Canceled
 						callers = append(callers, cr)
 						return nil
 					},
 				); e != nil {
 					return fmt.Errorf("load callers for claim %s: %w", c.ID, e)
+				}
+				if st != nil {
+					for ck, wantCanceled := range st.callers {
+						gotCanceled, ok := dbCallers[ck]
+						if !ok || gotCanceled != wantCanceled {
+							return recErr("wal callers ahead for %s", c.ID)
+						}
+					}
 				}
 				meta := &wal.RequestMetadata{
 					CallerID:        c.CallerID,
@@ -213,6 +330,7 @@ func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, erro
 					TargetKey:       c.TargetKey,
 					JoinKey:         c.JoinKey,
 					CallerDeployRef: c.CallerDeployRef,
+					NotBefore:       c.NotBefore,
 					Callers:         callers,
 				}
 				if _, e := s.wal.Append(ctx, wal.Event{Time: now, Kind: wal.EventClaim, RequestID: c.ID, RequestMeta: meta}); e != nil {
@@ -278,13 +396,13 @@ func (s *Store) MarkStarted(ctx context.Context, id string, now time.Time) (Requ
 }
 
 type trans struct {
-	id, reason, sup                      string
-	state                                contract.RequestState
-	outcome                              contract.Outcome
-	now                                  time.Time
-	kind                                 wal.EventKind
-	plans                                []string
-	viaRec, dropLock, recordFailedDeploy bool
+	id, reason, sup                                            string
+	state                                                      contract.RequestState
+	outcome                                                    contract.Outcome
+	now                                                        time.Time
+	kind                                                       wal.EventKind
+	plans                                                      []string
+	requireWAL, preClaim, viaRec, dropLock, recordFailedDeploy bool
 }
 
 func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
@@ -294,7 +412,7 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 	if strings.TrimSpace(t.reason) != t.reason {
 		return Request{}, fmt.Errorf("%w: reason has surrounding whitespace", ErrInvalidRequest)
 	}
-	if t.kind != "" && s.wal == nil {
+	if t.requireWAL && s.wal == nil {
 		return Request{}, ErrWALRequired
 	}
 	now := normalizeNow(t.now)
@@ -303,6 +421,9 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if req, err = s.getRequestTx(ctx, tx, t.id); err != nil {
+			if errors.Is(err, ErrNotFound) && s.wal != nil && s.foldWAL()[t.id] != nil {
+				return recErr("wal ahead for missing request %s", t.id)
+			}
 			return err
 		}
 		via := t.viaRec || (t.kind == wal.EventOverride && req.State == contract.StateUncertain)
@@ -311,11 +432,20 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 		}
 		if s.wal != nil {
 			st := s.foldWAL()[t.id]
-			if (t.kind == "" && st != nil) || (st != nil && (st.terminal || (t.kind == wal.EventUncertain && st.uncertain))) {
-				return recErr("wal ahead for %s", t.id)
-			}
-			if t.kind == wal.EventTerminal && st != nil && st.uncertain && !t.viaRec {
-				return recErr("wal uncertain for %s", t.id)
+			if t.preClaim {
+				if st != nil && (st.claimed || st.reserved || st.started || st.uncertain || st.terminal) {
+					return recErr("wal ahead for %s", t.id)
+				}
+				if t.state == contract.StateExpired && st != nil && st.approved {
+					return recErr("wal approve ahead for %s", t.id)
+				}
+			} else {
+				if st != nil && (st.terminal || (t.kind == wal.EventUncertain && st.uncertain)) {
+					return recErr("wal ahead for %s", t.id)
+				}
+				if t.kind == wal.EventTerminal && st != nil && st.uncertain && !t.viaRec {
+					return recErr("wal uncertain for %s", t.id)
+				}
 			}
 		}
 		if t.kind == wal.EventTerminal && t.recordFailedDeploy {
@@ -329,8 +459,11 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 			req.Class == contract.ClassDeploy &&
 			req.DeployRef != "" &&
 			(t.state == contract.StateFailed || t.state == contract.StatePartial)
-		if t.kind != "" {
+		if t.kind != "" && s.wal != nil {
 			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
+			if t.kind == wal.EventTerminal && t.sup != "" {
+				ev.SupersededBy = t.sup
+			}
 			if (t.kind == wal.EventTerminal || t.kind == wal.EventUncertain) && req.DeployRef != "" {
 				ev.TargetKey = req.TargetKey
 				ev.DeployRef = req.DeployRef
@@ -399,7 +532,7 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 }
 
 func (s *Store) MarkUncertain(ctx context.Context, id, reason string, now time.Time) (Request, error) {
-	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateUncertain, outcome: contract.OutcomeUncertain, now: now, kind: wal.EventUncertain})
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateUncertain, outcome: contract.OutcomeUncertain, now: now, kind: wal.EventUncertain, requireWAL: true})
 }
 
 func (s *Store) Complete(ctx context.Context, in CompleteInput) (Request, error) {
@@ -413,7 +546,7 @@ func (s *Store) Complete(ctx context.Context, in CompleteInput) (Request, error)
 	if !validComplete(in.State, in.Outcome, len(p)) {
 		return Request{}, fmt.Errorf("%w: %s/%s (%d plans)", ErrInvalidRequest, in.State, in.Outcome, len(p))
 	}
-	return s.apply(ctx, trans{id: in.RequestID, reason: in.Reason, state: in.State, outcome: in.Outcome, now: in.Now, kind: wal.EventTerminal, plans: p, viaRec: in.ViaReconcile, dropLock: true, recordFailedDeploy: in.RecordFailedDeploy})
+	return s.apply(ctx, trans{id: in.RequestID, reason: in.Reason, state: in.State, outcome: in.Outcome, now: in.Now, kind: wal.EventTerminal, plans: p, requireWAL: true, viaRec: in.ViaReconcile, dropLock: true, recordFailedDeploy: in.RecordFailedDeploy})
 }
 
 func (s *Store) Override(ctx context.Context, id, reason string, out contract.Outcome, now time.Time) (Request, error) {
@@ -423,25 +556,28 @@ func (s *Store) Override(ctx context.Context, id, reason string, out contract.Ou
 	if out != contract.OutcomeCanceled && out != contract.OutcomeRefused {
 		return Request{}, fmt.Errorf("%w: invalid override outcome %q", ErrInvalidRequest, out)
 	}
-	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateFailed, outcome: out, now: now, kind: wal.EventOverride, dropLock: true})
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateFailed, outcome: out, now: now, kind: wal.EventOverride, requireWAL: true, dropLock: true})
 }
 
 func (s *Store) Supersede(ctx context.Context, id, by, reason string, now time.Time) (Request, error) {
 	if err := requireNonEmptyTrimmed("superseded_by", by); err != nil {
 		return Request{}, err
 	}
+	if err := validateOptionalText("superseded_by", by); err != nil {
+		return Request{}, err
+	}
 	if by == id {
 		return Request{}, fmt.Errorf("%w: superseded_by equals request_id", ErrInvalidRequest)
 	}
-	return s.apply(ctx, trans{id: id, sup: by, reason: reason, state: contract.StateSuperseded, outcome: contract.OutcomeCanceled, now: now})
+	return s.apply(ctx, trans{id: id, sup: by, reason: reason, state: contract.StateSuperseded, outcome: contract.OutcomeCanceled, now: now, kind: wal.EventTerminal, preClaim: true})
 }
 
 func (s *Store) Refuse(ctx context.Context, id, reason string, now time.Time) (Request, error) {
-	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateRefused, outcome: contract.OutcomeRefused, now: now})
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateRefused, outcome: contract.OutcomeRefused, now: now, kind: wal.EventTerminal, preClaim: true})
 }
 
 func (s *Store) Expire(ctx context.Context, id, reason string, now time.Time) (Request, error) {
-	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateExpired, outcome: contract.OutcomeCanceled, now: now})
+	return s.apply(ctx, trans{id: id, reason: reason, state: contract.StateExpired, outcome: contract.OutcomeCanceled, now: now, kind: wal.EventTerminal, preClaim: true})
 }
 
 func (s *Store) ListReservations(ctx context.Context) ([]Reservation, error) {

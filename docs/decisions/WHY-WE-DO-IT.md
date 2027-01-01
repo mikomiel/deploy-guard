@@ -26,7 +26,7 @@ Never rewrite an entry: supersede it with a new one.
 
 ## WHY-003: Local fsynced crash-recovery WAL wins on failover
 
-- **Status:** active, 2026-12-30
+- **Status:** superseded by `WHY-017`, 2027-01-01
 - **Decision:** Append SHA-256-checksummed JSONL events to a local fsynced WAL before DB commits for claim, reservation, start, uncertain, and terminal transitions. Run two-pass reconcile before claiming on startup or failover reconnect; WAL wins and started requests never return to `queued`. In force in `internal/wal` and `internal/store`.
 - **Why:** Async standby failover can drop committed rows; a local journal written first prevents double execution of started deploys.
 - **Rejected:** DB-only state; re-queueing started runs (`WONT-004`).
@@ -149,3 +149,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** The policy file under the earlier name, because ExactMerge does not read it.
 - **Evidence:** [exactmerge.toml](../../.github/exactmerge.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md), PR #45.
 - **Revisit when:** The maintainer explicitly changes the merge allowlist.
+
+## WHY-017: Extend local fsynced crash-recovery WAL to pre-claim queue mutations
+
+- **Status:** active, 2027-01-01
+- **Decision:** Supersede `WHY-003` by extending the local SHA-256-checksummed, fsynced JSONL WAL to record pre-claim queue mutations (`enqueue`, `join`, `approve`, `cancel_caller`, and pre-claim terminal `supersede`/`refuse`/`expire` events) in addition to claim, reservation, start, uncertain, override, and post-claim terminal transitions. Replay and reconcile pre-claim events deterministically onto empty or lagging standbys (`ActionSyncQueue`, `ActionAdoptTerminal`, caller sync, FIFO `created_seq` ordering, and `not_before` preservation) while keeping `enqueued` resources strictly separate from lock `reservations`.
+- **Why:** Under `WHY-003`, pre-claim mutations lived only in the database, so failover to an async lagging standby could silently drop an acknowledged enqueue or execute a queued request whose final caller cancellation had already returned success.
+- **Rejected:** Rewriting `WHY-003` in place; leaving pre-claim queue mutations DB-only; treating `enqueue` resources as active reservations.
+- **Evidence:** [wal.go](../../internal/wal/wal.go), [reconcile.go](../../internal/wal/reconcile.go), [store.go](../../internal/store/store.go), [claim.go](../../internal/store/claim.go), [store/reconcile.go](../../internal/store/reconcile.go); `WHY-003`, issue #4.
+- **Revisit when:** Never weaken WAL-first durability for acknowledged queue or lifecycle mutations.

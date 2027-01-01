@@ -4,17 +4,20 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 )
 
-// DBSnapshot captures a database row's current state and reserved resources for
-// standby-failover reconciliation.
+// DBSnapshot captures a database row's current state, callers, and reserved
+// resources for standby-failover reconciliation.
 type DBSnapshot struct {
-	RequestID string
-	State     contract.RequestState
-	DeployRef string
-	Resources []string
+	RequestID    string
+	State        contract.RequestState
+	DeployRef    string
+	SupersededBy string
+	Resources    []string
+	Callers      []CallerRecord
 }
 
 // ReconcileKind names the recovery action required to align DB state with the WAL.
@@ -25,6 +28,7 @@ const (
 	ActionMarkUncertain         ReconcileKind = "mark_uncertain"
 	ActionReattachRunning       ReconcileKind = "reattach_running"
 	ActionReleaseUnstartedClaim ReconcileKind = "release_unstarted_claim"
+	ActionSyncQueue             ReconcileKind = "sync_queue"
 )
 
 // ReconcileAction describes one deterministic reconciliation step for a request.
@@ -35,29 +39,51 @@ type ReconcileAction struct {
 	Outcome           contract.Outcome
 	TargetKey         string
 	DeployRef         string
+	SupersededBy      string
 	LatchFailedDeploy bool
 	RequestMeta       *RequestMetadata
+	Callers           []CallerRecord
+	RequestResources  []string
 	Resources         []string
 	Reason            string
 	UnresolvedPlans   []string
+	CreatedAt         time.Time
+	FirstSeq          uint64
+}
+
+type callerKey struct {
+	caller string
+	key    string
 }
 
 type normalizedDB struct {
-	present   bool
-	state     contract.RequestState
-	deployRef string
-	resources []string
+	present      bool
+	state        contract.RequestState
+	deployRef    string
+	supersededBy string
+	resources    []string
+	callers      []CallerRecord
 }
 
 type foldedRequest struct {
-	claimed   bool
-	started   bool
-	targetKey string
-	deployRef string
-	meta      *RequestMetadata
-	resources []string
-	uncertain *Event
-	terminal  *Event
+	firstSeq          uint64
+	seen              bool
+	enqueued          bool
+	queueState        contract.RequestState
+	approved          bool
+	claimed           bool
+	reserved          bool
+	started           bool
+	hasPreClaim       bool
+	createdAt         time.Time
+	targetKey         string
+	deployRef         string
+	meta              *RequestMetadata
+	enqueuedResources []string
+	reservedResources []string
+	callers           map[callerKey]bool
+	uncertain         *Event
+	terminal          *Event
 }
 
 func nonNilClone(in []string) []string {
@@ -80,6 +106,80 @@ func mergeCanonicalResources(a, b []string) ([]string, error) {
 	return contract.CanonicalResources(combined...)
 }
 
+func sortCallerRecords(in []CallerRecord) []CallerRecord {
+	if len(in) == 0 {
+		return nil
+	}
+	out := slices.Clone(in)
+	slices.SortFunc(out, func(a, b CallerRecord) int {
+		if c := cmp.Compare(a.CallerID, b.CallerID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.IdempotencyKey, b.IdempotencyKey)
+	})
+	return out
+}
+
+func sortedCallersFromMap(m map[callerKey]bool) []CallerRecord {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]CallerRecord, 0, len(m))
+	for ck, canceled := range m {
+		out = append(out, CallerRecord{
+			CallerID:       ck.caller,
+			IdempotencyKey: ck.key,
+			Canceled:       canceled,
+		})
+	}
+	return sortCallerRecords(out)
+}
+
+func reqMetaWithCallers(req *foldedRequest, callers []CallerRecord) *RequestMetadata {
+	if req.meta == nil {
+		return nil
+	}
+	cp := cloneRequestMeta(req.meta)
+	if len(callers) > 0 {
+		cp.Callers = slices.Clone(callers)
+	}
+	return cp
+}
+
+func synthResources(req *foldedRequest) ([]string, error) {
+	return mergeCanonicalResources(req.enqueuedResources, req.reservedResources)
+}
+
+func checkCallersLag(want []CallerRecord, snap normalizedDB, reqID string) (bool, error) {
+	if !snap.present || len(want) == 0 {
+		return false, nil
+	}
+	snapMap := make(map[callerKey]bool, len(snap.callers))
+	for _, sc := range snap.callers {
+		snapMap[callerKey{sc.CallerID, sc.IdempotencyKey}] = sc.Canceled
+	}
+	lag := false
+	for _, wc := range want {
+		snapCanceled, exists := snapMap[callerKey{wc.CallerID, wc.IdempotencyKey}]
+		if !exists {
+			lag = true
+			continue
+		}
+		if snapCanceled && !wc.Canceled {
+			return false, fmt.Errorf("reconcile request %q: db caller (%q, %q) canceled without wal event: %w",
+				reqID, wc.CallerID, wc.IdempotencyKey, contract.ErrInvalidTransition)
+		}
+		if !snapCanceled && wc.Canceled {
+			lag = true
+		}
+	}
+	return lag, nil
+}
+
+func isPreClaimTerminalState(s contract.RequestState) bool {
+	return s == contract.StateCanceled || s == contract.StateSuperseded || s == contract.StateRefused || s == contract.StateExpired
+}
+
 // PlanReconciliation folds committed WAL events against a possibly lagging DB
 // snapshot and observed live execution scopes. The WAL wins on divergence, and
 // any request that reached EventStart never returns to queued.
@@ -98,6 +198,9 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 		if !validOptionalText(row.DeployRef) {
 			return nil, fmt.Errorf("%w: db row %q has invalid deploy_ref %q", ErrInvalidEvent, row.RequestID, row.DeployRef)
 		}
+		if !validOptionalText(row.SupersededBy) {
+			return nil, fmt.Errorf("%w: db row %q has invalid superseded_by %q", ErrInvalidEvent, row.RequestID, row.SupersededBy)
+		}
 		var canon []string
 		if len(row.Resources) > 0 {
 			var err error
@@ -106,7 +209,25 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 				return nil, fmt.Errorf("%w: db row %q: %w", contract.ErrInvalidResource, row.RequestID, err)
 			}
 		}
-		dbByID[row.RequestID] = normalizedDB{present: true, state: row.State, deployRef: row.DeployRef, resources: canon}
+		seenCallers := make(map[callerKey]struct{}, len(row.Callers))
+		for _, c := range row.Callers {
+			if err := validateCallerRecord(c); err != nil {
+				return nil, fmt.Errorf("%w: db row %q: %w", ErrInvalidEvent, row.RequestID, err)
+			}
+			ck := callerKey{c.CallerID, c.IdempotencyKey}
+			if _, dup := seenCallers[ck]; dup {
+				return nil, fmt.Errorf("%w: db row %q has duplicate caller (%q, %q)", ErrInvalidEvent, row.RequestID, c.CallerID, c.IdempotencyKey)
+			}
+			seenCallers[ck] = struct{}{}
+		}
+		dbByID[row.RequestID] = normalizedDB{
+			present:      true,
+			state:        row.State,
+			deployRef:    row.DeployRef,
+			supersededBy: row.SupersededBy,
+			resources:    canon,
+			callers:      sortCallerRecords(row.Callers),
+		}
 	}
 
 	for id, live := range liveScopes {
@@ -117,6 +238,15 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 
 	var prevSeq uint64
 	byID := make(map[string]*foldedRequest)
+	callerOwner := make(map[callerKey]string)
+	claimCaller := func(reqID string, ck callerKey) error {
+		if owner, exists := callerOwner[ck]; exists && owner != reqID {
+			return fmt.Errorf("%w: caller (%q, %q) claimed by both %q and %q", ErrInvalidEvent, ck.caller, ck.key, owner, reqID)
+		}
+		callerOwner[ck] = reqID
+		return nil
+	}
+
 	for _, ev := range events {
 		if err := validateEvent(ev, true); err != nil {
 			return nil, err
@@ -128,7 +258,10 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 
 		req := byID[ev.RequestID]
 		if req == nil {
-			req = &foldedRequest{}
+			req = &foldedRequest{
+				firstSeq: ev.Seq,
+				callers:  make(map[callerKey]bool),
+			}
 			byID[ev.RequestID] = req
 		}
 		if req.terminal != nil {
@@ -137,17 +270,141 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 
 		evCopy := cloneEvent(ev)
 		switch ev.Kind {
+		case EventEnqueue:
+			if req.seen {
+				return nil, fmt.Errorf("%w: enqueue must be first event for %q", ErrInvalidEvent, ev.RequestID)
+			}
+			ck := callerKey{evCopy.RequestMeta.CallerID, evCopy.RequestMeta.IdempotencyKey}
+			if err := claimCaller(ev.RequestID, ck); err != nil {
+				return nil, err
+			}
+			req.enqueued = true
+			req.hasPreClaim = true
+			req.queueState = ev.State
+			req.createdAt = ev.Time
+			req.meta = evCopy.RequestMeta
+			req.targetKey = evCopy.RequestMeta.TargetKey
+			req.deployRef = evCopy.RequestMeta.CallerDeployRef
+			req.enqueuedResources = nonNilClone(evCopy.Resources)
+			req.callers[ck] = false
+		case EventJoin:
+			if req.claimed || req.reserved || req.started || req.uncertain != nil {
+				return nil, fmt.Errorf("%w: join after claim/reserve/start/uncertain for %q", ErrInvalidEvent, ev.RequestID)
+			}
+			if req.enqueued && req.queueState == contract.StateWaitingApproval {
+				return nil, fmt.Errorf("%w: join on waiting_approval request %q", ErrInvalidEvent, ev.RequestID)
+			}
+			ck := callerKey{evCopy.Caller.CallerID, evCopy.Caller.IdempotencyKey}
+			if _, exists := req.callers[ck]; exists {
+				return nil, fmt.Errorf("%w: duplicate join caller (%q, %q) for %q", ErrInvalidEvent, ck.caller, ck.key, ev.RequestID)
+			}
+			if err := claimCaller(ev.RequestID, ck); err != nil {
+				return nil, err
+			}
+			req.callers[ck] = false
+			req.hasPreClaim = true
+		case EventApprove:
+			if req.claimed || req.reserved || req.started || req.uncertain != nil || req.approved {
+				return nil, fmt.Errorf("%w: invalid approve for %q", ErrInvalidEvent, ev.RequestID)
+			}
+			if req.enqueued && req.queueState != contract.StateWaitingApproval {
+				return nil, fmt.Errorf("%w: approve on non-waiting_approval request %q (%q)", ErrInvalidEvent, ev.RequestID, req.queueState)
+			}
+			req.approved = true
+			req.queueState = contract.StateQueued
+			req.hasPreClaim = true
+		case EventCancelCaller:
+			if req.claimed || req.reserved || req.started || req.uncertain != nil {
+				return nil, fmt.Errorf("%w: cancel_caller after claim/reserve/start/uncertain for %q", ErrInvalidEvent, ev.RequestID)
+			}
+			ck := callerKey{evCopy.Caller.CallerID, evCopy.Caller.IdempotencyKey}
+			if err := claimCaller(ev.RequestID, ck); err != nil {
+				return nil, err
+			}
+			if req.enqueued {
+				canceled, exists := req.callers[ck]
+				if !exists || canceled {
+					return nil, fmt.Errorf("%w: cancel_caller for unknown or already-canceled caller (%q, %q) on %q",
+						ErrInvalidEvent, ck.caller, ck.key, ev.RequestID)
+				}
+				req.callers[ck] = true
+				remaining := 0
+				for _, c := range req.callers {
+					if !c {
+						remaining++
+					}
+				}
+				if ev.State == contract.StateCanceled && remaining > 0 {
+					return nil, fmt.Errorf("%w: final cancel_caller with %d active caller(s) remaining on %q", ErrInvalidEvent, remaining, ev.RequestID)
+				}
+				if ev.State == "" && remaining == 0 {
+					return nil, fmt.Errorf("%w: partial cancel_caller on last active caller for %q", ErrInvalidEvent, ev.RequestID)
+				}
+			} else {
+				if req.callers[ck] {
+					return nil, fmt.Errorf("%w: duplicate cancel_caller (%q, %q) on %q", ErrInvalidEvent, ck.caller, ck.key, ev.RequestID)
+				}
+				req.callers[ck] = true
+			}
+			req.hasPreClaim = true
+			if ev.State == contract.StateCanceled {
+				req.terminal = &evCopy
+			}
 		case EventClaim:
 			if req.started || req.uncertain != nil {
 				return nil, fmt.Errorf("%w: claim after start/uncertain for %q", ErrInvalidEvent, ev.RequestID)
 			}
+			if req.enqueued && req.queueState == contract.StateWaitingApproval {
+				return nil, fmt.Errorf("%w: claim on waiting_approval request %q", ErrInvalidEvent, ev.RequestID)
+			}
 			if evCopy.RequestMeta != nil {
-				req.meta = evCopy.RequestMeta
-				if req.targetKey == "" {
-					req.targetKey = evCopy.RequestMeta.TargetKey
+				if len(evCopy.RequestMeta.Callers) > 0 {
+					for _, c := range evCopy.RequestMeta.Callers {
+						ck := callerKey{c.CallerID, c.IdempotencyKey}
+						if err := claimCaller(ev.RequestID, ck); err != nil {
+							return nil, err
+						}
+						if prevCanceled, exists := req.callers[ck]; exists && prevCanceled && !c.Canceled {
+							return nil, fmt.Errorf("%w: claim request_meta.callers revives canceled caller (%q, %q) on %q",
+								ErrInvalidEvent, ck.caller, ck.key, ev.RequestID)
+						}
+					}
+					if req.enqueued {
+						if len(evCopy.RequestMeta.Callers) != len(req.callers) {
+							return nil, fmt.Errorf("%w: claim request_meta.callers count mismatch for %q", ErrInvalidEvent, ev.RequestID)
+						}
+						for _, c := range evCopy.RequestMeta.Callers {
+							ck := callerKey{c.CallerID, c.IdempotencyKey}
+							wantCanceled, exists := req.callers[ck]
+							if !exists || wantCanceled != c.Canceled {
+								return nil, fmt.Errorf("%w: claim request_meta.callers mismatch for (%q, %q) on %q",
+									ErrInvalidEvent, ck.caller, ck.key, ev.RequestID)
+							}
+						}
+					} else {
+						for _, c := range evCopy.RequestMeta.Callers {
+							req.callers[callerKey{c.CallerID, c.IdempotencyKey}] = c.Canceled
+						}
+					}
+				} else {
+					ck := callerKey{evCopy.RequestMeta.CallerID, evCopy.RequestMeta.IdempotencyKey}
+					if err := claimCaller(ev.RequestID, ck); err != nil {
+						return nil, err
+					}
 				}
-				if req.deployRef == "" && evCopy.RequestMeta.CallerDeployRef != "" {
-					req.deployRef = evCopy.RequestMeta.CallerDeployRef
+				if req.meta == nil {
+					req.meta = evCopy.RequestMeta
+					if req.targetKey == "" {
+						req.targetKey = evCopy.RequestMeta.TargetKey
+					}
+					if req.deployRef == "" && evCopy.RequestMeta.CallerDeployRef != "" {
+						req.deployRef = evCopy.RequestMeta.CallerDeployRef
+					}
+				} else {
+					if evCopy.RequestMeta.NotBefore.IsZero() {
+						evCopy.RequestMeta.NotBefore = req.meta.NotBefore
+					}
+					req.meta = evCopy.RequestMeta
 				}
 			}
 			req.claimed = true
@@ -155,7 +412,7 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			if req.started || req.uncertain != nil {
 				return nil, fmt.Errorf("%w: reserve after start/uncertain for %q", ErrInvalidEvent, ev.RequestID)
 			}
-			merged, err := mergeCanonicalResources(req.resources, evCopy.Resources)
+			merged, err := mergeCanonicalResources(req.reservedResources, evCopy.Resources)
 			if err != nil {
 				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, ev.RequestID, err)
 			}
@@ -165,7 +422,8 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			if ev.DeployRef != "" {
 				req.deployRef = ev.DeployRef
 			}
-			req.resources = merged
+			req.reserved = true
+			req.reservedResources = merged
 		case EventStart:
 			if !req.claimed {
 				return nil, fmt.Errorf("%w: start without prior claim for %q", ErrInvalidEvent, ev.RequestID)
@@ -182,11 +440,11 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			req.started = true
 		case EventUncertain:
 			if len(evCopy.Resources) > 0 {
-				merged, err := mergeCanonicalResources(req.resources, evCopy.Resources)
+				merged, err := mergeCanonicalResources(req.reservedResources, evCopy.Resources)
 				if err != nil {
 					return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, ev.RequestID, err)
 				}
-				req.resources = merged
+				req.reservedResources = merged
 			}
 			if ev.TargetKey != "" {
 				req.targetKey = ev.TargetKey
@@ -195,7 +453,22 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 				req.deployRef = ev.DeployRef
 			}
 			req.uncertain = &evCopy
-		case EventTerminal, EventOverride:
+		case EventTerminal:
+			if req.enqueued && !req.claimed && !req.reserved && !req.started && req.uncertain == nil {
+				if err := contract.ValidateTransition(req.queueState, ev.State, contract.TransitionOptions{}); err != nil {
+					return nil, fmt.Errorf("reconcile request %q: %w", ev.RequestID, err)
+				}
+			} else if req.started && isPreClaimTerminalState(ev.State) {
+				return nil, fmt.Errorf("reconcile request %q: %w", ev.RequestID, contract.ErrInvalidTransition)
+			}
+			if ev.TargetKey != "" {
+				req.targetKey = ev.TargetKey
+			}
+			if ev.DeployRef != "" {
+				req.deployRef = ev.DeployRef
+			}
+			req.terminal = &evCopy
+		case EventOverride:
 			if ev.TargetKey != "" {
 				req.targetKey = ev.TargetKey
 			}
@@ -204,6 +477,7 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			}
 			req.terminal = &evCopy
 		}
+		req.seen = true
 	}
 
 	allIDs := make(map[string]struct{}, len(byID)+len(dbByID)+len(liveScopes))
@@ -268,6 +542,13 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			continue
 		}
 
+		wantCallers := sortedCallersFromMap(req.callers)
+		meta := reqMetaWithCallers(req, wantCallers)
+		reqRes, err := synthResources(req)
+		if err != nil {
+			return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
+		}
+
 		switch {
 		case req.terminal != nil:
 			ev := req.terminal
@@ -285,7 +566,12 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 				wantRef = req.deployRef
 			}
 			refLag := wantRef != "" && snap.deployRef != wantRef
-			if !snap.present || !snap.state.IsTerminal() || snap.state != ev.State || len(snap.resources) > 0 || refLag {
+			supLag := ev.SupersededBy != "" && snap.supersededBy != ev.SupersededBy
+			callersLag, err := checkCallersLag(wantCallers, snap, reqID)
+			if err != nil {
+				return nil, err
+			}
+			if !snap.present || !snap.state.IsTerminal() || snap.state != ev.State || len(snap.resources) > 0 || refLag || supLag || callersLag {
 				actions = append(actions, ReconcileAction{
 					RequestID:         reqID,
 					Kind:              ActionAdoptTerminal,
@@ -293,94 +579,216 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 					Outcome:           ev.Outcome,
 					TargetKey:         wantTarget,
 					DeployRef:         wantRef,
+					SupersededBy:      ev.SupersededBy,
 					LatchFailedDeploy: ev.LatchFailedDeploy,
-					RequestMeta:       cloneRequestMeta(req.meta),
+					RequestMeta:       meta,
+					Callers:           wantCallers,
+					RequestResources:  reqRes,
 					Resources:         []string{},
 					Reason:            ev.Reason,
 					UnresolvedPlans:   nonNilClone(ev.UnresolvedPlans),
+					CreatedAt:         req.createdAt,
+					FirstSeq:          req.firstSeq,
 				})
 			}
 		case snap.present && snap.state.IsTerminal():
 			return nil, fmt.Errorf("reconcile request %q: db row already terminal %q without wal terminal: %w", reqID, snap.state, contract.ErrInvalidTransition)
 		case req.uncertain != nil:
-			wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
+			wantRes, err := mergeCanonicalResources(snap.resources, req.reservedResources)
 			if err != nil {
 				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
 			}
 			refLag := req.deployRef != "" && snap.deployRef != req.deployRef
-			if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag {
+			callersLag, err := checkCallersLag(wantCallers, snap, reqID)
+			if err != nil {
+				return nil, err
+			}
+			if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag || callersLag {
 				actions = append(actions, ReconcileAction{
-					RequestID:   reqID,
-					Kind:        ActionMarkUncertain,
-					TargetState: contract.StateUncertain,
-					Outcome:     contract.OutcomeUncertain,
-					TargetKey:   req.targetKey,
-					DeployRef:   req.deployRef,
-					RequestMeta: cloneRequestMeta(req.meta),
-					Resources:   wantRes,
-					Reason:      req.uncertain.Reason,
+					RequestID:        reqID,
+					Kind:             ActionMarkUncertain,
+					TargetState:      contract.StateUncertain,
+					Outcome:          contract.OutcomeUncertain,
+					TargetKey:        req.targetKey,
+					DeployRef:        req.deployRef,
+					RequestMeta:      meta,
+					Callers:          wantCallers,
+					RequestResources: reqRes,
+					Resources:        wantRes,
+					Reason:           req.uncertain.Reason,
+					CreatedAt:        req.createdAt,
+					FirstSeq:         req.firstSeq,
 				})
 			}
 		case req.started:
-			wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
+			wantRes, err := mergeCanonicalResources(snap.resources, req.reservedResources)
 			if err != nil {
 				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
 			}
 			refLag := req.deployRef != "" && snap.deployRef != req.deployRef
+			callersLag, err := checkCallersLag(wantCallers, snap, reqID)
+			if err != nil {
+				return nil, err
+			}
 			if live {
 				if snap.present && snap.state == contract.StateUncertain {
-					if !slices.Equal(snap.resources, wantRes) || refLag {
+					if !slices.Equal(snap.resources, wantRes) || refLag || callersLag {
 						actions = append(actions, ReconcileAction{
-							RequestID:   reqID,
-							Kind:        ActionMarkUncertain,
-							TargetState: contract.StateUncertain,
-							Outcome:     contract.OutcomeUncertain,
-							TargetKey:   req.targetKey,
-							DeployRef:   req.deployRef,
-							RequestMeta: cloneRequestMeta(req.meta),
-							Resources:   wantRes,
-							Reason:      "live scope observed for uncertain db row",
+							RequestID:        reqID,
+							Kind:             ActionMarkUncertain,
+							TargetState:      contract.StateUncertain,
+							Outcome:          contract.OutcomeUncertain,
+							TargetKey:        req.targetKey,
+							DeployRef:        req.deployRef,
+							RequestMeta:      meta,
+							Callers:          wantCallers,
+							RequestResources: reqRes,
+							Resources:        wantRes,
+							Reason:           "live scope observed for uncertain db row",
+							CreatedAt:        req.createdAt,
+							FirstSeq:         req.firstSeq,
 						})
 					}
-				} else if !snap.present || snap.state != contract.StateRunning || !slices.Equal(snap.resources, wantRes) || refLag {
+				} else if !snap.present || snap.state != contract.StateRunning || !slices.Equal(snap.resources, wantRes) || refLag || callersLag {
 					actions = append(actions, ReconcileAction{
-						RequestID:   reqID,
-						Kind:        ActionReattachRunning,
-						TargetState: contract.StateRunning,
-						TargetKey:   req.targetKey,
-						DeployRef:   req.deployRef,
-						RequestMeta: cloneRequestMeta(req.meta),
-						Resources:   wantRes,
+						RequestID:        reqID,
+						Kind:             ActionReattachRunning,
+						TargetState:      contract.StateRunning,
+						TargetKey:        req.targetKey,
+						DeployRef:        req.deployRef,
+						RequestMeta:      meta,
+						Callers:          wantCallers,
+						RequestResources: reqRes,
+						Resources:        wantRes,
+						CreatedAt:        req.createdAt,
+						FirstSeq:         req.firstSeq,
 					})
 				}
-			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag {
+			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag || callersLag {
 				actions = append(actions, ReconcileAction{
-					RequestID:   reqID,
-					Kind:        ActionMarkUncertain,
-					TargetState: contract.StateUncertain,
-					Outcome:     contract.OutcomeUncertain,
-					TargetKey:   req.targetKey,
-					DeployRef:   req.deployRef,
-					RequestMeta: cloneRequestMeta(req.meta),
-					Resources:   wantRes,
+					RequestID:        reqID,
+					Kind:             ActionMarkUncertain,
+					TargetState:      contract.StateUncertain,
+					Outcome:          contract.OutcomeUncertain,
+					TargetKey:        req.targetKey,
+					DeployRef:        req.deployRef,
+					RequestMeta:      meta,
+					Callers:          wantCallers,
+					RequestResources: reqRes,
+					Resources:        wantRes,
+					CreatedAt:        req.createdAt,
+					FirstSeq:         req.firstSeq,
+				})
+			}
+		case !req.claimed && !req.reserved && req.hasPreClaim:
+			callersLag, err := checkCallersLag(wantCallers, snap, reqID)
+			if err != nil {
+				return nil, err
+			}
+			if live {
+				if snap.present && snap.state == contract.StateUncertain && !callersLag {
+					continue
+				}
+				reason := "live scope observed without start event"
+				if snap.present && snap.state == contract.StateUncertain {
+					reason = "wal callers ahead for uncertain db row"
+				}
+				actions = append(actions, ReconcileAction{
+					RequestID:        reqID,
+					Kind:             ActionMarkUncertain,
+					TargetState:      contract.StateUncertain,
+					Outcome:          contract.OutcomeUncertain,
+					TargetKey:        req.targetKey,
+					DeployRef:        req.deployRef,
+					RequestMeta:      meta,
+					Callers:          wantCallers,
+					RequestResources: nonNilClone(req.enqueuedResources),
+					Resources:        nonNilClone(snap.resources),
+					Reason:           reason,
+					CreatedAt:        req.createdAt,
+					FirstSeq:         req.firstSeq,
+				})
+				continue
+			}
+			if snap.present && (snap.state == contract.StateRunning || snap.state == contract.StateUncertain || len(snap.resources) > 0) {
+				if snap.state == contract.StateUncertain && !callersLag {
+					continue
+				}
+				reason := "db row active or holds reservations without wal claim"
+				if snap.state == contract.StateUncertain {
+					reason = "wal callers ahead for uncertain db row"
+				}
+				actions = append(actions, ReconcileAction{
+					RequestID:        reqID,
+					Kind:             ActionMarkUncertain,
+					TargetState:      contract.StateUncertain,
+					Outcome:          contract.OutcomeUncertain,
+					TargetKey:        req.targetKey,
+					DeployRef:        req.deployRef,
+					RequestMeta:      meta,
+					Callers:          wantCallers,
+					RequestResources: nonNilClone(req.enqueuedResources),
+					Resources:        nonNilClone(snap.resources),
+					Reason:           reason,
+					CreatedAt:        req.createdAt,
+					FirstSeq:         req.firstSeq,
+				})
+				continue
+			}
+			if !snap.present && !req.enqueued {
+				return nil, fmt.Errorf("%w: pre-claim wal events without enqueue for missing db row %q", ErrInvalidEvent, reqID)
+			}
+			wantState := snap.state
+			if req.enqueued {
+				wantState = req.queueState
+			} else if req.approved {
+				wantState = contract.StateQueued
+			}
+			if snap.present && req.enqueued && wantState == contract.StateWaitingApproval && snap.state == contract.StateQueued {
+				return nil, fmt.Errorf("reconcile request %q: db row already queued without wal approve: %w", reqID, contract.ErrInvalidTransition)
+			}
+			if !snap.present || snap.state != wantState || callersLag {
+				actions = append(actions, ReconcileAction{
+					RequestID:        reqID,
+					Kind:             ActionSyncQueue,
+					TargetState:      wantState,
+					TargetKey:        req.targetKey,
+					DeployRef:        req.deployRef,
+					RequestMeta:      meta,
+					Callers:          wantCallers,
+					RequestResources: nonNilClone(req.enqueuedResources),
+					Resources:        []string{},
+					CreatedAt:        req.createdAt,
+					FirstSeq:         req.firstSeq,
 				})
 			}
 		default:
-			wantRes, err := mergeCanonicalResources(snap.resources, req.resources)
+			wantRes, err := mergeCanonicalResources(snap.resources, req.reservedResources)
 			if err != nil {
 				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
 			}
 			refLag := req.deployRef != "" && snap.deployRef != req.deployRef
+			callersLag, err := checkCallersLag(wantCallers, snap, reqID)
+			if err != nil {
+				return nil, err
+			}
 			if !live && len(wantRes) == 0 && !(snap.present && snap.state == contract.StateUncertain) {
-				if !snap.present || snap.state != contract.StateQueued {
+				if !snap.present || snap.state != contract.StateQueued || callersLag {
 					actions = append(actions, ReconcileAction{
-						RequestID:   reqID,
-						Kind:        ActionReleaseUnstartedClaim,
-						TargetState: contract.StateQueued,
-						Resources:   []string{},
+						RequestID:        reqID,
+						Kind:             ActionReleaseUnstartedClaim,
+						TargetState:      contract.StateQueued,
+						TargetKey:        req.targetKey,
+						DeployRef:        req.deployRef,
+						RequestMeta:      meta,
+						Callers:          wantCallers,
+						RequestResources: reqRes,
+						Resources:        []string{},
+						CreatedAt:        req.createdAt,
+						FirstSeq:         req.firstSeq,
 					})
 				}
-			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag {
+			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag || callersLag {
 				reason := "live scope observed without start event"
 				if !live {
 					if snap.present && snap.state == contract.StateUncertain {
@@ -390,15 +798,19 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 					}
 				}
 				actions = append(actions, ReconcileAction{
-					RequestID:   reqID,
-					Kind:        ActionMarkUncertain,
-					TargetState: contract.StateUncertain,
-					Outcome:     contract.OutcomeUncertain,
-					TargetKey:   req.targetKey,
-					DeployRef:   req.deployRef,
-					RequestMeta: cloneRequestMeta(req.meta),
-					Resources:   wantRes,
-					Reason:      reason,
+					RequestID:        reqID,
+					Kind:             ActionMarkUncertain,
+					TargetState:      contract.StateUncertain,
+					Outcome:          contract.OutcomeUncertain,
+					TargetKey:        req.targetKey,
+					DeployRef:        req.deployRef,
+					RequestMeta:      meta,
+					Callers:          wantCallers,
+					RequestResources: reqRes,
+					Resources:        wantRes,
+					Reason:           reason,
+					CreatedAt:        req.createdAt,
+					FirstSeq:         req.firstSeq,
 				})
 			}
 		}

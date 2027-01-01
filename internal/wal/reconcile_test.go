@@ -161,3 +161,190 @@ func TestPlanReconciliationErrors(t *testing.T) {
 		})
 	}
 }
+
+func mkEnq(seq uint64, id string, st contract.RequestState, caller, key string, nb time.Time, res ...string) wal.Event {
+	return wal.Event{
+		Seq: seq, Time: testTS, Kind: wal.EventEnqueue, RequestID: id, State: st, Resources: res,
+		RequestMeta: &wal.RequestMetadata{
+			CallerID: caller, IdempotencyKey: key, Class: contract.ClassDeploy,
+			Operation: "deploy", TargetKey: "svc-" + id, JoinKey: "join-" + id, NotBefore: nb,
+		},
+	}
+}
+
+func mkJoin(seq uint64, id, caller, key string) wal.Event {
+	return wal.Event{Seq: seq, Time: testTS, Kind: wal.EventJoin, RequestID: id, Caller: &wal.CallerRecord{CallerID: caller, IdempotencyKey: key}}
+}
+
+func mkCancel(seq uint64, id, caller, key string, final bool) wal.Event {
+	ev := wal.Event{Seq: seq, Time: testTS, Kind: wal.EventCancelCaller, RequestID: id, Caller: &wal.CallerRecord{CallerID: caller, IdempotencyKey: key}}
+	if final {
+		ev.State, ev.Outcome = contract.StateCanceled, contract.OutcomeCanceled
+	}
+	return ev
+}
+
+func TestPlanReconciliationPreClaim(t *testing.T) {
+	nb := testTS.Add(15 * time.Minute)
+	c1 := wal.CallerRecord{CallerID: "c1", IdempotencyKey: "k1"}
+	c1x := wal.CallerRecord{CallerID: "c1", IdempotencyKey: "k1", Canceled: true}
+	c2 := wal.CallerRecord{CallerID: "c2", IdempotencyKey: "k2"}
+	c2x := wal.CallerRecord{CallerID: "c2", IdempotencyKey: "k2", Canceled: true}
+
+	t.Run("missing_waiting_approval", func(t *testing.T) {
+		got, err := wal.PlanReconciliation([]wal.Event{mkEnq(1, "req-1", contract.StateWaitingApproval, "c1", "k1", nb, "host:a")}, nil, nil)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("got (%+v, %v)", got, err)
+		}
+		a := got[0]
+		if a.Kind != wal.ActionSyncQueue || a.TargetState != contract.StateWaitingApproval ||
+			len(a.Resources) != 0 || !slices.Equal(a.RequestResources, []string{"host:a"}) ||
+			!slices.Equal(a.Callers, []wal.CallerRecord{c1}) ||
+			a.RequestMeta == nil || !a.RequestMeta.NotBefore.Equal(nb) || a.FirstSeq != 1 || !a.CreatedAt.Equal(testTS) {
+			t.Fatalf("unexpected action: %+v (meta=%+v)", a, a.RequestMeta)
+		}
+	})
+
+	t.Run("missing_enqueue_approve_join_partial_cancel", func(t *testing.T) {
+		evs := []wal.Event{
+			mkEnq(1, "req-1", contract.StateWaitingApproval, "c1", "k1", nb, "host:a"),
+			mkEv(2, wal.EventApprove, "req-1"),
+			mkJoin(3, "req-1", "c2", "k2"),
+			mkCancel(4, "req-1", "c1", "k1", false),
+		}
+		got, err := wal.PlanReconciliation(evs, nil, nil)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("got (%+v, %v)", got, err)
+		}
+		a := got[0]
+		if a.Kind != wal.ActionSyncQueue || a.TargetState != contract.StateQueued ||
+			!slices.Equal(a.Callers, []wal.CallerRecord{c1x, c2}) || len(a.Resources) != 0 {
+			t.Fatalf("unexpected action: %+v", a)
+		}
+	})
+
+	t.Run("lagging_db_sync_and_consistent_noop", func(t *testing.T) {
+		evs := []wal.Event{
+			mkEnq(1, "req-1", contract.StateWaitingApproval, "c1", "k1", time.Time{}, "host:a"),
+			mkEv(2, wal.EventApprove, "req-1"),
+			mkJoin(3, "req-1", "c2", "k2"),
+			mkCancel(4, "req-1", "c1", "k1", false),
+		}
+		for _, snap := range []wal.DBSnapshot{
+			{RequestID: "req-1", State: contract.StateWaitingApproval, Callers: []wal.CallerRecord{c1}},
+			{RequestID: "req-1", State: contract.StateQueued, Callers: []wal.CallerRecord{c1}},
+			{RequestID: "req-1", State: contract.StateQueued, Callers: []wal.CallerRecord{c1, c2}},
+		} {
+			got, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{snap}, nil)
+			if err != nil || len(got) != 1 || got[0].Kind != wal.ActionSyncQueue ||
+				got[0].TargetState != contract.StateQueued || !slices.Equal(got[0].Callers, []wal.CallerRecord{c1x, c2}) {
+				t.Fatalf("snap %+v -> (%+v, %v)", snap, got, err)
+			}
+		}
+		noop, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{
+			{RequestID: "req-1", State: contract.StateQueued, Callers: []wal.CallerRecord{c1x, c2}},
+		}, nil)
+		if err != nil || noop == nil || len(noop) != 0 {
+			t.Fatalf("consistent noop = (%#v, %v), want empty non-nil", noop, err)
+		}
+	})
+
+	t.Run("pre_claim_terminals_and_lone_claim_restore", func(t *testing.T) {
+		sup := mkTerm(2, "req-sup", contract.StateSuperseded, contract.OutcomeCanceled, "newer")
+		sup.SupersededBy = "req-new"
+		evs := []wal.Event{
+			mkEnq(1, "req-sup", contract.StateQueued, "c1", "k1", time.Time{}, "host:s"),
+			sup,
+			mkEnq(3, "req-can", contract.StateQueued, "c2", "k2", time.Time{}, "host:c"),
+			mkCancel(4, "req-can", "c2", "k2", true),
+			mkEnq(5, "req-rel", contract.StateQueued, "c3", "k3", nb, "host:r"),
+			mkEv(6, wal.EventClaim, "req-rel"),
+		}
+		got, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{mkDB("req-sup", contract.StateQueued)}, nil)
+		if err != nil || len(got) != 3 {
+			t.Fatalf("got (%+v, %v)", got, err)
+		}
+		if got[0].RequestID != "req-can" || got[0].Kind != wal.ActionAdoptTerminal ||
+			got[0].TargetState != contract.StateCanceled || !slices.Equal(got[0].Callers, []wal.CallerRecord{c2x}) ||
+			!slices.Equal(got[0].RequestResources, []string{"host:c"}) {
+			t.Fatalf("req-can = %+v", got[0])
+		}
+		if got[1].RequestID != "req-rel" || got[1].Kind != wal.ActionReleaseUnstartedClaim ||
+			got[1].RequestMeta == nil || !got[1].RequestMeta.NotBefore.Equal(nb) ||
+			!slices.Equal(got[1].RequestResources, []string{"host:r"}) {
+			t.Fatalf("req-rel = %+v", got[1])
+		}
+		if got[2].RequestID != "req-sup" || got[2].Kind != wal.ActionAdoptTerminal ||
+			got[2].TargetState != contract.StateSuperseded || got[2].SupersededBy != "req-new" {
+			t.Fatalf("req-sup = %+v", got[2])
+		}
+	})
+
+	t.Run("pre_claim_with_live_scope_or_active_db_marks_uncertain", func(t *testing.T) {
+		evs := []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a")}
+		gotLive, err := wal.PlanReconciliation(evs, nil, map[string]bool{"req-1": true})
+		if err != nil || len(gotLive) != 1 || gotLive[0].Kind != wal.ActionMarkUncertain {
+			t.Fatalf("live = (%+v, %v)", gotLive, err)
+		}
+		// Once DB reflects uncertain with matching callers, repeating Reconcile is a no-op.
+		noopLive, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{
+			{RequestID: "req-1", State: contract.StateUncertain, Callers: []wal.CallerRecord{c1}},
+		}, map[string]bool{"req-1": true})
+		if err != nil || noopLive == nil || len(noopLive) != 0 {
+			t.Fatalf("repeated live = (%#v, %v), want empty non-nil", noopLive, err)
+		}
+		// If WAL callers are ahead of an uncertain DB row with live scope, emit ActionMarkUncertain to sync callers.
+		evsJoin := append(slices.Clone(evs), mkJoin(2, "req-1", "c2", "k2"))
+		lagLive, err := wal.PlanReconciliation(evsJoin, []wal.DBSnapshot{
+			{RequestID: "req-1", State: contract.StateUncertain, Callers: []wal.CallerRecord{c1}},
+		}, map[string]bool{"req-1": true})
+		if err != nil || len(lagLive) != 1 || lagLive[0].Kind != wal.ActionMarkUncertain ||
+			!slices.Equal(lagLive[0].Callers, []wal.CallerRecord{c1, c2}) {
+			t.Fatalf("lagging live = (%+v, %v)", lagLive, err)
+		}
+		gotActive, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{mkDB("req-1", contract.StateRunning, "host:a")}, nil)
+		if err != nil || len(gotActive) != 1 || gotActive[0].Kind != wal.ActionMarkUncertain ||
+			!slices.Equal(gotActive[0].Resources, []string{"host:a"}) {
+			t.Fatalf("active = (%+v, %v)", gotActive, err)
+		}
+	})
+
+	t.Run("pre_claim_errors", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			events  []wal.Event
+			db      []wal.DBSnapshot
+			wantErr error
+		}{
+			{"enqueue_not_first", []wal.Event{mkEv(1, wal.EventClaim, "req-1"), mkEnq(2, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a")}, nil, wal.ErrInvalidEvent},
+			{"join_waiting_approval", []wal.Event{mkEnq(1, "req-1", contract.StateWaitingApproval, "c1", "k1", time.Time{}, "host:a"), mkJoin(2, "req-1", "c2", "k2")}, nil, wal.ErrInvalidEvent},
+			{"duplicate_join", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkJoin(2, "req-1", "c2", "k2"), mkJoin(3, "req-1", "c2", "k2")}, nil, wal.ErrInvalidEvent},
+			{"approve_queued", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkEv(2, wal.EventApprove, "req-1")}, nil, wal.ErrInvalidEvent},
+			{"approve_twice", []wal.Event{mkEnq(1, "req-1", contract.StateWaitingApproval, "c1", "k1", time.Time{}, "host:a"), mkEv(2, wal.EventApprove, "req-1"), mkEv(3, wal.EventApprove, "req-1")}, nil, wal.ErrInvalidEvent},
+			{"cancel_unknown_caller", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkCancel(2, "req-1", "c9", "k9", false)}, nil, wal.ErrInvalidEvent},
+			{"cancel_already_canceled", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkJoin(2, "req-1", "c2", "k2"), mkCancel(3, "req-1", "c1", "k1", false), mkCancel(4, "req-1", "c1", "k1", false)}, nil, wal.ErrInvalidEvent},
+			{"partial_cancel_last_caller", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkCancel(2, "req-1", "c1", "k1", false)}, nil, wal.ErrInvalidEvent},
+			{"final_cancel_with_active_remaining", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkJoin(2, "req-1", "c2", "k2"), mkCancel(3, "req-1", "c1", "k1", true)}, nil, wal.ErrInvalidEvent},
+			{"caller_claimed_by_two_requests", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"), mkEnq(2, "req-2", contract.StateQueued, "c1", "k1", time.Time{}, "host:b")}, nil, wal.ErrInvalidEvent},
+			{"pre_claim_missing_row_without_enqueue", []wal.Event{mkEv(1, wal.EventApprove, "req-1")}, nil, wal.ErrInvalidEvent},
+			{"db_queued_without_wal_approve", []wal.Event{mkEnq(1, "req-1", contract.StateWaitingApproval, "c1", "k1", time.Time{}, "host:a")}, []wal.DBSnapshot{mkDB("req-1", contract.StateQueued)}, contract.ErrInvalidTransition},
+			{"db_caller_canceled_without_wal", []wal.Event{mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a")}, []wal.DBSnapshot{{RequestID: "req-1", State: contract.StateQueued, Callers: []wal.CallerRecord{c1x}}}, contract.ErrInvalidTransition},
+			{"claim_revives_canceled_caller", []wal.Event{
+				mkEnq(1, "req-1", contract.StateQueued, "c1", "k1", time.Time{}, "host:a"),
+				mkJoin(2, "req-1", "c2", "k2"),
+				mkCancel(3, "req-1", "c1", "k1", false),
+				{Seq: 4, Time: testTS, Kind: wal.EventClaim, RequestID: "req-1", RequestMeta: &wal.RequestMetadata{
+					CallerID: "c1", IdempotencyKey: "k1", Class: contract.ClassDeploy, Operation: "deploy", TargetKey: "svc-req-1",
+					Callers: []wal.CallerRecord{c1, c2},
+				}},
+			}, nil, wal.ErrInvalidEvent},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := wal.PlanReconciliation(tc.events, tc.db, nil); !errors.Is(err, tc.wantErr) {
+					t.Fatalf("error = %v, want %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
+}
