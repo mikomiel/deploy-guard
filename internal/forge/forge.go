@@ -42,6 +42,7 @@ var (
 
 type Config struct {
 	BaseURL, Owner, Repo, Token string
+	TokenFunc                   func(context.Context) (string, error)
 	HTTPClient                  *http.Client
 	PageLimit, MaxPages         int
 	MaxResponseBytes            int64
@@ -94,6 +95,7 @@ func NewGitHubClient(cfg Config) (*GitHubClient, error) {
 type httpClient struct {
 	github                   bool
 	baseURL, repoBase, token string
+	tokenFunc                func(context.Context) (string, error)
 	client                   *http.Client
 	pageLimit, maxPages      int
 	maxBytes                 int64
@@ -126,7 +128,7 @@ func newHTTPClient(cfg Config, gh bool) (httpClient, error) {
 	return httpClient{
 		github: gh, baseURL: strings.TrimRight(u.String(), "/"),
 		repoBase: p + url.PathEscape(cfg.Owner) + "/" + url.PathEscape(cfg.Repo),
-		token:    cfg.Token, client: &cli,
+		token:    cfg.Token, tokenFunc: cfg.TokenFunc, client: &cli,
 		pageLimit: cmp.Or(cfg.PageLimit, DefaultPageLimit),
 		maxPages:  cmp.Or(cfg.MaxPages, DefaultMaxPages),
 		maxBytes:  cmp.Or(cfg.MaxResponseBytes, MaxResponseBytes),
@@ -150,10 +152,40 @@ func validSHA(s string) bool {
 	return true
 }
 
+func scrubUserinfo(s string) string {
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		idx := strings.Index(s[i:], "://")
+		if idx < 0 {
+			b.WriteString(s[i:])
+			break
+		}
+		start := i + idx + 3
+		b.WriteString(s[i:start])
+		end := len(s)
+		for j := start; j < len(s); j++ {
+			c := s[j]
+			if c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '"' || c == '\'' {
+				end = j
+				break
+			}
+		}
+		if at := strings.LastIndexByte(s[start:end], '@'); at >= 0 {
+			b.WriteString("[REDACTED]@")
+			b.WriteString(s[start+at+1 : end])
+		} else {
+			b.WriteString(s[start:end])
+		}
+		i = end
+	}
+	return b.String()
+}
+
 func (c *httpClient) getJSON(ctx context.Context, path string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		return fmt.Errorf("%w: %s", ErrInvalidConfig, scrubUserinfo(err.Error()))
 	}
 	acc, auth := "application/json", "token "
 	if c.github {
@@ -161,8 +193,19 @@ func (c *httpClient) getJSON(ctx context.Context, path string, dst any) error {
 		req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	}
 	req.Header.Set("Accept", acc)
-	if c.token != "" {
-		req.Header.Set("Authorization", auth+c.token)
+	token := c.token
+	if c.tokenFunc != nil {
+		tok, tokErr := c.tokenFunc(ctx)
+		if tokErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: token provider: %s", ErrUnavailable, scrubUserinfo(tokErr.Error()))
+		}
+		token = tok
+	}
+	if token != "" {
+		req.Header.Set("Authorization", auth+token)
 	}
 	resp, err := c.client.Do(req)
 	if resp != nil && resp.Body != nil {
@@ -175,7 +218,7 @@ func (c *httpClient) getJSON(ctx context.Context, path string, dst any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return fmt.Errorf("%w: %s", ErrUnavailable, scrubUserinfo(err.Error()))
 	}
 	if err := mapStatus(resp); err != nil {
 		return err
@@ -185,7 +228,7 @@ func (c *httpClient) getJSON(ctx context.Context, path string, dst any) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return fmt.Errorf("%w: %s", ErrUnavailable, scrubUserinfo(err.Error()))
 	}
 	if int64(len(body)) > c.maxBytes {
 		return fmt.Errorf("%w: >%d", ErrResponseTooLarge, c.maxBytes)

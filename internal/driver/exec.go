@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,54 @@ import (
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 )
+
+// DefaultAllowedEnvVars lists the minimal non-secret environment variables
+// passed through when ExecDriver.Env is nil.
+var DefaultAllowedEnvVars = []string{"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ", "USER", "LOGNAME"}
+
+// ProxyEnvVars lists opt-in proxy and CA trust environment variables for
+// drivers that explicitly need outbound egress configuration.
+var ProxyEnvVars = []string{"HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"}
+
+// BuildEnv constructs an explicit allowlisted environment slice from base,
+// keeping only DefaultAllowedEnvVars and extraAllowed keys, then applying
+// sorted overrides. Unlisted parent secrets are never inherited.
+func BuildEnv(base []string, extraAllowed []string, overrides map[string]string) []string {
+	allowed := make(map[string]struct{}, len(DefaultAllowedEnvVars)+len(extraAllowed))
+	for _, k := range DefaultAllowedEnvVars {
+		allowed[k] = struct{}{}
+	}
+	for _, k := range extraAllowed {
+		if k != "" {
+			allowed[k] = struct{}{}
+		}
+	}
+	merged := make(map[string]string, len(allowed)+len(overrides))
+	for _, entry := range base {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if _, keep := allowed[k]; keep {
+			merged[k] = v
+		}
+	}
+	for k, v := range overrides {
+		if k != "" {
+			merged[k] = v
+		}
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+merged[k])
+	}
+	return out
+}
 
 // Driver executes the four deploy-guard-driver.v1 verbs.
 type Driver interface {
@@ -105,7 +154,12 @@ func (d *ExecDriver) invoke(ctx context.Context, verb Verb, req Request) (Respon
 	}
 
 	cmd := exec.CommandContext(ctx, d.Command, append(slices.Clone(d.Args), string(verb))...)
-	cmd.Dir, cmd.Env, cmd.WaitDelay = d.Dir, slices.Clone(d.Env), wait
+	if d.Env == nil {
+		cmd.Env = BuildEnv(os.Environ(), nil, nil)
+	} else {
+		cmd.Env = slices.Clone(d.Env)
+	}
+	cmd.Dir, cmd.WaitDelay = d.Dir, wait
 	cmd.Stdin = bytes.NewReader(payload)
 	stdout, stderr := limitedBuffer{limit: maxOut + 1}, limitedBuffer{limit: maxErr}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
