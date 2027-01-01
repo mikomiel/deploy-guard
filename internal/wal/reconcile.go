@@ -836,10 +836,11 @@ type DBHold struct {
 
 // HoldState captures the latest WAL-folded rollback-refusal hold for one pair.
 type HoldState struct {
-	Held       bool
-	Reason     string
-	RequestID  string
-	RecordedAt time.Time
+	Held         bool
+	FromTerminal bool
+	Reason       string
+	RequestID    string
+	RecordedAt   time.Time
 }
 
 // HoldAction describes one deterministic reconciliation step for failed_deploys.
@@ -857,11 +858,6 @@ type holdKey struct {
 	ref    string
 }
 
-type holdEntry struct {
-	state        HoldState
-	fromTerminal bool
-}
-
 // foldHolds replays rollback-refusal holds strictly in WAL event order:
 // EventTerminal (with LatchFailedDeploy) and EventRecordHold set a hold, a
 // later EventRecordHold supersedes an earlier terminal latch, and
@@ -870,7 +866,7 @@ type holdEntry struct {
 // internal/ cannot be imported externally, so no released binary has ever
 // written a WAL or database.
 func foldHolds(events []Event) map[holdKey]HoldState {
-	entries := make(map[holdKey]holdEntry)
+	out := make(map[holdKey]HoldState)
 	for _, ev := range events {
 		switch ev.Kind {
 		case EventTerminal:
@@ -878,41 +874,33 @@ func foldHolds(events []Event) map[holdKey]HoldState {
 				continue
 			}
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
-			if cur := entries[k]; !cur.state.Held {
+			if cur := out[k]; !cur.Held {
 				reason := ev.Reason
 				if reason == "" {
 					reason = "deploy finished with state " + string(ev.State)
 				}
-				entries[k] = holdEntry{
-					state: HoldState{
-						Held:       true,
-						Reason:     reason,
-						RequestID:  ev.RequestID,
-						RecordedAt: ev.Time.UTC(),
-					},
-					fromTerminal: true,
+				out[k] = HoldState{
+					Held:         true,
+					FromTerminal: true,
+					Reason:       reason,
+					RequestID:    ev.RequestID,
+					RecordedAt:   ev.Time.UTC(),
 				}
 			}
 		case EventRecordHold:
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
-			if cur := entries[k]; !cur.state.Held || cur.fromTerminal {
-				entries[k] = holdEntry{
-					state: HoldState{
-						Held:       true,
-						Reason:     ev.Reason,
-						RequestID:  ev.RequestID,
-						RecordedAt: ev.Time.UTC(),
-					},
+			if cur := out[k]; !cur.Held || cur.FromTerminal {
+				out[k] = HoldState{
+					Held:       true,
+					Reason:     ev.Reason,
+					RequestID:  ev.RequestID,
+					RecordedAt: ev.Time.UTC(),
 				}
 			}
 		case EventClearHold:
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
-			entries[k] = holdEntry{}
+			out[k] = HoldState{}
 		}
-	}
-	out := make(map[holdKey]HoldState, len(entries))
-	for k, e := range entries {
-		out[k] = e.state
 	}
 	return out
 }

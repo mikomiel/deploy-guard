@@ -217,3 +217,70 @@ func TestClearHoldFailClosedAndLaggingStandby(t *testing.T) {
 		t.Fatalf("db2 hold after latch->clear->failover = (%t, %v), want (false, nil)", held, err)
 	}
 }
+
+func TestRecordHoldSupersedesTerminalLatchEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+
+	w, err := wal.Open(filepath.Join(dir, "supersede.wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	db1, err := store.OpenSQLite(ctx, filepath.Join(dir, "db1.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db1.Close() })
+
+	enq, err := db1.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k1", Operation: "deploy", TargetKey: "svc-sup",
+		DeployRef: "ref-sup", Class: contract.ClassDeploy,
+		Resources: []string{"host:sup.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.ClaimNext(ctx, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.MarkStarted(ctx, enq.Request.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.Complete(ctx, store.CompleteInput{
+		RequestID: enq.Request.ID, State: contract.StateFailed, Outcome: contract.OutcomeOK,
+		Reason: "terminal latch reason", RecordFailedDeploy: true, Now: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit RecordFailedDeploy supersedes the earlier terminal latch.
+	tSup := t0.Add(15 * time.Second)
+	if err := db1.RecordFailedDeploy(ctx, "svc-sup", "ref-sup", "operator hold reason", "req-manual", tSup); err != nil {
+		t.Fatalf("RecordFailedDeploy(supersede): %v", err)
+	}
+	// A subsequent RecordFailedDeploy preserves the first explicit record hold.
+	if err := db1.RecordFailedDeploy(ctx, "svc-sup", "ref-sup", "ignored second reason", "req-ignored", tSup.Add(time.Minute)); err != nil {
+		t.Fatalf("RecordFailedDeploy(duplicate): %v", err)
+	}
+
+	got1, err := db1.ListFailedDeploys(ctx, "svc-sup")
+	if err != nil || len(got1) != 1 || got1[0].Reason != "operator hold reason" || got1[0].RequestID != "req-manual" || !got1[0].RecordedAt.Equal(tSup) {
+		t.Fatalf("db1 holds = (%+v, %v), want operator hold reason at %s", got1, err, tSup)
+	}
+
+	db2, err := store.OpenSQLite(ctx, filepath.Join(dir, "db2.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	if _, err := db2.Reconcile(ctx, nil, tSup.Add(2*time.Minute)); err != nil {
+		t.Fatalf("db2.Reconcile: %v", err)
+	}
+	got2, err := db2.ListFailedDeploys(ctx, "svc-sup")
+	if err != nil || len(got2) != 1 || got2[0].Reason != "operator hold reason" || got2[0].RequestID != "req-manual" || !got2[0].RecordedAt.Equal(tSup) {
+		t.Fatalf("db2 holds = (%+v, %v), want operator hold reason at %s", got2, err, tSup)
+	}
+}

@@ -686,8 +686,9 @@ func (s *Store) SetDeployRef(ctx context.Context, requestID, ref string, now tim
 }
 
 // RecordFailedDeploy records a rollback refusal hold for (targetKey, ref),
-// preserving any existing hold on the same pair and on all other refs.
-// When a WAL is attached, EventRecordHold is persisted before the DB insert.
+// preserving an existing non-terminal hold on the same pair and all other refs.
+// When a WAL is attached, EventRecordHold is persisted before the DB write, and
+// a new explicit hold supersedes an earlier terminal-latch hold.
 func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string, now time.Time) error {
 	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
 		return err
@@ -717,12 +718,15 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 		if err != nil {
 			return err
 		}
+		supersedeTerminal := false
 		if s.wal != nil {
-			if err := checkHoldMatchesWAL(s.wal.Events(), targetKey, ref, cur, exists); err != nil {
+			want, seen := wal.FoldHoldState(s.wal.Events(), targetKey, ref)
+			if err := checkHoldMatchesWALState(targetKey, ref, want, seen, cur, exists); err != nil {
 				return err
 			}
+			supersedeTerminal = exists && seen && want.Held && want.FromTerminal
 		}
-		if exists {
+		if exists && !supersedeTerminal {
 			return nil
 		}
 		if s.wal != nil {
@@ -737,12 +741,21 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 				return err
 			}
 		}
-		_, err = tx.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
-				VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`),
-			targetKey, ref, reason, requestID, nowStr,
-		)
+		if supersedeTerminal {
+			_, err = tx.ExecContext(
+				ctx,
+				s.rebind(`UPDATE failed_deploys SET reason = ?, request_id = ?, recorded_at = ?
+					WHERE target_key = ? AND ref = ?`),
+				reason, requestID, nowStr, targetKey, ref,
+			)
+		} else {
+			_, err = tx.ExecContext(
+				ctx,
+				s.rebind(`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
+					VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`),
+				targetKey, ref, reason, requestID, nowStr,
+			)
+		}
 		if err != nil {
 			return fmt.Errorf("record failed deploy: %w", err)
 		}
@@ -890,6 +903,10 @@ func (s *Store) getHoldTx(ctx context.Context, tx *sql.Tx, targetKey, ref string
 
 func checkHoldMatchesWAL(events []wal.Event, targetKey, ref string, cur wal.DBHold, exists bool) error {
 	want, seen := wal.FoldHoldState(events, targetKey, ref)
+	return checkHoldMatchesWALState(targetKey, ref, want, seen, cur, exists)
+}
+
+func checkHoldMatchesWALState(targetKey, ref string, want wal.HoldState, seen bool, cur wal.DBHold, exists bool) error {
 	if !seen {
 		return nil
 	}
