@@ -128,9 +128,9 @@ assert advance.count("persist-credentials: false") == 1 and "mode: advance" in a
 assert "      name: exactmerge-advance\n" in advance
 assert "permissions:\n  contents: read\n\n" in advance and advance.count("permissions:") == 1
 
-# GitHub does not redirect `uses:` after a repository rename. The gate workflows already use the new name, so the gate
-# works directly after the rename and can merge the change of the other names. Both names are one commit.
-revision = re.compile(r"mikomiel/(exactmerge|merge-guard)(?:/(?:actions|\.github/workflows)/[\w.-]+)?@(\S+)")
+assert "mikomiel/merge-guard" not in Path(".github/dependabot.yml").read_text()
+
+revision = re.compile(r"mikomiel/exactmerge(?:/(?:actions|\.github/workflows)/[\w.-]+)?@(\S+)")
 engine_head = Path(".policy-engine/.git/HEAD").read_text().strip()
 assert re.fullmatch(r"[0-9a-f]{40}", engine_head), engine_head
 for name in (
@@ -142,9 +142,10 @@ for name in (
     "exactmerge-advance.yml",
     "fork-scan.yml",
 ):
-    repository = "exactmerge" if name.startswith("exactmerge-") else "merge-guard"
-    found = set(revision.findall((workflows / name).read_text()))
-    assert found == {(repository, engine_head)}, (name, found, engine_head)
+    text = (workflows / name).read_text()
+    assert "mikomiel/merge-guard" not in text, name
+    found = set(revision.findall(text))
+    assert found == {engine_head}, (name, found, engine_head)
 
 head = "1" * 40
 bot = {"type": "Bot", "id": 351676210, "login": "ecomwizards-gandalf[bot]"}
