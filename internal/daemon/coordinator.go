@@ -630,10 +630,12 @@ func (c *Coordinator) ListFailedDeploys(ctx context.Context, targetKey string) (
 	return out, err
 }
 
-// RecordFailedDeploy records a rollback-refusal hold under storeMu.RLock -> mu,
+// RecordFailedDeploy records a rollback-refusal hold under walMu -> storeMu.RLock -> mu,
 // failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string) error {
 	var err error
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
 	c.withStore(func(s *store.Store) {
 		c.mu.Lock()
 		if c.needsReconcile || !c.healthy {
@@ -644,16 +646,22 @@ func (c *Coordinator) RecordFailedDeploy(ctx context.Context, targetKey, ref, re
 		c.mu.Unlock()
 		err = s.RecordFailedDeploy(ctx, targetKey, ref, trimReason(reason), requestID, c.now())
 	})
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
 	return err
 }
 
-// ClearFailedDeploy clears a rollback-refusal hold under storeMu.RLock -> mu,
+// ClearFailedDeploy clears a rollback-refusal hold under walMu -> storeMu.RLock -> mu,
 // failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (bool, error) {
 	var (
 		cleared bool
 		err     error
 	)
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
 	c.withStore(func(s *store.Store) {
 		c.mu.Lock()
 		if c.needsReconcile || !c.healthy {
@@ -664,6 +672,10 @@ func (c *Coordinator) ClearFailedDeploy(ctx context.Context, targetKey, ref stri
 		c.mu.Unlock()
 		cleared, err = s.ClearFailedDeploy(ctx, targetKey, ref)
 	})
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
 	return cleared, err
 }
 
