@@ -255,6 +255,9 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			return nil, fmt.Errorf("%w: got %d after %d", ErrSequenceMismatch, ev.Seq, prevSeq)
 		}
 		prevSeq = ev.Seq
+		if ev.Kind == EventRecordHold || ev.Kind == EventClearHold {
+			continue
+		}
 
 		req := byID[ev.RequestID]
 		if req == nil {
@@ -818,6 +821,152 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 
 	slices.SortFunc(actions, func(a, b ReconcileAction) int {
 		return cmp.Compare(a.RequestID, b.RequestID)
+	})
+	return actions, nil
+}
+
+// DBHold identifies an existing rollback-refusal hold row in the database.
+type DBHold struct {
+	TargetKey  string
+	Ref        string
+	Reason     string
+	RequestID  string
+	RecordedAt time.Time
+}
+
+// HoldState captures the latest WAL-folded rollback-refusal hold for one pair.
+type HoldState struct {
+	Held         bool
+	FromTerminal bool
+	Reason       string
+	RequestID    string
+	RecordedAt   time.Time
+}
+
+// HoldAction describes one deterministic reconciliation step for failed_deploys.
+type HoldAction struct {
+	TargetKey  string
+	DeployRef  string
+	Hold       bool
+	Reason     string
+	RequestID  string
+	RecordedAt time.Time
+}
+
+type holdKey struct {
+	target string
+	ref    string
+}
+
+// foldHolds replays rollback-refusal holds strictly in WAL event order:
+// EventTerminal (with LatchFailedDeploy) and EventRecordHold set a hold, a
+// later EventRecordHold supersedes an earlier terminal latch, and
+// EventClearHold removes it. No pre-upgrade hold migration exists because in
+// v0.1.0 and on main cmd/deploy-guard imports only internal/buildinfo and
+// internal/ cannot be imported externally, so no released binary has ever
+// written a WAL or database.
+func foldHolds(events []Event) map[holdKey]HoldState {
+	out := make(map[holdKey]HoldState)
+	for _, ev := range events {
+		switch ev.Kind {
+		case EventTerminal:
+			if !ev.LatchFailedDeploy || ev.TargetKey == "" || ev.DeployRef == "" {
+				continue
+			}
+			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
+			if cur := out[k]; !cur.Held {
+				reason := ev.Reason
+				if reason == "" {
+					reason = "deploy finished with state " + string(ev.State)
+				}
+				out[k] = HoldState{
+					Held:         true,
+					FromTerminal: true,
+					Reason:       reason,
+					RequestID:    ev.RequestID,
+					RecordedAt:   ev.Time.UTC(),
+				}
+			}
+		case EventRecordHold:
+			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
+			if cur := out[k]; !cur.Held || cur.FromTerminal {
+				out[k] = HoldState{
+					Held:       true,
+					Reason:     ev.Reason,
+					RequestID:  ev.RequestID,
+					RecordedAt: ev.Time.UTC(),
+				}
+			}
+		case EventClearHold:
+			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
+			out[k] = HoldState{}
+		}
+	}
+	return out
+}
+
+// FoldHoldState returns the latest WAL hold state for (targetKey, ref) and
+// whether any WAL event touched that pair.
+func FoldHoldState(events []Event, targetKey, ref string) (state HoldState, seen bool) {
+	h, ok := foldHolds(events)[holdKey{target: targetKey, ref: ref}]
+	return h, ok
+}
+
+// PlanHoldReconciliation compares WAL-folded rollback-refusal holds (from
+// EventTerminal with LatchFailedDeploy, EventRecordHold, and EventClearHold)
+// against current DB rows, repairing both presence and metadata divergence.
+// Pairs with no WAL events are left untouched.
+func PlanHoldReconciliation(events []Event, dbHolds []DBHold) ([]HoldAction, error) {
+	var prevSeq uint64
+	for _, ev := range events {
+		if err := validateEvent(ev, true); err != nil {
+			return nil, err
+		}
+		if ev.Seq <= prevSeq {
+			return nil, fmt.Errorf("%w: got %d after %d", ErrSequenceMismatch, ev.Seq, prevSeq)
+		}
+		prevSeq = ev.Seq
+	}
+	dbMap := make(map[holdKey]DBHold, len(dbHolds))
+	for _, h := range dbHolds {
+		if h.TargetKey == "" || !validOptionalText(h.TargetKey) || h.Ref == "" || !validOptionalText(h.Ref) {
+			return nil, fmt.Errorf("%w: invalid db hold (%q, %q)", ErrInvalidEvent, h.TargetKey, h.Ref)
+		}
+		dbMap[holdKey{target: h.TargetKey, ref: h.Ref}] = h
+	}
+
+	folded := foldHolds(events)
+	actions := make([]HoldAction, 0)
+	for k, want := range folded {
+		cur, have := dbMap[k]
+		if want.Held {
+			metaMismatch := !have ||
+				cur.Reason != want.Reason ||
+				cur.RequestID != want.RequestID ||
+				!cur.RecordedAt.UTC().Equal(want.RecordedAt.UTC())
+			if metaMismatch {
+				actions = append(actions, HoldAction{
+					TargetKey:  k.target,
+					DeployRef:  k.ref,
+					Hold:       true,
+					Reason:     want.Reason,
+					RequestID:  want.RequestID,
+					RecordedAt: want.RecordedAt,
+				})
+			}
+		} else if have {
+			actions = append(actions, HoldAction{
+				TargetKey: k.target,
+				DeployRef: k.ref,
+				Hold:      false,
+			})
+		}
+	}
+	slices.SortFunc(actions, func(a, b HoldAction) int {
+		if c := cmp.Compare(a.TargetKey, b.TargetKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.DeployRef, b.DeployRef)
 	})
 	return actions, nil
 }
