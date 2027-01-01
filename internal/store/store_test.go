@@ -743,3 +743,126 @@ func TestDeployRefMigrationAndAtomicLatch(t *testing.T) {
 		}
 	})
 }
+
+func TestCompleteRecordFailedDeployPreconditions(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 4, 6, 7, 8, 9, 0, time.UTC)
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "pre.wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	s, err := store.OpenSQLite(ctx, filepath.Join(dir, "pre.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	cases := []struct {
+		name  string
+		class contract.RequestClass
+		ref   string
+		state contract.RequestState
+	}{
+		{"check_class", contract.ClassCheck, "ref-1", contract.StateFailed},
+		{"deploy_empty_ref", contract.ClassDeploy, "", contract.StateFailed},
+		{"deploy_succeeded", contract.ClassDeploy, "ref-1", contract.StateSucceeded},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			enq, err := s.Enqueue(ctx, store.EnqueueInput{
+				CallerID: "p", IdempotencyKey: fmt.Sprintf("k-%d", i), Operation: "op", TargetKey: "svc-p",
+				DeployRef: tc.ref, Class: tc.class, Resources: []string{fmt.Sprintf("host:p-%d.example.test", i)}, Now: t0,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.ClaimNext(ctx, t0)
+			if err != nil || !c.Claimed || c.Request.ID != enq.Request.ID {
+				t.Fatalf("ClaimNext = (%+v, %v)", c, err)
+			}
+			if _, err := s.Complete(ctx, store.CompleteInput{
+				RequestID: enq.Request.ID, State: tc.state, Outcome: contract.OutcomeOK,
+				RecordFailedDeploy: true, Now: t0,
+			}); !errors.Is(err, store.ErrInvalidRequest) {
+				t.Fatalf("Complete err = %v, want ErrInvalidRequest", err)
+			}
+			if _, err := s.Complete(ctx, store.CompleteInput{
+				RequestID: enq.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: t0,
+			}); err != nil {
+				t.Fatalf("cleanup Complete: %v", err)
+			}
+		})
+	}
+}
+
+func TestSchemaMigrationPostgres(t *testing.T) {
+	dsn := os.Getenv("DEPLOY_GUARD_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("DEPLOY_GUARD_TEST_PG_DSN is not set")
+	}
+	ctx := context.Background()
+	t0 := time.Date(2026, 4, 7, 8, 9, 10, 0, time.UTC)
+	rawDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open(pgx): %v", err)
+	}
+	reset := func() {
+		_, _ = rawDB.ExecContext(ctx, "DROP TABLE IF EXISTS reservations, request_callers, failed_deploys, requests, schema_migrations")
+	}
+	reset()
+	t.Cleanup(func() {
+		reset()
+		_ = rawDB.Close()
+	})
+	for _, stmt := range []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE requests (
+			id TEXT PRIMARY KEY,
+			created_seq BIGINT NOT NULL UNIQUE,
+			caller_id TEXT NOT NULL,
+			idempotency_key TEXT NOT NULL,
+			class TEXT NOT NULL,
+			priority INTEGER NOT NULL,
+			operation TEXT NOT NULL,
+			target_key TEXT NOT NULL,
+			join_key TEXT NOT NULL DEFAULT '',
+			resources_json TEXT NOT NULL,
+			state TEXT NOT NULL,
+			outcome TEXT NOT NULL DEFAULT '',
+			not_before TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			superseded_by TEXT NOT NULL DEFAULT '',
+			unresolved_plans_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00.000000000Z')`,
+		`INSERT INTO requests (
+			id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
+			join_key, resources_json, state, outcome, not_before, reason, superseded_by,
+			unresolved_plans_json, created_at, updated_at
+		) VALUES ('req-pg-v1', 1, 'seed', 'k-pg-v1', 'deploy', 1, 'deploy', 'svc-pg-v1', '', '["host:pgv1.example.test"]',
+			'running', '', '', '', '', '[]', '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z')`,
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed pg v1 stmt: %v", err)
+		}
+	}
+
+	s, err := store.OpenPostgres(ctx, dsn, nil)
+	if err != nil {
+		t.Fatalf("OpenPostgres(migrate v1->v2): %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	got, err := s.SetDeployRef(ctx, "req-pg-v1", "ref-pg-migrated", t0)
+	if err != nil || got.DeployRef != "ref-pg-migrated" || got.CallerDeployRef != "" {
+		t.Fatalf("SetDeployRef after pg migration = (%+v, %v)", got, err)
+	}
+	reloaded, err := s.Get(ctx, "req-pg-v1")
+	if err != nil || reloaded.DeployRef != "ref-pg-migrated" || reloaded.CallerDeployRef != "" {
+		t.Fatalf("Get after pg migration = (%+v, %v)", reloaded, err)
+	}
+}

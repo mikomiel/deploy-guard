@@ -97,10 +97,19 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 	if err := requireNonEmptyTrimmed("caller_id", in.CallerID); err != nil {
 		return EnqueueResult{}, err
 	}
+	if err := validateOptionalText("caller_id", in.CallerID); err != nil {
+		return EnqueueResult{}, err
+	}
 	if err := requireNonEmptyTrimmed("idempotency_key", in.IdempotencyKey); err != nil {
 		return EnqueueResult{}, err
 	}
+	if err := validateOptionalText("idempotency_key", in.IdempotencyKey); err != nil {
+		return EnqueueResult{}, err
+	}
 	if err := requireNonEmptyTrimmed("operation", in.Operation); err != nil {
+		return EnqueueResult{}, err
+	}
+	if err := validateOptionalText("operation", in.Operation); err != nil {
 		return EnqueueResult{}, err
 	}
 	if err := requireNonEmptyTrimmed("target_key", in.TargetKey); err != nil {
@@ -109,8 +118,8 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 	if err := validateOptionalText("target_key", in.TargetKey); err != nil {
 		return EnqueueResult{}, err
 	}
-	if strings.TrimSpace(in.JoinKey) != in.JoinKey {
-		return EnqueueResult{}, fmt.Errorf("%w: join_key must not have surrounding whitespace", ErrInvalidRequest)
+	if err := validateOptionalText("join_key", in.JoinKey); err != nil {
+		return EnqueueResult{}, err
 	}
 	if err := validateOptionalText("deploy_ref", in.DeployRef); err != nil {
 		return EnqueueResult{}, err

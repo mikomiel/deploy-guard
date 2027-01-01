@@ -296,3 +296,102 @@ func FuzzParseRecord(f *testing.F) {
 		}
 	})
 }
+
+func TestRequestMetaRoundtripAndValidation(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "meta.wal")
+	log, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	meta := &wal.RequestMetadata{
+		CallerID:        "c-1",
+		IdempotencyKey:  "k-1",
+		Class:           contract.ClassDeploy,
+		Operation:       "deploy-app",
+		TargetKey:       "svc-alpha",
+		JoinKey:         "join-1",
+		CallerDeployRef: "ref-caller",
+		Callers: []wal.CallerRecord{
+			{CallerID: "c-1", IdempotencyKey: "k-1", Canceled: true},
+			{CallerID: "c-2", IdempotencyKey: "k-2"},
+		},
+	}
+	got, err := log.Append(ctx, wal.Event{Kind: wal.EventClaim, RequestID: "req-meta", RequestMeta: meta})
+	if err != nil {
+		t.Fatalf("Append valid RequestMeta: %v", err)
+	}
+	// Mutating caller input or returned event must not leak into log state.
+	meta.Callers[0].CallerID = "mutated"
+	got.RequestMeta.Callers[1].CallerID = "mutated-2"
+
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	evs := reopened.Events()
+	if len(evs) != 1 || evs[0].RequestMeta == nil {
+		t.Fatalf("reopened events = %+v", evs)
+	}
+	rm := evs[0].RequestMeta
+	if rm.CallerID != "c-1" || rm.Operation != "deploy-app" || rm.TargetKey != "svc-alpha" ||
+		rm.JoinKey != "join-1" || rm.CallerDeployRef != "ref-caller" ||
+		len(rm.Callers) != 2 || rm.Callers[0].CallerID != "c-1" || !rm.Callers[0].Canceled || rm.Callers[1].CallerID != "c-2" {
+		t.Fatalf("unexpected reopened RequestMeta: %+v", rm)
+	}
+
+	tooLong := strings.Repeat("x", 4097)
+	badCases := []struct {
+		name string
+		ev   wal.Event
+	}{
+		{
+			name: "on_start",
+			ev: wal.Event{Kind: wal.EventStart, RequestID: "req-bad", RequestMeta: &wal.RequestMetadata{
+				CallerID: "c", IdempotencyKey: "k", Class: contract.ClassDeploy, Operation: "op", TargetKey: "t",
+			}},
+		},
+		{
+			name: "missing_operation",
+			ev: wal.Event{Kind: wal.EventClaim, RequestID: "req-bad", RequestMeta: &wal.RequestMetadata{
+				CallerID: "c", IdempotencyKey: "k", Class: contract.ClassDeploy, TargetKey: "t",
+			}},
+		},
+		{
+			name: "invalid_class",
+			ev: wal.Event{Kind: wal.EventClaim, RequestID: "req-bad", RequestMeta: &wal.RequestMetadata{
+				CallerID: "c", IdempotencyKey: "k", Class: contract.RequestClass("nope"), Operation: "op", TargetKey: "t",
+			}},
+		},
+		{
+			name: "duplicate_caller",
+			ev: wal.Event{Kind: wal.EventClaim, RequestID: "req-bad", RequestMeta: &wal.RequestMetadata{
+				CallerID: "c", IdempotencyKey: "k", Class: contract.ClassDeploy, Operation: "op", TargetKey: "t",
+				Callers: []wal.CallerRecord{{CallerID: "c", IdempotencyKey: "k"}, {CallerID: "c", IdempotencyKey: "k"}},
+			}},
+		},
+		{
+			name: "control_char_caller",
+			ev: wal.Event{Kind: wal.EventClaim, RequestID: "req-bad", RequestMeta: &wal.RequestMetadata{
+				CallerID: "c\n1", IdempotencyKey: "k", Class: contract.ClassDeploy, Operation: "op", TargetKey: "t",
+			}},
+		},
+		{
+			name: "oversized_target",
+			ev: wal.Event{Kind: wal.EventClaim, RequestID: "req-bad", RequestMeta: &wal.RequestMetadata{
+				CallerID: "c", IdempotencyKey: "k", Class: contract.ClassDeploy, Operation: "op", TargetKey: tooLong,
+			}},
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := reopened.Append(ctx, tc.ev); !errors.Is(err, wal.ErrInvalidEvent) {
+				t.Fatalf("Append(%s) err = %v, want ErrInvalidEvent", tc.name, err)
+			}
+		})
+	}
+}
