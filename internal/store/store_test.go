@@ -8,12 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/store"
+	"github.com/mikomiel/deploy-guard/internal/wal"
 )
 
 func TestStoreSQLite(t *testing.T) {
@@ -385,4 +387,359 @@ func runStoreSuite(t *testing.T, open func(*testing.T) *store.Store, testReopen 
 		}
 		seen[ids[i]] = true
 	}
+}
+
+func TestListActive(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	dir := t.TempDir()
+
+	w, err := wal.Open(filepath.Join(dir, "active.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			t.Errorf("wal.Close: %v", err)
+		}
+	})
+	s, err := store.OpenSQLite(ctx, filepath.Join(dir, "active.sqlite"), w)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("store.Close: %v", err)
+		}
+	})
+
+	empty, err := s.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive(empty): %v", err)
+	}
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty active slice, got %#v", empty)
+	}
+
+	enqueue := func(key string, class contract.RequestClass, needsApproval bool, notBefore time.Time) store.Request {
+		t.Helper()
+		res, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID:       "active-test",
+			IdempotencyKey: key,
+			Operation:      "op",
+			TargetKey:      key,
+			Class:          class,
+			Resources:      []string{"res:" + key},
+			NeedsApproval:  needsApproval,
+			NotBefore:      notBefore,
+			Now:            t0,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue(%s): %v", key, err)
+		}
+		return res.Request
+	}
+
+	// Non-active rows: waiting_approval, expired, refused, queued, canceled, superseded.
+	waitReq := enqueue("wait", contract.ClassOperator, true, time.Time{})
+	expReq := enqueue("exp", contract.ClassCheck, true, time.Time{})
+	refReq := enqueue("ref", contract.ClassCheck, true, time.Time{})
+	_ = enqueue("queued", contract.ClassOperator, false, t0.Add(time.Hour))
+	canReq := enqueue("can", contract.ClassCheck, false, t0.Add(time.Hour))
+	supReq := enqueue("sup", contract.ClassCheck, false, t0.Add(time.Hour))
+
+	// Lower priority earlier created_seq must still sort before higher priority later created_seq.
+	checkReq := enqueue("check-active", contract.ClassCheck, false, time.Time{})
+	opReq := enqueue("op-active", contract.ClassOperator, false, time.Time{})
+	doneReq := enqueue("done", contract.ClassDeploy, false, time.Time{})
+	failReq := enqueue("fail", contract.ClassConverge, false, time.Time{})
+
+	if _, err := s.Expire(ctx, expReq.ID, "window elapsed", t0); err != nil {
+		t.Fatalf("Expire: %v", err)
+	}
+	if _, err := s.Refuse(ctx, refReq.ID, "policy", t0); err != nil {
+		t.Fatalf("Refuse: %v", err)
+	}
+	if _, err := s.CancelCaller(ctx, canReq.ID, "active-test", "can", t0); err != nil {
+		t.Fatalf("CancelCaller: %v", err)
+	}
+	if _, err := s.Supersede(ctx, supReq.ID, opReq.ID, "newer", t0); err != nil {
+		t.Fatalf("Supersede: %v", err)
+	}
+
+	for range 4 {
+		c, err := s.ClaimNext(ctx, t0)
+		if err != nil || !c.Claimed {
+			t.Fatalf("ClaimNext: claimed=%t err=%v", c.Claimed, err)
+		}
+	}
+	if _, err := s.MarkUncertain(ctx, opReq.ID, "lost handle", t0); err != nil {
+		t.Fatalf("MarkUncertain: %v", err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: doneReq.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: t0,
+	}); err != nil {
+		t.Fatalf("Complete(done): %v", err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: failReq.ID, State: contract.StateFailed, Outcome: contract.OutcomeOK, Reason: "boom", Now: t0,
+	}); err != nil {
+		t.Fatalf("Complete(fail): %v", err)
+	}
+	// Keep waitReq explicitly referenced as waiting_approval.
+	if gotWait, err := s.Get(ctx, waitReq.ID); err != nil || gotWait.State != contract.StateWaitingApproval {
+		t.Fatalf("waitReq = (%+v, %v)", gotWait, err)
+	}
+
+	active, err := s.ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	gotIDs := make([]string, len(active))
+	for i, r := range active {
+		gotIDs[i] = r.ID
+	}
+	wantIDs := []string{checkReq.ID, opReq.ID}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("ListActive ids = %v, want %v", gotIDs, wantIDs)
+	}
+	if active[0].State != contract.StateRunning || active[1].State != contract.StateUncertain {
+		t.Fatalf("ListActive states = (%s, %s), want (running, uncertain)", active[0].State, active[1].State)
+	}
+}
+
+func TestDeployRefMigrationAndAtomicLatch(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+
+	t.Run("enqueue_set_deploy_ref_replay_and_atomic_complete", func(t *testing.T) {
+		dir := t.TempDir()
+		w, err := wal.Open(filepath.Join(dir, "ref.wal"))
+		if err != nil {
+			t.Fatalf("wal.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+		s, err := store.OpenSQLite(ctx, filepath.Join(dir, "ref.sqlite"), w)
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		// Distinct deploy_refs do not join; caller_deploy_ref mismatch triggers conflict.
+		enqA, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c1", IdempotencyKey: "k-a", Operation: "deploy", TargetKey: "svc-ref",
+			JoinKey: "join-ref", DeployRef: "ref-a", Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: t0,
+		})
+		if err != nil || enqA.Request.CallerDeployRef != "ref-a" || enqA.Request.DeployRef != "ref-a" {
+			t.Fatalf("Enqueue(A) = (%+v, %v)", enqA, err)
+		}
+		enqB, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c2", IdempotencyKey: "k-b", Operation: "deploy", TargetKey: "svc-ref",
+			JoinKey: "join-ref", DeployRef: "ref-b", Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: t0,
+		})
+		if err != nil || enqB.Joined || enqB.Request.ID == enqA.Request.ID {
+			t.Fatalf("Enqueue(B) should not join A: (%+v, %v)", enqB, err)
+		}
+		if _, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c1", IdempotencyKey: "k-a", Operation: "deploy", TargetKey: "svc-ref",
+			JoinKey: "join-ref", DeployRef: "ref-other", Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: t0,
+		}); !errors.Is(err, store.ErrIdempotencyConflict) {
+			t.Fatalf("expected ErrIdempotencyConflict on deploy_ref mismatch, got %v", err)
+		}
+		// Dropping a caller-supplied ref on replay must still conflict.
+		if _, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c1", IdempotencyKey: "k-a", Operation: "deploy", TargetKey: "svc-ref",
+			JoinKey: "join-ref", DeployRef: "", Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: t0,
+		}); !errors.Is(err, store.ErrIdempotencyConflict) {
+			t.Fatalf("expected ErrIdempotencyConflict when dropping caller deploy_ref, got %v", err)
+		}
+
+		// SetDeployRef rejects non-running requests.
+		enqUnset, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c3", IdempotencyKey: "k-unset", Operation: "deploy", TargetKey: "svc-ref",
+			Class: contract.ClassDeploy, Resources: []string{"host:c.example.test"}, Now: t0,
+		})
+		if err != nil || enqUnset.Request.CallerDeployRef != "" || enqUnset.Request.DeployRef != "" {
+			t.Fatalf("Enqueue(unset) = (%+v, %v)", enqUnset, err)
+		}
+		if _, err := s.SetDeployRef(ctx, enqUnset.Request.ID, "ref-c", t0); !errors.Is(err, contract.ErrInvalidTransition) {
+			t.Fatalf("SetDeployRef(queued) err = %v, want ErrInvalidTransition", err)
+		}
+
+		// Claim enqA (ref-a) and complete with RecordFailedDeploy=false -> no latch.
+		cA, err := s.ClaimNext(ctx, t0)
+		if err != nil || !cA.Claimed || cA.Request.ID != enqA.Request.ID {
+			t.Fatalf("ClaimNext(A) = (%+v, %v)", cA, err)
+		}
+		if _, err := s.Complete(ctx, store.CompleteInput{
+			RequestID: enqA.Request.ID, State: contract.StateFailed, Outcome: contract.OutcomeInvalidRequest,
+			Reason: "pre-launch", RecordFailedDeploy: false, Now: t0,
+		}); err != nil {
+			t.Fatalf("Complete(A): %v", err)
+		}
+		if held, err := s.IsFailedDeployHeld(ctx, "svc-ref", "ref-a"); err != nil || held {
+			t.Fatalf("ref-a held = (%t, %v), want (false, nil)", held, err)
+		}
+
+		// Claim enqB (ref-b) and complete with RecordFailedDeploy=true -> atomic latch + WAL flag.
+		cB, err := s.ClaimNext(ctx, t0)
+		if err != nil || !cB.Claimed || cB.Request.ID != enqB.Request.ID {
+			t.Fatalf("ClaimNext(B) = (%+v, %v)", cB, err)
+		}
+		if _, err := s.Complete(ctx, store.CompleteInput{
+			RequestID: enqB.Request.ID, State: contract.StateFailed, Outcome: contract.OutcomeOK,
+			Reason: "apply failed", RecordFailedDeploy: true, Now: t0,
+		}); err != nil {
+			t.Fatalf("Complete(B): %v", err)
+		}
+		if held, err := s.IsFailedDeployHeld(ctx, "svc-ref", "ref-b"); err != nil || !held {
+			t.Fatalf("ref-b held = (%t, %v), want (true, nil)", held, err)
+		}
+		var sawLatch bool
+		for _, ev := range w.Events() {
+			if ev.RequestID == enqB.Request.ID && ev.Kind == wal.EventTerminal {
+				sawLatch = ev.LatchFailedDeploy && ev.TargetKey == "svc-ref" && ev.DeployRef == "ref-b"
+			}
+		}
+		if !sawLatch {
+			t.Fatalf("expected WAL terminal event with latch_failed_deploy for %s", enqB.Request.ID)
+		}
+
+		// Claim enqUnset: SetDeployRef is idempotent, rejects mismatch, and does NOT break replay.
+		cU, err := s.ClaimNext(ctx, t0)
+		if err != nil || !cU.Claimed || cU.Request.ID != enqUnset.Request.ID {
+			t.Fatalf("ClaimNext(unset) = (%+v, %v)", cU, err)
+		}
+		u1, err := s.SetDeployRef(ctx, enqUnset.Request.ID, "ref-c", t0)
+		if err != nil || u1.DeployRef != "ref-c" || u1.CallerDeployRef != "" {
+			t.Fatalf("SetDeployRef(ref-c) = (%+v, %v)", u1, err)
+		}
+		if u2, err := s.SetDeployRef(ctx, enqUnset.Request.ID, "ref-c", t0); err != nil || u2.DeployRef != "ref-c" {
+			t.Fatalf("SetDeployRef(idempotent) = (%+v, %v)", u2, err)
+		}
+		if _, err := s.SetDeployRef(ctx, enqUnset.Request.ID, "ref-other", t0); !errors.Is(err, store.ErrInvalidRequest) {
+			t.Fatalf("SetDeployRef(mismatch) err = %v, want ErrInvalidRequest", err)
+		}
+		// Replay after SetDeployRef with original DeployRef == "" succeeds and preserves server DeployRef.
+		replayRun, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c3", IdempotencyKey: "k-unset", Operation: "deploy", TargetKey: "svc-ref",
+			Class: contract.ClassDeploy, Resources: []string{"host:c.example.test"}, Now: t0,
+		})
+		if err != nil || !replayRun.Reused || replayRun.Request.ID != enqUnset.Request.ID || replayRun.Request.DeployRef != "ref-c" || replayRun.Request.CallerDeployRef != "" {
+			t.Fatalf("replay after SetDeployRef = (%+v, %v)", replayRun, err)
+		}
+		if _, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c3", IdempotencyKey: "k-unset", Operation: "deploy", TargetKey: "svc-ref",
+			DeployRef: "ref-other", Class: contract.ClassDeploy, Resources: []string{"host:c.example.test"}, Now: t0,
+		}); !errors.Is(err, store.ErrIdempotencyConflict) {
+			t.Fatalf("replay with non-empty ref after unset enqueue err = %v, want ErrIdempotencyConflict", err)
+		}
+		if _, err := s.Complete(ctx, store.CompleteInput{
+			RequestID: enqUnset.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: t0,
+		}); err != nil {
+			t.Fatalf("Complete(unset): %v", err)
+		}
+		replayDone, err := s.Enqueue(ctx, store.EnqueueInput{
+			CallerID: "c3", IdempotencyKey: "k-unset", Operation: "deploy", TargetKey: "svc-ref",
+			Class: contract.ClassDeploy, Resources: []string{"host:c.example.test"}, Now: t0,
+		})
+		if err != nil || !replayDone.Reused || replayDone.Request.ID != enqUnset.Request.ID || replayDone.Request.DeployRef != "ref-c" {
+			t.Fatalf("replay after Complete = (%+v, %v)", replayDone, err)
+		}
+	})
+
+	t.Run("validation_parity_control_chars_and_length", func(t *testing.T) {
+		dir := t.TempDir()
+		s, err := store.OpenSQLite(ctx, filepath.Join(dir, "val.sqlite"), nil)
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		tooLong := strings.Repeat("a", 4097)
+		for _, tc := range []struct {
+			name string
+			in   store.EnqueueInput
+		}{
+			{"target_control_char", store.EnqueueInput{CallerID: "v", IdempotencyKey: "k1", Operation: "op", TargetKey: "svc\n1", Class: contract.ClassDeploy, Resources: []string{"host:v"}}},
+			{"target_too_long", store.EnqueueInput{CallerID: "v", IdempotencyKey: "k2", Operation: "op", TargetKey: tooLong, Class: contract.ClassDeploy, Resources: []string{"host:v"}}},
+			{"deploy_ref_too_long", store.EnqueueInput{CallerID: "v", IdempotencyKey: "k3", Operation: "op", TargetKey: "svc", DeployRef: tooLong, Class: contract.ClassDeploy, Resources: []string{"host:v"}}},
+			{"deploy_ref_control_char", store.EnqueueInput{CallerID: "v", IdempotencyKey: "k4", Operation: "op", TargetKey: "svc", DeployRef: "ref\t1", Class: contract.ClassDeploy, Resources: []string{"host:v"}}},
+		} {
+			if _, err := s.Enqueue(ctx, tc.in); !errors.Is(err, store.ErrInvalidRequest) {
+				t.Fatalf("%s: Enqueue err = %v, want ErrInvalidRequest", tc.name, err)
+			}
+		}
+		if _, err := s.SetDeployRef(ctx, "req-any", tooLong, t0); !errors.Is(err, store.ErrInvalidRequest) {
+			t.Fatalf("SetDeployRef(tooLong) err = %v, want ErrInvalidRequest", err)
+		}
+		if err := s.RecordFailedDeploy(ctx, "svc\n1", "ref-1", "boom", "", t0); !errors.Is(err, store.ErrInvalidRequest) {
+			t.Fatalf("RecordFailedDeploy(target ctrl) err = %v, want ErrInvalidRequest", err)
+		}
+		if err := s.RecordFailedDeploy(ctx, "svc", tooLong, "boom", "", t0); !errors.Is(err, store.ErrInvalidRequest) {
+			t.Fatalf("RecordFailedDeploy(ref tooLong) err = %v, want ErrInvalidRequest", err)
+		}
+	})
+
+	t.Run("sqlite_schema_v1_to_v2_migration", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "v1.sqlite")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		for _, stmt := range []string{
+			`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`,
+			`CREATE TABLE requests (
+				id TEXT PRIMARY KEY,
+				created_seq BIGINT NOT NULL UNIQUE,
+				caller_id TEXT NOT NULL,
+				idempotency_key TEXT NOT NULL,
+				class TEXT NOT NULL,
+				priority INTEGER NOT NULL,
+				operation TEXT NOT NULL,
+				target_key TEXT NOT NULL,
+				join_key TEXT NOT NULL DEFAULT '',
+				resources_json TEXT NOT NULL,
+				state TEXT NOT NULL,
+				outcome TEXT NOT NULL DEFAULT '',
+				not_before TEXT NOT NULL DEFAULT '',
+				reason TEXT NOT NULL DEFAULT '',
+				superseded_by TEXT NOT NULL DEFAULT '',
+				unresolved_plans_json TEXT NOT NULL DEFAULT '[]',
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00.000000000Z')`,
+			`INSERT INTO requests (
+				id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
+				join_key, resources_json, state, outcome, not_before, reason, superseded_by,
+				unresolved_plans_json, created_at, updated_at
+			) VALUES ('req-v1', 1, 'seed', 'k-v1', 'deploy', 1, 'deploy', 'svc-v1', '', '["host:v1.example.test"]',
+				'running', '', '', '', '', '[]', '2026-01-01T00:00:00.000000000Z', '2026-01-01T00:00:00.000000000Z')`,
+		} {
+			if _, err := rawDB.ExecContext(ctx, stmt); err != nil {
+				_ = rawDB.Close()
+				t.Fatalf("seed v1 stmt: %v", err)
+			}
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close raw v1 db: %v", err)
+		}
+
+		s, err := store.OpenSQLite(ctx, dbPath, nil)
+		if err != nil {
+			t.Fatalf("OpenSQLite(migrate v1->v2): %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		got, err := s.SetDeployRef(ctx, "req-v1", "ref-migrated", t0)
+		if err != nil || got.DeployRef != "ref-migrated" || got.CallerDeployRef != "" {
+			t.Fatalf("SetDeployRef after migration = (%+v, %v)", got, err)
+		}
+		reloaded, err := s.Get(ctx, "req-v1")
+		if err != nil || reloaded.DeployRef != "ref-migrated" || reloaded.CallerDeployRef != "" {
+			t.Fatalf("Get after migration = (%+v, %v)", reloaded, err)
+		}
+	})
 }

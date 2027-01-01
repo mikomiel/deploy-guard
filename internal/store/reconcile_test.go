@@ -377,4 +377,81 @@ func runReconcileSuite(t *testing.T, newH func(*testing.T, bool) recH) {
 			h.Fatalf("got (%v, %v), want (nil, ErrInvalidTransition)", acts, err)
 		}
 	})
+
+	t.Run("deploy_ref_and_failed_deploy_latch", func(t *testing.T) {
+		h := newH(t, true)
+		// Claim DB-aligned rows before injecting WAL-ahead events.
+		idLag := h.q("lag", tcDep, "host:lag")
+		h.claim()
+		idLatch := h.q("latch", tcDep, "host:latch")
+		h.claim()
+
+		// 1. Existing running row missing deploy_ref restored from EventStart.
+		h.append(wal.Event{Kind: wal.EventStart, RequestID: idLag, TargetKey: "t-lag", DeployRef: "ref-lag"})
+
+		// 2. Missing row with EventStart carrying TargetKey/DeployRef synthesized with deploy_ref.
+		const idMissRun = "req-miss-ref"
+		h.evC(idMissRun)
+		h.ev(wal.EventReserve, idMissRun, "", "", "host:miss-ref")
+		h.append(wal.Event{Kind: wal.EventStart, RequestID: idMissRun, TargetKey: "svc-miss", DeployRef: "ref-miss"})
+
+		// 3. Existing row with WAL EventTerminal + LatchFailedDeploy creates failed_deploys atomically.
+		h.append(wal.Event{Kind: wal.EventStart, RequestID: idLatch, TargetKey: "t-latch", DeployRef: "ref-latch"})
+		h.append(wal.Event{
+			Kind: wal.EventTerminal, RequestID: idLatch, State: tcSFl, Outcome: tcOK,
+			TargetKey: "t-latch", DeployRef: "ref-latch", LatchFailedDeploy: true, Reason: "failed apply",
+		})
+
+		// 4. Synthesized missing row with WAL EventTerminal + LatchFailedDeploy latches too.
+		const idSynthLatch = "req-synth-latch"
+		h.evC(idSynthLatch)
+		h.ev(wal.EventReserve, idSynthLatch, "", "", "host:synth-latch")
+		h.append(wal.Event{Kind: wal.EventStart, RequestID: idSynthLatch, TargetKey: "svc-synth", DeployRef: "ref-synth"})
+		h.append(wal.Event{
+			Kind: wal.EventTerminal, RequestID: idSynthLatch, State: contract.StatePartial, Outcome: tcOK,
+			TargetKey: "svc-synth", DeployRef: "ref-synth", LatchFailedDeploy: true, UnresolvedPlans: []string{"plan-1"},
+		})
+
+		live := map[string]bool{idLag: true, idMissRun: true}
+		acts, err := h.s.Reconcile(tcCtx, live, tcT0)
+		if err != nil {
+			h.Fatalf("Reconcile: %v", err)
+		}
+		am := h.actMap(acts)
+		if am[idLag] != wal.ActionReattachRunning || am[idMissRun] != wal.ActionReattachRunning ||
+			am[idLatch] != wal.ActionAdoptTerminal || am[idSynthLatch] != wal.ActionAdoptTerminal {
+			h.Fatalf("unexpected actions: %+v", am)
+		}
+
+		for id, want := range map[string]struct {
+			target, ref string
+			class       contract.RequestClass
+			state       contract.RequestState
+		}{
+			idLag:        {"t-lag", "ref-lag", contract.ClassDeploy, contract.StateRunning},
+			idMissRun:    {"svc-miss", "ref-miss", contract.ClassDeploy, contract.StateRunning},
+			idLatch:      {"t-latch", "ref-latch", contract.ClassDeploy, tcSFl},
+			idSynthLatch: {"svc-synth", "ref-synth", contract.ClassDeploy, contract.StatePartial},
+		} {
+			got, err := h.s.Get(tcCtx, id)
+			if err != nil {
+				h.Fatalf("Get(%s): %v", id, err)
+			}
+			if got.TargetKey != want.target || got.DeployRef != want.ref || got.Class != want.class || got.State != want.state {
+				h.Fatalf("row %s = (%s,%s,%s,%s), want (%s,%s,%s,%s)",
+					id, got.TargetKey, got.DeployRef, got.Class, got.State, want.target, want.ref, want.class, want.state)
+			}
+		}
+
+		for _, pair := range [][2]string{{"t-latch", "ref-latch"}, {"svc-synth", "ref-synth"}} {
+			if held, err := h.s.IsFailedDeployHeld(tcCtx, pair[0], pair[1]); err != nil || !held {
+				h.Fatalf("expected hold for %v, got (%t, %v)", pair, held, err)
+			}
+		}
+
+		again, err := h.s.Reconcile(tcCtx, live, tcT0)
+		if err != nil || again == nil || len(again) != 0 {
+			h.Fatalf("second Reconcile = (%#v, %v), want empty non-nil", again, err)
+		}
+	})
 }
