@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -153,6 +154,30 @@ func TestTokenSourceLiveReload(t *testing.T) {
 	if err := ts.Reload(); !errors.Is(err, secrets.ErrEmptySecret) {
 		t.Fatalf("Reload(empty) err = %v, want ErrEmptySecret", err)
 	}
+	// Replace inode with identical byte length (and preserve mtime) to verify SameFile check.
+	sameSizeA := filepath.Join(dir, "tok-same-a")
+	sameSizeB := filepath.Join(dir, "tok-same-b")
+	tsTime := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	writeFile(t, sameSizeA, []byte("tok-aaaa\n"))
+	if err := os.Chtimes(sameSizeA, tsTime, tsTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(sameSizeA, tokFile); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ts.Token(ctx); err != nil || got != "tok-aaaa" {
+		t.Fatalf("Token sameSizeA = (%q, %v)", got, err)
+	}
+	writeFile(t, sameSizeB, []byte("tok-bbbb\n"))
+	if err := os.Chtimes(sameSizeB, tsTime, tsTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(sameSizeB, tokFile); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ts.Token(ctx); err != nil || got != "tok-bbbb" {
+		t.Fatalf("Token sameSizeB (inode swap, identical size+mtime) = (%q, %v), want tok-bbbb", got, err)
+	}
 	static := secrets.NewStaticTokenSource("static-tok\r\n")
 	if got, err := static.Token(ctx); err != nil || got != "static-tok" {
 		t.Fatalf("static Token = (%q, %v)", got, err)
@@ -263,4 +288,34 @@ func TestTLSReloaderAndProxyNilTransport(t *testing.T) {
 		t.Fatalf("rotated peer CN = %q, want client-2", string(buf[:n2]))
 	}
 	_ = tls.VersionTLS13
+
+	// Stalled TLS handshake must honor TLSHandshakeTimeout even without http.Client.Timeout.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr == nil {
+			accepted <- conn
+		}
+	}()
+	stallTr := cliRel.NewMTLSTransport("localhost", &http.Transport{TLSHandshakeTimeout: 100 * time.Millisecond})
+	stallCli := &http.Client{Transport: stallTr}
+	start := time.Now()
+	_, stallErr := stallCli.Get("https://" + ln.Addr().String())
+	elapsed := time.Since(start)
+	select {
+	case conn := <-accepted:
+		_ = conn.Close()
+	default:
+	}
+	if stallErr == nil || !errors.Is(stallErr, context.DeadlineExceeded) {
+		t.Fatalf("stalled TLS handshake err = %v, want DeadlineExceeded", stallErr)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled TLS handshake took %s, expected prompt timeout", elapsed)
+	}
 }

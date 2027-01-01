@@ -827,8 +827,19 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 
 // DBHold identifies an existing rollback-refusal hold row in the database.
 type DBHold struct {
-	TargetKey string
-	Ref       string
+	TargetKey  string
+	Ref        string
+	Reason     string
+	RequestID  string
+	RecordedAt time.Time
+}
+
+// HoldState captures the latest WAL-folded rollback-refusal hold for one pair.
+type HoldState struct {
+	Held       bool
+	Reason     string
+	RequestID  string
+	RecordedAt time.Time
 }
 
 // HoldAction describes one deterministic reconciliation step for failed_deploys.
@@ -846,15 +857,8 @@ type holdKey struct {
 	ref    string
 }
 
-type foldedHold struct {
-	held       bool
-	reason     string
-	requestID  string
-	recordedAt time.Time
-}
-
-func foldHolds(events []Event) map[holdKey]foldedHold {
-	out := make(map[holdKey]foldedHold)
+func foldHolds(events []Event) map[holdKey]HoldState {
+	out := make(map[holdKey]HoldState)
 	for _, ev := range events {
 		switch ev.Kind {
 		case EventTerminal:
@@ -862,31 +866,31 @@ func foldHolds(events []Event) map[holdKey]foldedHold {
 				continue
 			}
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
-			if cur := out[k]; !cur.held {
+			if cur := out[k]; !cur.Held {
 				reason := ev.Reason
 				if reason == "" {
 					reason = "deploy finished with state " + string(ev.State)
 				}
-				out[k] = foldedHold{
-					held:       true,
-					reason:     reason,
-					requestID:  ev.RequestID,
-					recordedAt: ev.Time.UTC(),
+				out[k] = HoldState{
+					Held:       true,
+					Reason:     reason,
+					RequestID:  ev.RequestID,
+					RecordedAt: ev.Time.UTC(),
 				}
 			}
 		case EventRecordHold:
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
-			if cur := out[k]; !cur.held {
-				out[k] = foldedHold{
-					held:       true,
-					reason:     ev.Reason,
-					requestID:  ev.RequestID,
-					recordedAt: ev.Time.UTC(),
+			if cur := out[k]; !cur.Held {
+				out[k] = HoldState{
+					Held:       true,
+					Reason:     ev.Reason,
+					RequestID:  ev.RequestID,
+					RecordedAt: ev.Time.UTC(),
 				}
 			}
 		case EventClearHold:
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
-			out[k] = foldedHold{held: false}
+			out[k] = HoldState{Held: false}
 		}
 	}
 	return out
@@ -894,14 +898,15 @@ func foldHolds(events []Event) map[holdKey]foldedHold {
 
 // FoldHoldState returns the latest WAL hold state for (targetKey, ref) and
 // whether any WAL event touched that pair.
-func FoldHoldState(events []Event, targetKey, ref string) (held, seen bool) {
+func FoldHoldState(events []Event, targetKey, ref string) (state HoldState, seen bool) {
 	h, ok := foldHolds(events)[holdKey{target: targetKey, ref: ref}]
-	return h.held, ok
+	return h, ok
 }
 
 // PlanHoldReconciliation compares WAL-folded rollback-refusal holds (from
 // EventTerminal with LatchFailedDeploy, EventRecordHold, and EventClearHold)
-// against current DB rows. Pairs with no WAL events are left untouched.
+// against current DB rows, repairing both presence and metadata divergence.
+// Pairs with no WAL events are left untouched.
 func PlanHoldReconciliation(events []Event, dbHolds []DBHold) ([]HoldAction, error) {
 	var prevSeq uint64
 	for _, ev := range events {
@@ -913,28 +918,34 @@ func PlanHoldReconciliation(events []Event, dbHolds []DBHold) ([]HoldAction, err
 		}
 		prevSeq = ev.Seq
 	}
-	dbSet := make(map[holdKey]bool, len(dbHolds))
+	dbMap := make(map[holdKey]DBHold, len(dbHolds))
 	for _, h := range dbHolds {
 		if h.TargetKey == "" || !validOptionalText(h.TargetKey) || h.Ref == "" || !validOptionalText(h.Ref) {
 			return nil, fmt.Errorf("%w: invalid db hold (%q, %q)", ErrInvalidEvent, h.TargetKey, h.Ref)
 		}
-		dbSet[holdKey{target: h.TargetKey, ref: h.Ref}] = true
+		dbMap[holdKey{target: h.TargetKey, ref: h.Ref}] = h
 	}
 
 	folded := foldHolds(events)
 	actions := make([]HoldAction, 0)
 	for k, want := range folded {
-		have := dbSet[k]
-		if want.held && !have {
-			actions = append(actions, HoldAction{
-				TargetKey:  k.target,
-				DeployRef:  k.ref,
-				Hold:       true,
-				Reason:     want.reason,
-				RequestID:  want.requestID,
-				RecordedAt: want.recordedAt,
-			})
-		} else if !want.held && have {
+		cur, have := dbMap[k]
+		if want.Held {
+			metaMismatch := !have ||
+				cur.Reason != want.Reason ||
+				cur.RequestID != want.RequestID ||
+				!cur.RecordedAt.UTC().Equal(want.RecordedAt.UTC())
+			if metaMismatch {
+				actions = append(actions, HoldAction{
+					TargetKey:  k.target,
+					DeployRef:  k.ref,
+					Hold:       true,
+					Reason:     want.Reason,
+					RequestID:  want.RequestID,
+					RecordedAt: want.RecordedAt,
+				})
+			}
+		} else if have {
 			actions = append(actions, HoldAction{
 				TargetKey: k.target,
 				DeployRef: k.ref,

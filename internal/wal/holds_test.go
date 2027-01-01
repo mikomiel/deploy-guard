@@ -66,27 +66,29 @@ func TestHoldEventsValidationAndReconciliation(t *testing.T) {
 		t.Fatalf("PlanReconciliation should accept hold events: %v", err)
 	}
 
-	if held, seen := wal.FoldHoldState(events, "svc-a", "ref-1"); !seen || held {
-		t.Fatalf("FoldHoldState(svc-a, ref-1) = (%t, %t), want (false, true)", held, seen)
+	if hs, seen := wal.FoldHoldState(events, "svc-a", "ref-1"); !seen || hs.Held {
+		t.Fatalf("FoldHoldState(svc-a, ref-1) = (%+v, %t), want (held=false, seen=true)", hs, seen)
 	}
-	if held, seen := wal.FoldHoldState(events, "svc-b", "ref-2"); !seen || !held {
-		t.Fatalf("FoldHoldState(svc-b, ref-2) = (%t, %t), want (true, true)", held, seen)
+	if hs, seen := wal.FoldHoldState(events, "svc-b", "ref-2"); !seen || !hs.Held {
+		t.Fatalf("FoldHoldState(svc-b, ref-2) = (%+v, %t), want (held=true, seen=true)", hs, seen)
 	}
 
+	// Metadata mismatch on an existing hold emits a repair HoldAction.
 	actions, err := wal.PlanHoldReconciliation(events, []wal.DBHold{
-		{TargetKey: "svc-a", Ref: "ref-1"},
-		{TargetKey: "legacy", Ref: "ref-old"},
+		{TargetKey: "svc-a", Ref: "ref-1", Reason: "old", RecordedAt: t0},
+		{TargetKey: "svc-b", Ref: "ref-2", Reason: "stale reason", RequestID: "old-req", RecordedAt: t0},
+		{TargetKey: "legacy", Ref: "ref-old", Reason: "legacy", RecordedAt: t0},
 	})
 	if err != nil {
 		t.Fatalf("PlanHoldReconciliation: %v", err)
 	}
 	if len(actions) != 2 {
-		t.Fatalf("actions = %+v, want 2 (clear svc-a/ref-1, insert svc-b/ref-2)", actions)
+		t.Fatalf("actions = %+v, want 2 (clear svc-a/ref-1, repair svc-b/ref-2)", actions)
 	}
 	if actions[0].TargetKey != "svc-a" || actions[0].DeployRef != "ref-1" || actions[0].Hold {
 		t.Fatalf("actions[0] = %+v, want clear svc-a/ref-1", actions[0])
 	}
-	if actions[1].TargetKey != "svc-b" || actions[1].DeployRef != "ref-2" || !actions[1].Hold || actions[1].Reason != "manual rollback" {
-		t.Fatalf("actions[1] = %+v, want record svc-b/ref-2 manual rollback", actions[1])
+	if actions[1].TargetKey != "svc-b" || actions[1].DeployRef != "ref-2" || !actions[1].Hold || actions[1].Reason != "manual rollback" || actions[1].RequestID != "" || !actions[1].RecordedAt.Equal(t0.Add(2*time.Second)) {
+		t.Fatalf("actions[1] = %+v, want repair svc-b/ref-2 manual rollback at %s", actions[1], t0.Add(2*time.Second))
 	}
 }

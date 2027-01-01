@@ -137,6 +137,7 @@ type TokenSource struct {
 
 	mu      sync.RWMutex
 	value   string
+	info    os.FileInfo
 	modTime time.Time
 	size    int64
 }
@@ -156,29 +157,70 @@ func NewFileTokenSource(path string) (*TokenSource, error) {
 	return ts, nil
 }
 
-// Reload re-reads the backing file and swaps the cached value only on success.
+func readSecretWithInfo(path string) (string, os.FileInfo, error) {
+	if path == "" || !filepath.IsAbs(path) {
+		return "", nil, fmt.Errorf("%w: path must be absolute", ErrInvalidPath)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%w: %s", ErrNotRegularFile, path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, MaxSecretBytes+1))
+	if err != nil {
+		return "", nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if int64(len(data)) > MaxSecretBytes {
+		return "", nil, fmt.Errorf("%w: %s (>%d bytes)", ErrTooLarge, path, MaxSecretBytes)
+	}
+	val := strings.TrimRight(string(data), "\r\n")
+	if val == "" {
+		return "", nil, fmt.Errorf("%w: %s", ErrEmptySecret, path)
+	}
+	return val, info, nil
+}
+
+// Reload re-reads the backing file and swaps the cached value only after
+// confirming the file generation did not rotate during the read. On error, the
+// previous valid cached token is retained.
 func (t *TokenSource) Reload() error {
 	if t.file == "" {
 		return nil
 	}
-	val, err := ReadSecret(t.file)
-	if err != nil {
-		return err
+	const maxAttempts = 4
+	for range maxAttempts {
+		val, openInfo, err := readSecretWithInfo(t.file)
+		if err != nil {
+			return err
+		}
+		pathInfo, err := os.Stat(t.file)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", t.file, err)
+		}
+		if !os.SameFile(openInfo, pathInfo) || !pathInfo.ModTime().Equal(openInfo.ModTime()) || pathInfo.Size() != openInfo.Size() {
+			continue
+		}
+		t.mu.Lock()
+		t.value = val
+		t.info = openInfo
+		t.modTime = openInfo.ModTime()
+		t.size = openInfo.Size()
+		t.mu.Unlock()
+		return nil
 	}
-	info, statErr := os.Stat(t.file)
-	t.mu.Lock()
-	t.value = val
-	if statErr == nil {
-		t.modTime = info.ModTime()
-		t.size = info.Size()
-	}
-	t.mu.Unlock()
-	return nil
+	return fmt.Errorf("reload %s: file rotated concurrently", t.file)
 }
 
 // Token returns the current token, automatically reloading if the backing file
-// metadata changed since the last read. If refresh fails, the error is returned
-// without overwriting the last valid cached token.
+// identity or metadata changed since the last read. If refresh fails, the error
+// is returned without overwriting the last valid cached token.
 func (t *TokenSource) Token(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -194,7 +236,7 @@ func (t *TokenSource) Token(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("stat %s: %w", t.file, err)
 	}
 	t.mu.RLock()
-	unchanged := info.ModTime().Equal(t.modTime) && info.Size() == t.size && t.value != ""
+	unchanged := t.info != nil && os.SameFile(info, t.info) && info.ModTime().Equal(t.modTime) && info.Size() == t.size && t.value != ""
 	val := t.value
 	t.mu.RUnlock()
 	if unchanged {
@@ -344,11 +386,24 @@ func (r *TLSReloader) NewMTLSTransport(serverName string, base *http.Transport) 
 	}
 	tr.Proxy = nil
 	tr.TLSClientConfig = r.ClientTLSConfig(serverName)
+	hsTimeout := tr.TLSHandshakeTimeout
+	if hsTimeout <= 0 {
+		hsTimeout = 10 * time.Second
+	}
 	netDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		cfg := r.ClientTLSConfig(serverName)
-		d := tls.Dialer{NetDialer: netDialer, Config: cfg}
-		return d.DialContext(ctx, network, addr)
+		conn, err := netDialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		tlsConn := tls.Client(conn, r.ClientTLSConfig(serverName))
+		hsCtx, cancel := context.WithTimeout(ctx, hsTimeout)
+		defer cancel()
+		if err := tlsConn.HandshakeContext(hsCtx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
 	}
 	return tr
 }

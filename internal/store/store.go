@@ -713,19 +713,13 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 	normNow := normalizeNow(now)
 	nowStr := normNow.Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var held int
-		err := tx.QueryRowContext(
-			ctx,
-			s.rebind("SELECT 1 FROM failed_deploys WHERE target_key = ? AND ref = ?"),
-			targetKey, ref,
-		).Scan(&held)
-		exists := err == nil
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check failed deploy hold: %w", err)
+		cur, exists, err := s.getHoldTx(ctx, tx, targetKey, ref)
+		if err != nil {
+			return err
 		}
 		if s.wal != nil {
-			if walHeld, seen := wal.FoldHoldState(s.wal.Events(), targetKey, ref); seen && walHeld != exists {
-				return recErr("wal hold state ahead for (%s, %s)", targetKey, ref)
+			if err := checkHoldMatchesWAL(s.wal.Events(), targetKey, ref, cur, exists); err != nil {
+				return err
 			}
 		}
 		if exists {
@@ -828,19 +822,13 @@ func (s *Store) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (b
 	}
 	var cleared bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var held int
-		err := tx.QueryRowContext(
-			ctx,
-			s.rebind("SELECT 1 FROM failed_deploys WHERE target_key = ? AND ref = ?"),
-			targetKey, ref,
-		).Scan(&held)
-		exists := err == nil
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check failed deploy hold: %w", err)
+		cur, exists, err := s.getHoldTx(ctx, tx, targetKey, ref)
+		if err != nil {
+			return err
 		}
 		if s.wal != nil {
-			if walHeld, seen := wal.FoldHoldState(s.wal.Events(), targetKey, ref); seen && walHeld != exists {
-				return recErr("wal hold state ahead for (%s, %s)", targetKey, ref)
+			if err := checkHoldMatchesWAL(s.wal.Events(), targetKey, ref, cur, exists); err != nil {
+				return err
 			}
 		}
 		if !exists {
@@ -875,6 +863,44 @@ func (s *Store) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (b
 		return false, err
 	}
 	return cleared, nil
+}
+
+func (s *Store) getHoldTx(ctx context.Context, tx *sql.Tx, targetKey, ref string) (wal.DBHold, bool, error) {
+	var (
+		h          wal.DBHold
+		recordedAt string
+	)
+	err := tx.QueryRowContext(
+		ctx,
+		s.rebind("SELECT target_key, ref, reason, request_id, recorded_at FROM failed_deploys WHERE target_key = ? AND ref = ?"),
+		targetKey, ref,
+	).Scan(&h.TargetKey, &h.Ref, &h.Reason, &h.RequestID, &recordedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return wal.DBHold{}, false, nil
+	}
+	if err != nil {
+		return wal.DBHold{}, false, fmt.Errorf("check failed deploy hold: %w", err)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, recordedAt)
+	if err != nil {
+		return wal.DBHold{}, false, fmt.Errorf("parse failed deploy recorded_at: %w", err)
+	}
+	h.RecordedAt = parsed.UTC()
+	return h, true, nil
+}
+
+func checkHoldMatchesWAL(events []wal.Event, targetKey, ref string, cur wal.DBHold, exists bool) error {
+	want, seen := wal.FoldHoldState(events, targetKey, ref)
+	if !seen {
+		return nil
+	}
+	if want.Held != exists {
+		return recErr("wal hold state ahead for (%s, %s)", targetKey, ref)
+	}
+	if want.Held && (cur.Reason != want.Reason || cur.RequestID != want.RequestID || !cur.RecordedAt.UTC().Equal(want.RecordedAt.UTC())) {
+		return recErr("wal hold metadata ahead for (%s, %s)", targetKey, ref)
+	}
+	return nil
 }
 
 func (s *Store) getRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (Request, error) {

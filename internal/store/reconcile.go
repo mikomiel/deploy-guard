@@ -179,20 +179,6 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
 					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
 				}
-				if act.LatchFailedDeploy && act.TargetKey != "" && act.DeployRef != "" {
-					fdReason := act.Reason
-					if fdReason == "" {
-						fdReason = "deploy finished with state " + string(act.TargetState)
-					}
-					if err := s.execTx(
-						ctx, tx,
-						`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
-						 VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`,
-						act.TargetKey, act.DeployRef, fdReason, act.RequestID, ts,
-					); err != nil {
-						return fmt.Errorf("record failed deploy for %s: %w", act.RequestID, err)
-					}
-				}
 				applied = append(applied, act)
 			case wal.ActionReleaseUnstartedClaim:
 				if !existing[act.RequestID] {
@@ -296,13 +282,20 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			applied = append(applied, act)
 		}
 
-		// Pass 4: reconcile rollback-refusal holds against the post-Pass-1 DB state.
+		// Pass 4: reconcile complete rollback-refusal hold rows (including
+		// terminal-latch holds and metadata repair) from the WAL.
 		var dbHolds []wal.DBHold
-		if err := s.queryTx(ctx, tx, "SELECT target_key, ref FROM failed_deploys ORDER BY target_key ASC, ref ASC", nil, func(r *sql.Rows) error {
+		if err := s.queryTx(ctx, tx, "SELECT target_key, ref, reason, request_id, recorded_at FROM failed_deploys ORDER BY target_key ASC, ref ASC", nil, func(r *sql.Rows) error {
 			var h wal.DBHold
-			if err := r.Scan(&h.TargetKey, &h.Ref); err != nil {
+			var recordedAt string
+			if err := r.Scan(&h.TargetKey, &h.Ref, &h.Reason, &h.RequestID, &recordedAt); err != nil {
 				return err
 			}
+			parsed, parseErr := time.Parse(time.RFC3339Nano, recordedAt)
+			if parseErr != nil {
+				return fmt.Errorf("parse failed deploy recorded_at for (%s, %s): %w", h.TargetKey, h.Ref, parseErr)
+			}
+			h.RecordedAt = parsed.UTC()
 			dbHolds = append(dbHolds, h)
 			return nil
 		}); err != nil {
@@ -314,14 +307,15 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 		}
 		for _, h := range holdActions {
 			if h.Hold {
-				recTS := ts
-				if !h.RecordedAt.IsZero() {
-					recTS = h.RecordedAt.UTC().Format(fixedTimeLayout)
-				}
+				recTS := h.RecordedAt.UTC().Format(fixedTimeLayout)
 				if err := s.execTx(
 					ctx, tx,
 					`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
-					 VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`,
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT (target_key, ref) DO UPDATE SET
+						reason = excluded.reason,
+						request_id = excluded.request_id,
+						recorded_at = excluded.recorded_at`,
 					h.TargetKey, h.DeployRef, h.Reason, h.RequestID, recTS,
 				); err != nil {
 					return fmt.Errorf("reconcile hold (%s, %s): %w", h.TargetKey, h.DeployRef, err)
