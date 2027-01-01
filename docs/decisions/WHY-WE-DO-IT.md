@@ -158,3 +158,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** Rewriting `WHY-003` in place; leaving pre-claim queue mutations DB-only; treating `enqueue` resources as active reservations.
 - **Evidence:** [wal.go](../../internal/wal/wal.go), [reconcile.go](../../internal/wal/reconcile.go), [store.go](../../internal/store/store.go), [claim.go](../../internal/store/claim.go), [store/reconcile.go](../../internal/store/reconcile.go); `WHY-003`, issue #4.
 - **Revisit when:** Never weaken WAL-first durability for acknowledged queue or lifecycle mutations.
+
+## WHY-018: Reserve rollback refusal latch for failed deploys and explicit rollbacks
+
+- **Status:** active, 2027-01-01
+- **Decision:** Refine `WHY-007` so the coordinator records `(target_key, ref)` holds in `failed_deploys` only for `failed` deploys and explicit rollbacks. `partial` deploy completions preserve `unresolved_plans` without latching `failed_deploys`, allowing the same commit to retry once a transient optional target or post-deploy effect recovers.
+- **Why:** Latching `partial` outcomes blocks catch-up retries for the same commit when core rollout already succeeded and only an optional host or post-deploy obligation remained incomplete. Reporting target-level `active_ref`, `incomplete_hosts`, and `owed_effects` keeps partial rollout state visible without presenting the older commit as active.
+- **Rejected:** Latching `failed_deploys` on `partial` completions; dropping `unresolved_plans` on retry; rewriting `WHY-007` in place.
+- **Evidence:** [coordinator.go](../../internal/daemon/coordinator.go), [coordinator_test.go](../../internal/daemon/coordinator_test.go), [delivery.go](../../internal/delivery/delivery.go); `WHY-007`, issue #4.
+- **Revisit when:** A target policy explicitly requires blocking same-ref retries on specific partial failure classes.

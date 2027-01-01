@@ -1,10 +1,13 @@
 package daemon_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -850,7 +853,7 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
-			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StatePartial, "plan-rf")}, nil
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StateFailed)}, nil
 		}))
 		if err := h.coord.Reconcile(ctx); err != nil {
 			t.Fatalf("Reconcile: %v", err)
@@ -2413,4 +2416,309 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 			t.Fatalf("snap after reconcile = (%+v, %v), want healthy & reconciled", snap, err)
 		}
 	})
+}
+
+type blockingListLiveBackend struct {
+	*fakeBackend
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingListLiveBackend) ListLive(ctx context.Context) (map[string]bool, error) {
+	b.once.Do(func() { close(b.entered) })
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return b.fakeBackend.ListLive(ctx)
+}
+
+func TestCoordinatorPartialDeployDoesNotLatch(t *testing.T) {
+	t.Run("direct_partial_preserves_plans_and_allows_retry", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		r1 := h.enqueue("partial-nl-1", contract.ClassDeploy, "svc-pnl", "host:pnl.example.test")
+		h.resolver.specs[r1.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-pnl"}
+		ch1, u1 := h.coord.Subscribe(r1.ID)
+		defer u1()
+		h.backend.put(r1.ID, newFakeScope(r1.ID, false, func(context.Context) (scope.RunResult, error) {
+			return scope.RunResult{RequestID: r1.ID, ExitState: scope.ExitProven, Response: runResp(r1.ID, contract.OutcomeOK, contract.StatePartial, "plan-opt-1")}, nil
+		}))
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step(r1): %v", err)
+		}
+		waitEvent(t, ch1, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+
+		got1, err := h.st.Get(ctx, r1.ID)
+		if err != nil || got1.State != contract.StatePartial || !slices.Equal(got1.UnresolvedPlans, []string{"plan-opt-1"}) {
+			t.Fatalf("r1 = (%+v, %v), want partial with [plan-opt-1]", got1, err)
+		}
+		if held, err := h.st.IsFailedDeployHeld(ctx, "svc-pnl", "ref-pnl"); err != nil || held {
+			t.Fatalf("IsFailedDeployHeld after partial = (%t, %v), want (false, nil)", held, err)
+		}
+
+		// Retrying the same ref is allowed because partial does not create a refusal latch.
+		r2 := h.enqueue("partial-nl-2", contract.ClassDeploy, "svc-pnl", "host:pnl.example.test")
+		h.resolver.specs[r2.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-pnl"}
+		ch2, u2 := h.coord.Subscribe(r2.ID)
+		defer u2()
+		h.backend.put(r2.ID, newFakeScope(r2.ID, false, func(context.Context) (scope.RunResult, error) {
+			return scope.RunResult{RequestID: r2.ID, ExitState: scope.ExitProven, Response: runResp(r2.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+		}))
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step(r2): %v", err)
+		}
+		waitEvent(t, ch2, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+
+		got2, err := h.st.Get(ctx, r2.ID)
+		if err != nil || got2.State != contract.StateSucceeded || got2.Outcome != contract.OutcomeOK {
+			t.Fatalf("r2 = (%+v, %v), want succeeded/ok", got2, err)
+		}
+	})
+
+	t.Run("reconciled_partial_does_not_latch", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("rec-pnl", contract.ClassDeploy, "svc-rec-pnl", "host:rpnl.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.SetDeployRef(ctx, req.ID, "ref-rpnl", h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: runResp(req.ID, contract.OutcomeOK, contract.StatePartial, "plan-rpnl")}, nil
+		}))
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		got, err := h.st.Get(ctx, req.ID)
+		if err != nil || got.State != contract.StatePartial || !slices.Equal(got.UnresolvedPlans, []string{"plan-rpnl"}) {
+			t.Fatalf("row = (%+v, %v), want partial with [plan-rpnl]", got, err)
+		}
+		if held, err := h.st.IsFailedDeployHeld(ctx, "svc-rec-pnl", "ref-rpnl"); err != nil || held {
+			t.Fatalf("IsFailedDeployHeld after reconciled partial = (%t, %v), want (false, nil)", held, err)
+		}
+	})
+
+	t.Run("observed_partial_does_not_latch", func(t *testing.T) {
+		h := newHarness(t, true)
+		ctx := context.Background()
+		req := h.enqueue("obs-pnl", contract.ClassDeploy, "svc-obs-pnl", "host:opnl.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.SetDeployRef(ctx, req.ID, "ref-opnl", h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+		h.observer.fn = func(_ context.Context, r driver.Request) (driver.Response, error) {
+			return driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: r.RequestID,
+				Outcome: contract.OutcomeOK, State: contract.StatePartial, UnresolvedPlans: []string{"plan-opnl"},
+				Observed: &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StatePartial},
+			}, nil
+		}
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		got, err := h.st.Get(ctx, req.ID)
+		if err != nil || got.State != contract.StatePartial || !slices.Equal(got.UnresolvedPlans, []string{"plan-opnl"}) {
+			t.Fatalf("row = (%+v, %v), want partial with [plan-opnl]", got, err)
+		}
+		if held, err := h.st.IsFailedDeployHeld(ctx, "svc-obs-pnl", "ref-opnl"); err != nil || held {
+			t.Fatalf("IsFailedDeployHeld after observed partial = (%t, %v), want (false, nil)", held, err)
+		}
+	})
+}
+
+func TestCoordinatorStaleQueueMutationsDoNotAbortReconcile(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	w, err := wal.Open(filepath.Join(dir, "daemon.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	st, err := store.OpenSQLite(ctx, filepath.Join(dir, "queue.sqlite"), w)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	blk := &blockingListLiveBackend{
+		fakeBackend: newFakeBackend(),
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	c, err := daemon.New(daemon.Config{
+		Store:        st,
+		WAL:          w,
+		Backend:      blk,
+		Resolver:     newFakeResolver(),
+		PollInterval: 10 * time.Millisecond,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	recErrCh := make(chan error, 1)
+	go func() { recErrCh <- c.Reconcile(ctx) }()
+	<-blk.entered
+
+	if _, err := c.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k1", Operation: "deploy", TargetKey: "svc-stale",
+		Class: contract.ClassDeploy, Resources: []string{"host:stale.example.test"}, Now: now,
+	}); !errors.Is(err, store.ErrReconcileRequired) {
+		t.Fatalf("Enqueue err = %v, want ErrReconcileRequired", err)
+	}
+	if _, err := c.Approve(ctx, "req-missing"); !errors.Is(err, store.ErrReconcileRequired) {
+		t.Fatalf("Approve err = %v, want ErrReconcileRequired", err)
+	}
+	if _, err := c.CancelCaller(ctx, "req-missing", "c1", "k1"); !errors.Is(err, store.ErrReconcileRequired) {
+		t.Fatalf("CancelCaller err = %v, want ErrReconcileRequired", err)
+	}
+	if err := c.RecordFailedDeploy(ctx, "svc-stale", "ref-1", "rollback", "req-1"); !errors.Is(err, store.ErrReconcileRequired) {
+		t.Fatalf("RecordFailedDeploy err = %v, want ErrReconcileRequired", err)
+	}
+	if _, err := c.ClearFailedDeploy(ctx, "svc-stale", "ref-1"); !errors.Is(err, store.ErrReconcileRequired) {
+		t.Fatalf("ClearFailedDeploy err = %v, want ErrReconcileRequired", err)
+	}
+
+	close(blk.release)
+	if err := <-recErrCh; err != nil {
+		t.Fatalf("Reconcile aborted by stale queue mutations: %v", err)
+	}
+	if snap, err := c.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile {
+		t.Fatalf("snap after reconcile = (%+v, %v), want healthy & reconciled", snap, err)
+	}
+}
+
+func TestCoordinatorReadHoldAndObservability(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	w, err := wal.Open(filepath.Join(dir, "daemon.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	st, err := store.OpenSQLite(ctx, filepath.Join(dir, "queue.sqlite"), w)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&lockedWriter{mu: &logMu, buf: &logBuf}, nil))
+
+	var (
+		coord   *daemon.Coordinator
+		evMu    sync.Mutex
+		seen    []string
+		snapErr error
+	)
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	coord, err = daemon.New(daemon.Config{
+		Store:    st,
+		WAL:      w,
+		Backend:  newFakeBackend(),
+		Resolver: newFakeResolver(),
+		Logger:   logger,
+		OnEvent: func(ev daemon.Event) {
+			// Call Snapshot inside OnEvent to prove delivery happens outside coordinator locks.
+			if _, sErr := coord.Snapshot(ctx); sErr != nil {
+				evMu.Lock()
+				snapErr = sErr
+				evMu.Unlock()
+			}
+			evMu.Lock()
+			seen = append(seen, ev.Kind)
+			evMu.Unlock()
+		},
+		PollInterval: 10 * time.Millisecond,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	enq, err := coord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "obs-c1", IdempotencyKey: "obs-k1", Operation: "deploy", TargetKey: "svc-obs",
+		Class: contract.ClassDeploy, Resources: []string{"host:obs.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	if got, err := coord.GetRequest(ctx, enq.Request.ID); err != nil || got.ID != enq.Request.ID {
+		t.Fatalf("GetRequest = (%+v, %v)", got, err)
+	}
+	if q, err := coord.ListQueue(ctx); err != nil || len(q) != 1 || q[0].ID != enq.Request.ID {
+		t.Fatalf("ListQueue = (%+v, %v)", q, err)
+	}
+	if active, err := coord.ListActive(ctx); err != nil || len(active) != 0 {
+		t.Fatalf("ListActive = (%+v, %v)", active, err)
+	}
+
+	if err := coord.RecordFailedDeploy(ctx, "svc-obs", "ref-rb", "manual rollback", enq.Request.ID); err != nil {
+		t.Fatalf("RecordFailedDeploy: %v", err)
+	}
+	holds, err := coord.ListFailedDeploys(ctx, "svc-obs")
+	if err != nil || len(holds) != 1 || holds[0].Ref != "ref-rb" {
+		t.Fatalf("ListFailedDeploys = (%+v, %v)", holds, err)
+	}
+	if cleared, err := coord.ClearFailedDeploy(ctx, "svc-obs", "ref-rb"); err != nil || !cleared {
+		t.Fatalf("ClearFailedDeploy = (%t, %v), want (true, nil)", cleared, err)
+	}
+	if holds, err := coord.ListFailedDeploys(ctx, "svc-obs"); err != nil || len(holds) != 0 {
+		t.Fatalf("ListFailedDeploys after clear = (%+v, %v)", holds, err)
+	}
+
+	evMu.Lock()
+	gotSeen := slices.Clone(seen)
+	gotSnapErr := snapErr
+	evMu.Unlock()
+	if gotSnapErr != nil {
+		t.Fatalf("Snapshot inside OnEvent failed: %v", gotSnapErr)
+	}
+	if !slices.Contains(gotSeen, daemon.EventReconciled) {
+		t.Fatalf("OnEvent saw %v, want %q", gotSeen, daemon.EventReconciled)
+	}
+
+	logMu.Lock()
+	lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+	logMu.Unlock()
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("expected structured slog JSON output")
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("invalid slog JSON %q: %v", lines[0], err)
+	}
+	if rec["msg"] != "coordinator event" || rec["kind"] != daemon.EventReconciled {
+		t.Fatalf("unexpected slog record: %+v", rec)
+	}
+}
+
+type lockedWriter struct {
+	mu  *sync.Mutex
+	buf *bytes.Buffer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
 }
