@@ -397,3 +397,49 @@ func TestCheckRunsDriftAndDupID(t *testing.T) {
 	_, err = gh2.CheckVerdict(bg, shaA)
 	eq(t, "dup id", err, ErrBadSchema)
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestTransportErrorScrubsProxyUserinfoAndUsesTokenFunc(t *testing.T) {
+	var seenAuth string
+	c := cfg("https://api.example.test")
+	c.TokenFunc = func(context.Context) (string, error) { return "dyn-tok-1", nil }
+	c.HTTPClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenAuth = r.Header.Get("Authorization")
+			return nil, errors.New(`proxyconnect tcp: dial http://proxyuser:p@ssword@proxy.example.test:8080: refused`)
+		}),
+	}
+	gh, err := NewGitHubClient(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = gh.BranchHead(context.Background(), "main")
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if seenAuth != "Bearer dyn-tok-1" {
+		t.Fatalf("Authorization = %q, want Bearer dyn-tok-1", seenAuth)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "proxyuser") || strings.Contains(msg, "p@ssword") {
+		t.Fatalf("error leaked proxy credentials: %s", msg)
+	}
+	if !strings.Contains(msg, "http://[REDACTED]@proxy.example.test:8080") {
+		t.Fatalf("error missing redacted proxy URL: %s", msg)
+	}
+
+	c.TokenFunc = func(context.Context) (string, error) {
+		return "", errors.New("load https://user:secret@vault.example.test/tok failed")
+	}
+	gh2, err := NewGitHubClient(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = gh2.BranchHead(context.Background(), "main")
+	if !errors.Is(err, ErrUnavailable) || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "https://[REDACTED]@vault.example.test/tok") {
+		t.Fatalf("tokenFunc error not scrubbed cleanly: %v", err)
+	}
+}
