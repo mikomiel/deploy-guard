@@ -1,8 +1,10 @@
 package config_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -10,7 +12,22 @@ import (
 	"github.com/mikomiel/deploy-guard/internal/config"
 )
 
+func absPath(parts ...string) string {
+	root := "/"
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	}
+	return filepath.Join(append([]string{root}, parts...)...)
+}
+
+func tomlStr(s string) string {
+	return fmt.Sprintf("%q", s)
+}
+
 func TestLoadCommittedExample(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("examples/deploy-guard.example.toml uses POSIX absolute paths")
+	}
 	cfg, err := config.Load(filepath.Join("..", "..", "examples", "deploy-guard.example.toml"))
 	if err != nil {
 		t.Fatalf("Load example: %v", err)
@@ -31,21 +48,26 @@ func TestLoadCommittedExample(t *testing.T) {
 }
 
 func TestParsePostgresConfig(t *testing.T) {
-	raw := []byte(`
+	raw := fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 
 [store]
 driver = "postgres"
-postgres_dsn_file = "/run/credentials/deploy-guard/pg-dsn"
+postgres_dsn_file = %s
 
 [[targets]]
 name = "svc-web"
-driver_command = "/usr/libexec/deploy-guard/drivers/web"
+driver_command = %s
 resources = ["host:b.example.test", "host:a.example.test", "host:b.example.test"]
-`)
-	cfg, err := config.Parse(raw)
+`,
+		tomlStr(absPath("var", "lib", "deploy-guard")),
+		tomlStr(absPath("var", "lib", "deploy-guard", "wal", "events.jsonl")),
+		tomlStr(absPath("run", "credentials", "deploy-guard", "pg-dsn")),
+		tomlStr(absPath("usr", "libexec", "deploy-guard", "drivers", "web")),
+	)
+	cfg, err := config.Parse([]byte(raw))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
@@ -57,22 +79,28 @@ resources = ["host:b.example.test", "host:a.example.test", "host:b.example.test"
 
 func TestParseRejectsUnknownKeyWithoutLeakingValue(t *testing.T) {
 	const sentinel = "super-secret-inline-token-do-not-print"
-	raw := []byte(`
+	raw := fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
-postgres_dsn = "` + sentinel + `"
+state_dir = %s
+wal_path = %s
+postgres_dsn = %s
 
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
+sqlite_path = %s
 
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
-`)
-	_, err := config.Parse(raw)
+`,
+		tomlStr(absPath("var", "lib", "deploy-guard")),
+		tomlStr(absPath("var", "lib", "deploy-guard", "wal", "events.jsonl")),
+		tomlStr(sentinel),
+		tomlStr(absPath("var", "lib", "deploy-guard", "state.db")),
+		tomlStr(absPath("usr", "libexec", "deploy-guard", "drivers", "a")),
+	)
+	_, err := config.Parse([]byte(raw))
 	if err == nil {
 		t.Fatal("expected error for unknown key")
 	}
@@ -85,7 +113,47 @@ resources = ["host:a.example.test"]
 	}
 }
 
+func TestParseRelativePathDoesNotEchoValue(t *testing.T) {
+	const sentinel = "postgres://user:secret-pass@db.example.test/app"
+	raw := fmt.Sprintf(`
+version = 1
+state_dir = %s
+wal_path = %s
+
+[store]
+driver = "postgres"
+postgres_dsn_file = %s
+
+[[targets]]
+name = "svc-a"
+driver_command = %s
+resources = ["host:a.example.test"]
+`,
+		tomlStr(absPath("var", "lib", "deploy-guard")),
+		tomlStr(absPath("var", "lib", "deploy-guard", "wal", "events.jsonl")),
+		tomlStr(sentinel),
+		tomlStr(absPath("usr", "libexec", "deploy-guard", "drivers", "a")),
+	)
+	_, err := config.Parse([]byte(raw))
+	if err == nil {
+		t.Fatal("expected error for non-absolute postgres_dsn_file")
+	}
+	if !strings.Contains(err.Error(), "store.postgres_dsn_file must be an absolute path") {
+		t.Fatalf("error = %q, want absolute-path message", err.Error())
+	}
+	if strings.Contains(err.Error(), "secret-pass") {
+		t.Fatalf("error %q must not echo supplied value", err.Error())
+	}
+}
+
 func TestParseValidationErrors(t *testing.T) {
+	stateDir := tomlStr(absPath("var", "lib", "deploy-guard"))
+	walPath := tomlStr(absPath("var", "lib", "deploy-guard", "wal", "events.jsonl"))
+	sqlitePath := tomlStr(absPath("var", "lib", "deploy-guard", "state.db"))
+	dsnFile := tomlStr(absPath("run", "credentials", "deploy-guard", "pg-dsn"))
+	drvA := tomlStr(absPath("usr", "libexec", "deploy-guard", "drivers", "a"))
+	drvB := tomlStr(absPath("usr", "libexec", "deploy-guard", "drivers", "b"))
+
 	tests := []struct {
 		name string
 		raw  string
@@ -93,118 +161,118 @@ func TestParseValidationErrors(t *testing.T) {
 	}{
 		{
 			name: "wrong version",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 2
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
+sqlite_path = %s
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
-`,
+`, stateDir, walPath, sqlitePath, drvA),
 			want: "version must be 1",
 		},
 		{
 			name: "missing state_dir",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 1
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+wal_path = %s
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
+sqlite_path = %s
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
-`,
+`, walPath, sqlitePath, drvA),
 			want: "state_dir is required",
 		},
 		{
 			name: "relative driver_command",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
+sqlite_path = %s
 [[targets]]
 name = "svc-a"
 driver_command = "drivers/a"
 resources = ["host:a.example.test"]
-`,
-			want: "must be an absolute path",
+`, stateDir, walPath, sqlitePath),
+			want: "targets[0].driver_command must be an absolute path",
 		},
 		{
 			name: "sqlite with postgres_dsn_file",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
-postgres_dsn_file = "/run/credentials/deploy-guard/pg-dsn"
+sqlite_path = %s
+postgres_dsn_file = %s
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
-`,
+`, stateDir, walPath, sqlitePath, dsnFile, drvA),
 			want: "store.postgres_dsn_file must be empty",
 		},
 		{
 			name: "postgres missing dsn file",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 [store]
 driver = "postgres"
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
-`,
+`, stateDir, walPath, drvA),
 			want: "store.postgres_dsn_file is required",
 		},
 		{
 			name: "duplicate target name",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
+sqlite_path = %s
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/b"
+driver_command = %s
 resources = ["host:b.example.test"]
-`,
+`, stateDir, walPath, sqlitePath, drvA, drvB),
 			want: "duplicate target name",
 		},
 		{
 			name: "unknown nested key",
-			raw: `
+			raw: fmt.Sprintf(`
 version = 1
-state_dir = "/var/lib/deploy-guard"
-wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+state_dir = %s
+wal_path = %s
 [store]
 driver = "sqlite"
-sqlite_path = "/var/lib/deploy-guard/state.db"
+sqlite_path = %s
 lease_ttl = "10m"
 [[targets]]
 name = "svc-a"
-driver_command = "/usr/libexec/deploy-guard/drivers/a"
+driver_command = %s
 resources = ["host:a.example.test"]
-`,
+`, stateDir, walPath, sqlitePath, drvA),
 			want: "store.lease_ttl",
 		},
 	}

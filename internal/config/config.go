@@ -57,18 +57,26 @@ func Load(path string) (Config, error) {
 	if !validPathText(path) {
 		return Config{}, fmt.Errorf("config: invalid path")
 	}
+	// Stat before open so FIFOs and directories fail without blocking on Unix.
+	info, err := os.Stat(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: stat %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return Config{}, fmt.Errorf("config: %q is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: open %q: %w", path, err)
 	}
 	defer func() { _ = f.Close() }() // read-only handle
 
-	info, err := f.Stat()
+	finfo, err := f.Stat()
 	if err != nil {
 		return Config{}, fmt.Errorf("config: stat %q: %w", path, err)
 	}
-	if !info.Mode().IsRegular() {
-		return Config{}, fmt.Errorf("config: %q is not a regular file", path)
+	if !finfo.Mode().IsRegular() || !os.SameFile(info, finfo) {
+		return Config{}, fmt.Errorf("config: %q changed or is not a regular file", path)
 	}
 
 	data, err := io.ReadAll(io.LimitReader(f, MaxConfigBytes+1))
@@ -181,7 +189,7 @@ func requireAbsPath(field, p string) error {
 		return fmt.Errorf("config: %s contains control characters or surrounding whitespace", field)
 	}
 	if !filepath.IsAbs(p) {
-		return fmt.Errorf("config: %s must be an absolute path, got %q", field, p)
+		return fmt.Errorf("config: %s must be an absolute path", field)
 	}
 	return nil
 }
