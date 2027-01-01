@@ -296,6 +296,47 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			applied = append(applied, act)
 		}
 
+		// Pass 4: reconcile rollback-refusal holds against the post-Pass-1 DB state.
+		var dbHolds []wal.DBHold
+		if err := s.queryTx(ctx, tx, "SELECT target_key, ref FROM failed_deploys ORDER BY target_key ASC, ref ASC", nil, func(r *sql.Rows) error {
+			var h wal.DBHold
+			if err := r.Scan(&h.TargetKey, &h.Ref); err != nil {
+				return err
+			}
+			dbHolds = append(dbHolds, h)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("load failed_deploys for reconcile: %w", err)
+		}
+		holdActions, err := wal.PlanHoldReconciliation(events, dbHolds)
+		if err != nil {
+			return err
+		}
+		for _, h := range holdActions {
+			if h.Hold {
+				recTS := ts
+				if !h.RecordedAt.IsZero() {
+					recTS = h.RecordedAt.UTC().Format(fixedTimeLayout)
+				}
+				if err := s.execTx(
+					ctx, tx,
+					`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
+					 VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`,
+					h.TargetKey, h.DeployRef, h.Reason, h.RequestID, recTS,
+				); err != nil {
+					return fmt.Errorf("reconcile hold (%s, %s): %w", h.TargetKey, h.DeployRef, err)
+				}
+			} else {
+				if err := s.execTx(
+					ctx, tx,
+					"DELETE FROM failed_deploys WHERE target_key = ? AND ref = ?",
+					h.TargetKey, h.DeployRef,
+				); err != nil {
+					return fmt.Errorf("reconcile clear hold (%s, %s): %w", h.TargetKey, h.DeployRef, err)
+				}
+			}
+		}
+
 		actions = applied
 		return nil
 	})

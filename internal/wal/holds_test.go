@@ -1,0 +1,92 @@
+package wal_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/wal"
+)
+
+func TestHoldEventsValidationAndReconciliation(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	l, err := wal.Open(filepath.Join(t.TempDir(), "holds.wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+
+	// Validation guards.
+	for _, bad := range []wal.Event{
+		{Time: t0, Kind: wal.EventRecordHold, TargetKey: "svc", DeployRef: "ref-1"},
+		{Time: t0, Kind: wal.EventRecordHold, TargetKey: "svc", Reason: "rb"},
+		{Time: t0, Kind: wal.EventRecordHold, TargetKey: "svc", DeployRef: "ref-1", Reason: "rb", State: contract.StateFailed},
+		{Time: t0, Kind: wal.EventClearHold, RequestID: "req-1", TargetKey: "svc", DeployRef: "ref-1"},
+		{Time: t0, Kind: wal.EventClearHold, TargetKey: "svc", DeployRef: "ref-1", Reason: "nope"},
+	} {
+		if _, err := l.Append(ctx, bad); !errors.Is(err, wal.ErrInvalidEvent) {
+			t.Fatalf("Append(%+v) err = %v, want ErrInvalidEvent", bad, err)
+		}
+	}
+
+	// Terminal latch -> clear -> re-record -> manual hold without request_id.
+	if _, err := l.Append(ctx, wal.Event{
+		Time: t0, Kind: wal.EventTerminal, RequestID: "req-1",
+		State: contract.StateFailed, Outcome: contract.OutcomeOK,
+		TargetKey: "svc-a", DeployRef: "ref-1", LatchFailedDeploy: true, Reason: "boom",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Append(ctx, wal.Event{
+		Time: t0.Add(time.Second), Kind: wal.EventClearHold,
+		TargetKey: "svc-a", DeployRef: "ref-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Append(ctx, wal.Event{
+		Time: t0.Add(2 * time.Second), Kind: wal.EventRecordHold,
+		TargetKey: "svc-b", DeployRef: "ref-2", Reason: "manual rollback",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate record keeps original reason and timestamp.
+	if _, err := l.Append(ctx, wal.Event{
+		Time: t0.Add(3 * time.Second), Kind: wal.EventRecordHold,
+		TargetKey: "svc-b", DeployRef: "ref-2", Reason: "ignored reason",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	events := l.Events()
+	if _, err := wal.PlanReconciliation(events, nil, nil); err != nil {
+		t.Fatalf("PlanReconciliation should accept hold events: %v", err)
+	}
+
+	if held, seen := wal.FoldHoldState(events, "svc-a", "ref-1"); !seen || held {
+		t.Fatalf("FoldHoldState(svc-a, ref-1) = (%t, %t), want (false, true)", held, seen)
+	}
+	if held, seen := wal.FoldHoldState(events, "svc-b", "ref-2"); !seen || !held {
+		t.Fatalf("FoldHoldState(svc-b, ref-2) = (%t, %t), want (true, true)", held, seen)
+	}
+
+	actions, err := wal.PlanHoldReconciliation(events, []wal.DBHold{
+		{TargetKey: "svc-a", Ref: "ref-1"},
+		{TargetKey: "legacy", Ref: "ref-old"},
+	})
+	if err != nil {
+		t.Fatalf("PlanHoldReconciliation: %v", err)
+	}
+	if len(actions) != 2 {
+		t.Fatalf("actions = %+v, want 2 (clear svc-a/ref-1, insert svc-b/ref-2)", actions)
+	}
+	if actions[0].TargetKey != "svc-a" || actions[0].DeployRef != "ref-1" || actions[0].Hold {
+		t.Fatalf("actions[0] = %+v, want clear svc-a/ref-1", actions[0])
+	}
+	if actions[1].TargetKey != "svc-b" || actions[1].DeployRef != "ref-2" || !actions[1].Hold || actions[1].Reason != "manual rollback" {
+		t.Fatalf("actions[1] = %+v, want record svc-b/ref-2 manual rollback", actions[1])
+	}
+}

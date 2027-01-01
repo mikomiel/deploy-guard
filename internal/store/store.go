@@ -687,6 +687,7 @@ func (s *Store) SetDeployRef(ctx context.Context, requestID, ref string, now tim
 
 // RecordFailedDeploy records a rollback refusal hold for (targetKey, ref),
 // preserving any existing hold on the same pair and on all other refs.
+// When a WAL is attached, EventRecordHold is persisted before the DB insert.
 func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string, now time.Time) error {
 	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
 		return err
@@ -700,12 +701,49 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 	if err := validateOptionalText("ref", ref); err != nil {
 		return err
 	}
+	if err := validateOptionalText("request_id", requestID); err != nil {
+		return err
+	}
 	if err := requireNonEmptyTrimmed("reason", reason); err != nil {
 		return err
 	}
-	nowStr := normalizeNow(now).Format(fixedTimeLayout)
+	if strings.TrimSpace(reason) != reason {
+		return fmt.Errorf("%w: reason has surrounding whitespace", ErrInvalidRequest)
+	}
+	normNow := normalizeNow(now)
+	nowStr := normNow.Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(
+		var held int
+		err := tx.QueryRowContext(
+			ctx,
+			s.rebind("SELECT 1 FROM failed_deploys WHERE target_key = ? AND ref = ?"),
+			targetKey, ref,
+		).Scan(&held)
+		exists := err == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check failed deploy hold: %w", err)
+		}
+		if s.wal != nil {
+			if walHeld, seen := wal.FoldHoldState(s.wal.Events(), targetKey, ref); seen && walHeld != exists {
+				return recErr("wal hold state ahead for (%s, %s)", targetKey, ref)
+			}
+		}
+		if exists {
+			return nil
+		}
+		if s.wal != nil {
+			if _, err := s.wal.Append(ctx, wal.Event{
+				Time:      normNow,
+				Kind:      wal.EventRecordHold,
+				RequestID: requestID,
+				TargetKey: targetKey,
+				DeployRef: ref,
+				Reason:    reason,
+			}); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(
 			ctx,
 			s.rebind(`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
 				VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`),
@@ -773,10 +811,51 @@ func (s *Store) ListFailedDeploys(ctx context.Context, targetKey string) (out []
 }
 
 // ClearFailedDeploy removes the hold for (targetKey, ref) and reports whether a
-// row was deleted.
+// row was deleted. When a WAL is attached, EventClearHold is persisted before
+// deleting the DB row.
 func (s *Store) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (bool, error) {
+	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
+		return false, err
+	}
+	if err := validateOptionalText("target_key", targetKey); err != nil {
+		return false, err
+	}
+	if err := requireNonEmptyTrimmed("ref", ref); err != nil {
+		return false, err
+	}
+	if err := validateOptionalText("ref", ref); err != nil {
+		return false, err
+	}
 	var cleared bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var held int
+		err := tx.QueryRowContext(
+			ctx,
+			s.rebind("SELECT 1 FROM failed_deploys WHERE target_key = ? AND ref = ?"),
+			targetKey, ref,
+		).Scan(&held)
+		exists := err == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("check failed deploy hold: %w", err)
+		}
+		if s.wal != nil {
+			if walHeld, seen := wal.FoldHoldState(s.wal.Events(), targetKey, ref); seen && walHeld != exists {
+				return recErr("wal hold state ahead for (%s, %s)", targetKey, ref)
+			}
+		}
+		if !exists {
+			return nil
+		}
+		if s.wal != nil {
+			if _, err := s.wal.Append(ctx, wal.Event{
+				Time:      time.Now().UTC(),
+				Kind:      wal.EventClearHold,
+				TargetKey: targetKey,
+				DeployRef: ref,
+			}); err != nil {
+				return err
+			}
+		}
 		res, err := tx.ExecContext(
 			ctx,
 			s.rebind("DELETE FROM failed_deploys WHERE target_key = ? AND ref = ?"),

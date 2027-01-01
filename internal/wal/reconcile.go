@@ -255,6 +255,9 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			return nil, fmt.Errorf("%w: got %d after %d", ErrSequenceMismatch, ev.Seq, prevSeq)
 		}
 		prevSeq = ev.Seq
+		if ev.Kind == EventRecordHold || ev.Kind == EventClearHold {
+			continue
+		}
 
 		req := byID[ev.RequestID]
 		if req == nil {
@@ -818,6 +821,132 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 
 	slices.SortFunc(actions, func(a, b ReconcileAction) int {
 		return cmp.Compare(a.RequestID, b.RequestID)
+	})
+	return actions, nil
+}
+
+// DBHold identifies an existing rollback-refusal hold row in the database.
+type DBHold struct {
+	TargetKey string
+	Ref       string
+}
+
+// HoldAction describes one deterministic reconciliation step for failed_deploys.
+type HoldAction struct {
+	TargetKey  string
+	DeployRef  string
+	Hold       bool
+	Reason     string
+	RequestID  string
+	RecordedAt time.Time
+}
+
+type holdKey struct {
+	target string
+	ref    string
+}
+
+type foldedHold struct {
+	held       bool
+	reason     string
+	requestID  string
+	recordedAt time.Time
+}
+
+func foldHolds(events []Event) map[holdKey]foldedHold {
+	out := make(map[holdKey]foldedHold)
+	for _, ev := range events {
+		switch ev.Kind {
+		case EventTerminal:
+			if !ev.LatchFailedDeploy || ev.TargetKey == "" || ev.DeployRef == "" {
+				continue
+			}
+			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
+			if cur := out[k]; !cur.held {
+				reason := ev.Reason
+				if reason == "" {
+					reason = "deploy finished with state " + string(ev.State)
+				}
+				out[k] = foldedHold{
+					held:       true,
+					reason:     reason,
+					requestID:  ev.RequestID,
+					recordedAt: ev.Time.UTC(),
+				}
+			}
+		case EventRecordHold:
+			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
+			if cur := out[k]; !cur.held {
+				out[k] = foldedHold{
+					held:       true,
+					reason:     ev.Reason,
+					requestID:  ev.RequestID,
+					recordedAt: ev.Time.UTC(),
+				}
+			}
+		case EventClearHold:
+			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
+			out[k] = foldedHold{held: false}
+		}
+	}
+	return out
+}
+
+// FoldHoldState returns the latest WAL hold state for (targetKey, ref) and
+// whether any WAL event touched that pair.
+func FoldHoldState(events []Event, targetKey, ref string) (held, seen bool) {
+	h, ok := foldHolds(events)[holdKey{target: targetKey, ref: ref}]
+	return h.held, ok
+}
+
+// PlanHoldReconciliation compares WAL-folded rollback-refusal holds (from
+// EventTerminal with LatchFailedDeploy, EventRecordHold, and EventClearHold)
+// against current DB rows. Pairs with no WAL events are left untouched.
+func PlanHoldReconciliation(events []Event, dbHolds []DBHold) ([]HoldAction, error) {
+	var prevSeq uint64
+	for _, ev := range events {
+		if err := validateEvent(ev, true); err != nil {
+			return nil, err
+		}
+		if ev.Seq <= prevSeq {
+			return nil, fmt.Errorf("%w: got %d after %d", ErrSequenceMismatch, ev.Seq, prevSeq)
+		}
+		prevSeq = ev.Seq
+	}
+	dbSet := make(map[holdKey]bool, len(dbHolds))
+	for _, h := range dbHolds {
+		if h.TargetKey == "" || !validOptionalText(h.TargetKey) || h.Ref == "" || !validOptionalText(h.Ref) {
+			return nil, fmt.Errorf("%w: invalid db hold (%q, %q)", ErrInvalidEvent, h.TargetKey, h.Ref)
+		}
+		dbSet[holdKey{target: h.TargetKey, ref: h.Ref}] = true
+	}
+
+	folded := foldHolds(events)
+	actions := make([]HoldAction, 0)
+	for k, want := range folded {
+		have := dbSet[k]
+		if want.held && !have {
+			actions = append(actions, HoldAction{
+				TargetKey:  k.target,
+				DeployRef:  k.ref,
+				Hold:       true,
+				Reason:     want.reason,
+				RequestID:  want.requestID,
+				RecordedAt: want.recordedAt,
+			})
+		} else if !want.held && have {
+			actions = append(actions, HoldAction{
+				TargetKey: k.target,
+				DeployRef: k.ref,
+				Hold:      false,
+			})
+		}
+	}
+	slices.SortFunc(actions, func(a, b HoldAction) int {
+		if c := cmp.Compare(a.TargetKey, b.TargetKey); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.DeployRef, b.DeployRef)
 	})
 	return actions, nil
 }
