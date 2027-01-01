@@ -1,0 +1,18 @@
+# Synthetic example configuration for deploy-guard.
+# Do not put real hosts, private addresses, or credentials in committed files.
+
+version = 1
+state_dir = "/var/lib/deploy-guard"
+wal_path = "/var/lib/deploy-guard/wal/events.jsonl"
+
+[store]
+driver = "sqlite"
+sqlite_path = "/var/lib/deploy-guard/state.db"
+# For PostgreSQL, set driver = "postgres", remove sqlite_path, and point
+# postgres_dsn_file at a regular file containing the DSN:
+# postgres_dsn_file = "/var/lib/deploy-guard/secrets/postgres-dsn"
+
+[[targets]]
+name = "svc-example"
+driver_command = "/usr/libexec/deploy-guard/drivers/example-driver"
+resources = ["host:app-01.example.test"]

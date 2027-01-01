@@ -176,3 +176,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** A permanent exception; auto-merge of `scripts/**`, `.github/**` or `go.mod`, which control the checks and the dependencies.
 - **Evidence:** [exactmerge.toml](../../.github/exactmerge.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md); `WHY-016`.
 - **Revisit when:** The `v0.2.0` release is due. The release pull request fails the policy check until the exception is removed.
+
+## WHY-020: Strict TOML configuration with file-only secrets
+
+- **Status:** active, 2027-01-01
+- **Decision:** Use TOML (via pure-Go `github.com/pelletier/go-toml/v2` `v2.4.3`) for daemon configuration, with `DisallowUnknownFields()` enabled so unknown keys fail closed by naming the key and position without printing values. Require absolute paths and reference secrets only through `*_file` paths (never inline values). Describe only implemented keys in `examples/deploy-guard.example.toml`, replacing the unimplemented bootstrap YAML example (and resolving the pending `examples/deploy-guard.example.yaml` `lease_ttl` removal noted in `WHY-004` and `WONT-003`). (`WHY-019` is reserved by the temporary auto-merge exception PR #56.)
+- **Why:** Unknown keys and silent inline secrets cause misconfiguration and credential exposure. `go-toml/v2` is pure Go (`WONT-012`), has zero transitive runtime dependencies, and exposes structured `StrictMissingError` keys/positions without dumping raw document text.
+- **Rejected:** Retaining the unimplemented YAML example; permitting unknown keys; inline DSNs or tokens in configuration.
+- **Evidence:** [config.go](../../internal/config/config.go), [config_test.go](../../internal/config/config_test.go), [deploy-guard.example.toml](../../examples/deploy-guard.example.toml), issue #57.
+- **Revisit when:** A new configuration schema version requires breaking changes (`version` > 1).
