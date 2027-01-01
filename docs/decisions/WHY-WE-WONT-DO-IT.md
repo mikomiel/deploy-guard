@@ -91,7 +91,7 @@ Never rewrite an entry: supersede it with a new one.
 - **Evidence:** [AGENTS.md](../../AGENTS.md), [SECURITY.md](../../SECURITY.md), [check_public.py](../../scripts/check_public.py), issue #6; `WHY-006`.
 - **Revisit when:** Never weaken this.
 
-## WONT-010: No runtime coupling to pr-guard, merge-guard or an embedded approval broker
+## WONT-010: No runtime coupling to pr-guard, ExactMerge or an embedded approval broker
 
 - **Status:** active, 2026-12-30
 - **Decision:** Stay runtime-independent from sibling guards and verify signed external grants via a narrow port (planned, issue #8) instead of issuing approvals in-process.

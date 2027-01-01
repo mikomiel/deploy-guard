@@ -126,10 +126,10 @@ Never rewrite an entry: supersede it with a new one.
 ## WHY-014: Human maintainer merges code, policy and decision ledgers
 
 - **Status:** active, 2026-12-30
-- **Decision:** Limit `.github/merge-guard.toml` auto-merge to top-level docs/examples (`README.md`, `CHANGELOG.md`, `docs/*.md`, `examples/*.yaml`, `skills/deploy-guard/SKILL.md`). Code, build/release files, workflows, security docs, release/fork PRs, and `docs/decisions/` require a human maintainer merge after exact-head app approval and green checks. In force.
+- **Decision:** Limit `.github/exactmerge.toml` auto-merge to top-level docs/examples (`README.md`, `CHANGELOG.md`, `docs/*.md`, `examples/*.yaml`, `skills/deploy-guard/SKILL.md`). Code, build/release files, workflows, security docs, release/fork PRs, and `docs/decisions/` require a human maintainer merge after exact-head app approval and green checks. In force.
 - **Why:** A human maintainer owns executable code, policy, and what the project does or refuses to do.
 - **Rejected:** Broad `docs/**` auto-merge covering `docs/decisions/` or code.
-- **Evidence:** [merge-guard.toml](../../.github/merge-guard.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md), PR #10.
+- **Evidence:** [exactmerge.toml](../../.github/exactmerge.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md), PR #10.
 - **Revisit when:** The maintainer explicitly changes the merge allowlist.
 
 ## WHY-015: Detached per-scope supervisor wrapped in transient systemd services
