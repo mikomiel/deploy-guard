@@ -1,11 +1,13 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,10 +19,11 @@ import (
 // resource reservation held by another request.
 var ErrReservationConflict = errors.New("reservation conflict")
 
-// Reconcile aligns database rows and resource reservations with the committed
-// WAL and observed live execution scopes in two passes. Pass 1 adopts terminal
-// events and releases unstarted claims so their locks are freed before Pass 2
-// marks uncertain or reattaches running requests and reconciles their locks.
+// Reconcile aligns database rows, callers, and resource reservations with the
+// committed WAL and observed live execution scopes in three passes. Pass 1
+// adopts terminal events and releases unstarted claims so their locks are freed
+// before Pass 2 marks uncertain or reattaches running requests and reconciles
+// their locks. Pass 3 synthesizes and synchronizes pre-claim queue state.
 func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now time.Time) ([]wal.ReconcileAction, error) {
 	if s.wal == nil {
 		return nil, ErrWALRequired
@@ -31,15 +34,17 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 		var ids []string
 		stateByID := map[string]contract.RequestState{}
 		deployRefByID := map[string]string{}
+		supersededByID := map[string]string{}
 		existing := map[string]bool{}
-		if err := s.queryTx(ctx, tx, "SELECT id, state, deploy_ref FROM requests ORDER BY id ASC", nil, func(r *sql.Rows) error {
-			var id, st, ref string
-			if err := r.Scan(&id, &st, &ref); err != nil {
+		if err := s.queryTx(ctx, tx, "SELECT id, state, deploy_ref, superseded_by FROM requests ORDER BY id ASC", nil, func(r *sql.Rows) error {
+			var id, st, ref, sup string
+			if err := r.Scan(&id, &st, &ref, &sup); err != nil {
 				return err
 			}
 			ids = append(ids, id)
 			stateByID[id] = contract.RequestState(st)
 			deployRefByID[id] = ref
+			supersededByID[id] = sup
 			existing[id] = true
 			return nil
 		}); err != nil {
@@ -51,22 +56,78 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 		}); err != nil {
 			return fmt.Errorf("load reservations for reconcile: %w", err)
 		}
+		callersByID := map[string][]wal.CallerRecord{}
+		if err := s.queryTx(ctx, tx,
+			"SELECT request_id, caller_id, idempotency_key, canceled FROM request_callers ORDER BY request_id ASC, caller_id ASC, idempotency_key ASC",
+			nil,
+			func(r *sql.Rows) error {
+				var reqID, cID, iKey string
+				var canceled int
+				if err := r.Scan(&reqID, &cID, &iKey, &canceled); err != nil {
+					return err
+				}
+				callersByID[reqID] = append(callersByID[reqID], wal.CallerRecord{
+					CallerID:       cID,
+					IdempotencyKey: iKey,
+					Canceled:       canceled != 0,
+				})
+				return nil
+			},
+		); err != nil {
+			return fmt.Errorf("load callers for reconcile: %w", err)
+		}
 		snapshots := make([]wal.DBSnapshot, 0, len(ids))
 		for _, id := range ids {
 			snapshots = append(snapshots, wal.DBSnapshot{
-				RequestID: id,
-				State:     stateByID[id],
-				DeployRef: deployRefByID[id],
-				Resources: resByID[id],
+				RequestID:    id,
+				State:        stateByID[id],
+				DeployRef:    deployRefByID[id],
+				SupersededBy: supersededByID[id],
+				Resources:    resByID[id],
+				Callers:      callersByID[id],
 			})
 		}
 
 		events := s.wal.Events()
-		fold := foldWALEvents(events)
+		fold, _ := foldWALWithCallers(events)
 		planned, err := wal.PlanReconciliation(events, snapshots, liveScopes)
 		if err != nil {
 			return err
 		}
+
+		// Pre-allocate deterministic FIFO created_seq values for all synthesized rows.
+		var toInsert []wal.ReconcileAction
+		for _, act := range planned {
+			if existing[act.RequestID] {
+				continue
+			}
+			switch act.Kind {
+			case wal.ActionAdoptTerminal, wal.ActionMarkUncertain, wal.ActionReattachRunning, wal.ActionSyncQueue:
+				toInsert = append(toInsert, act)
+			case wal.ActionReleaseUnstartedClaim:
+				if act.RequestMeta != nil {
+					toInsert = append(toInsert, act)
+				}
+			}
+		}
+		seqFor := make(map[string]int64, len(toInsert))
+		if len(toInsert) > 0 {
+			var maxSeq int64
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(created_seq), 0) FROM requests").Scan(&maxSeq); err != nil {
+				return fmt.Errorf("read max created_seq: %w", err)
+			}
+			slices.SortFunc(toInsert, func(a, b wal.ReconcileAction) int {
+				if c := cmp.Compare(a.FirstSeq, b.FirstSeq); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.RequestID, b.RequestID)
+			})
+			for _, act := range toInsert {
+				maxSeq++
+				seqFor[act.RequestID] = maxSeq
+			}
+		}
+
 		applied := make([]wal.ReconcileAction, 0, len(planned))
 
 		// Pass 1: adopt terminal events and release unstarted claims first.
@@ -78,15 +139,17 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 					return fmt.Errorf("marshal unresolved plans for %s: %w", act.RequestID, err)
 				}
 				if !existing[act.RequestID] {
-					var synthRes []string
-					if st := fold[act.RequestID]; st != nil {
-						synthRes = st.resources
+					synthRes := act.RequestResources
+					if len(synthRes) == 0 {
+						if st := fold[act.RequestID]; st != nil {
+							synthRes = st.resources
+						}
 					}
 					resJSON, err := marshalStringSlice(synthRes)
 					if err != nil {
 						return fmt.Errorf("marshal resources for %s: %w", act.RequestID, err)
 					}
-					if err := s.insertReconciledTx(ctx, tx, act, resJSON, plansJSON, ts); err != nil {
+					if err := s.insertReconciledTx(ctx, tx, act, seqFor[act.RequestID], resJSON, plansJSON, ts); err != nil {
 						return err
 					}
 				} else {
@@ -100,10 +163,17 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 						cols = append(cols, "deploy_ref = ?")
 						args = append(args, act.DeployRef)
 					}
+					if act.SupersededBy != "" {
+						cols = append(cols, "superseded_by = ?")
+						args = append(args, act.SupersededBy)
+					}
 					cols = append(cols, "updated_at = ?")
 					args = append(args, ts, act.RequestID)
 					if err := s.execTx(ctx, tx, "UPDATE requests SET "+strings.Join(cols, ", ")+" WHERE id = ?", args...); err != nil {
 						return fmt.Errorf("adopt terminal %s: %w", act.RequestID, err)
+					}
+					if err := s.syncCallersTx(ctx, tx, act.RequestID, act.Callers, ts); err != nil {
+						return err
 					}
 				}
 				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
@@ -126,14 +196,27 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				applied = append(applied, act)
 			case wal.ActionReleaseUnstartedClaim:
 				if !existing[act.RequestID] {
-					continue
-				}
-				if err := s.execTx(
-					ctx, tx,
-					"UPDATE requests SET state = ?, outcome = '', updated_at = ? WHERE id = ?",
-					string(contract.StateQueued), ts, act.RequestID,
-				); err != nil {
-					return fmt.Errorf("release unstarted claim %s: %w", act.RequestID, err)
+					if act.RequestMeta == nil {
+						continue
+					}
+					resJSON, err := marshalStringSlice(act.RequestResources)
+					if err != nil {
+						return fmt.Errorf("marshal resources for %s: %w", act.RequestID, err)
+					}
+					if err := s.insertReconciledTx(ctx, tx, act, seqFor[act.RequestID], resJSON, "[]", ts); err != nil {
+						return err
+					}
+				} else {
+					if err := s.execTx(
+						ctx, tx,
+						"UPDATE requests SET state = ?, outcome = '', updated_at = ? WHERE id = ?",
+						string(contract.StateQueued), ts, act.RequestID,
+					); err != nil {
+						return fmt.Errorf("release unstarted claim %s: %w", act.RequestID, err)
+					}
+					if err := s.syncCallersTx(ctx, tx, act.RequestID, act.Callers, ts); err != nil {
+						return err
+					}
 				}
 				if err := s.execTx(ctx, tx, "DELETE FROM reservations WHERE request_id = ?", act.RequestID); err != nil {
 					return fmt.Errorf("release reservations for %s: %w", act.RequestID, err)
@@ -148,11 +231,15 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				continue
 			}
 			if !existing[act.RequestID] {
-				resJSON, err := marshalStringSlice(act.Resources)
+				synthRes := act.Resources
+				if len(synthRes) == 0 && len(act.RequestResources) > 0 {
+					synthRes = act.RequestResources
+				}
+				resJSON, err := marshalStringSlice(synthRes)
 				if err != nil {
 					return fmt.Errorf("marshal resources for %s: %w", act.RequestID, err)
 				}
-				if err := s.insertReconciledTx(ctx, tx, act, resJSON, "[]", ts); err != nil {
+				if err := s.insertReconciledTx(ctx, tx, act, seqFor[act.RequestID], resJSON, "[]", ts); err != nil {
 					return err
 				}
 			} else {
@@ -171,9 +258,40 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				if err := s.execTx(ctx, tx, "UPDATE requests SET "+strings.Join(cols, ", ")+" WHERE id = ?", args...); err != nil {
 					return fmt.Errorf("reconcile %s: %w", act.RequestID, err)
 				}
+				if err := s.syncCallersTx(ctx, tx, act.RequestID, act.Callers, ts); err != nil {
+					return err
+				}
 			}
 			if err := s.reconcileLocksTx(ctx, tx, act, ts); err != nil {
 				return err
+			}
+			applied = append(applied, act)
+		}
+
+		// Pass 3: synthesize and synchronize pre-claim queue state.
+		for _, act := range planned {
+			if act.Kind != wal.ActionSyncQueue {
+				continue
+			}
+			if !existing[act.RequestID] {
+				resJSON, err := marshalStringSlice(act.RequestResources)
+				if err != nil {
+					return fmt.Errorf("marshal resources for %s: %w", act.RequestID, err)
+				}
+				if err := s.insertReconciledTx(ctx, tx, act, seqFor[act.RequestID], resJSON, "[]", ts); err != nil {
+					return err
+				}
+			} else {
+				if err := s.execTx(
+					ctx, tx,
+					"UPDATE requests SET state = ?, updated_at = ? WHERE id = ?",
+					string(act.TargetState), ts, act.RequestID,
+				); err != nil {
+					return fmt.Errorf("sync queue %s: %w", act.RequestID, err)
+				}
+				if err := s.syncCallersTx(ctx, tx, act.RequestID, act.Callers, ts); err != nil {
+					return err
+				}
 			}
 			applied = append(applied, act)
 		}
@@ -187,11 +305,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 	return actions, nil
 }
 
-func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.ReconcileAction, resJSON, plansJSON, ts string) error {
-	var nextSeq int64
-	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(created_seq), 0) + 1 FROM requests").Scan(&nextSeq); err != nil {
-		return fmt.Errorf("allocate created_seq for %s: %w", act.RequestID, err)
-	}
+func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.ReconcileAction, seq int64, resJSON, plansJSON, ts string) error {
 	callerID := "wal-reconcile"
 	idemKey := "wal-reconcile:" + act.RequestID
 	class, prio := string(contract.ClassOperator), 0
@@ -200,6 +314,11 @@ func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.Reco
 	joinKey := ""
 	callerRef := ""
 	deployRef := act.DeployRef
+	notBeforeStr := ""
+	createdAtStr := ts
+	if !act.CreatedAt.IsZero() {
+		createdAtStr = act.CreatedAt.UTC().Format(fixedTimeLayout)
+	}
 	if m := act.RequestMeta; m != nil {
 		p, err := m.Class.Priority()
 		if err != nil {
@@ -217,6 +336,7 @@ func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.Reco
 		if deployRef == "" {
 			deployRef = m.CallerDeployRef
 		}
+		notBeforeStr = formatOptionalTime(m.NotBefore)
 	} else if deployRef != "" {
 		class, prio = string(contract.ClassDeploy), 1
 	}
@@ -229,31 +349,36 @@ func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.Reco
 			id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
 			join_key, caller_deploy_ref, deploy_ref, resources_json, state, outcome, not_before, reason, superseded_by,
 			unresolved_plans_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?, ?)`,
-		act.RequestID, nextSeq, callerID, idemKey, class, prio, op, target, joinKey, callerRef, deployRef, resJSON,
-		string(act.TargetState), string(act.Outcome), act.Reason, plansJSON, ts, ts,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		act.RequestID, seq, callerID, idemKey, class, prio, op, target, joinKey, callerRef, deployRef, resJSON,
+		string(act.TargetState), string(act.Outcome), notBeforeStr, act.Reason, act.SupersededBy, plansJSON, createdAtStr, ts,
 	); err != nil {
 		return fmt.Errorf("insert reconciled request %s: %w", act.RequestID, err)
 	}
-	if m := act.RequestMeta; m != nil {
-		callers := m.Callers
+	callers := act.Callers
+	if len(callers) == 0 && act.RequestMeta != nil {
+		callers = act.RequestMeta.Callers
 		if len(callers) == 0 {
-			callers = []wal.CallerRecord{{CallerID: m.CallerID, IdempotencyKey: m.IdempotencyKey}}
+			callers = []wal.CallerRecord{{CallerID: act.RequestMeta.CallerID, IdempotencyKey: act.RequestMeta.IdempotencyKey}}
 		}
-		for _, c := range callers {
-			canceled := 0
-			if c.Canceled {
-				canceled = 1
-			}
-			if err := s.execTx(
-				ctx, tx,
-				`INSERT INTO request_callers (request_id, caller_id, idempotency_key, canceled, created_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT (request_id, caller_id, idempotency_key) DO NOTHING`,
-				act.RequestID, c.CallerID, c.IdempotencyKey, canceled, ts,
-			); err != nil {
-				return fmt.Errorf("insert reconciled caller (%s, %s) for %s: %w", c.CallerID, c.IdempotencyKey, act.RequestID, err)
-			}
+	}
+	return s.syncCallersTx(ctx, tx, act.RequestID, callers, createdAtStr)
+}
+
+func (s *Store) syncCallersTx(ctx context.Context, tx *sql.Tx, requestID string, callers []wal.CallerRecord, createdAtStr string) error {
+	for _, c := range callers {
+		canceled := 0
+		if c.Canceled {
+			canceled = 1
+		}
+		if err := s.execTx(
+			ctx, tx,
+			`INSERT INTO request_callers (request_id, caller_id, idempotency_key, canceled, created_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT (request_id, caller_id, idempotency_key) DO UPDATE SET canceled = excluded.canceled`,
+			requestID, c.CallerID, c.IdempotencyKey, canceled, createdAtStr,
+		); err != nil {
+			return fmt.Errorf("sync reconciled caller (%s, %s) for %s: %w", c.CallerID, c.IdempotencyKey, requestID, err)
 		}
 	}
 	return nil

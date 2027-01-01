@@ -57,18 +57,23 @@ func (e *CorruptError) Unwrap() error {
 type EventKind string
 
 const (
-	EventClaim     EventKind = "claim"
-	EventReserve   EventKind = "reserve"
-	EventStart     EventKind = "start"
-	EventUncertain EventKind = "uncertain"
-	EventTerminal  EventKind = "terminal"
-	EventOverride  EventKind = "override"
+	EventEnqueue      EventKind = "enqueue"
+	EventJoin         EventKind = "join"
+	EventApprove      EventKind = "approve"
+	EventCancelCaller EventKind = "cancel_caller"
+	EventClaim        EventKind = "claim"
+	EventReserve      EventKind = "reserve"
+	EventStart        EventKind = "start"
+	EventUncertain    EventKind = "uncertain"
+	EventTerminal     EventKind = "terminal"
+	EventOverride     EventKind = "override"
 )
 
 // Valid reports whether k is a recognized event kind.
 func (k EventKind) Valid() bool {
 	switch k {
-	case EventClaim, EventReserve, EventStart, EventUncertain, EventTerminal, EventOverride:
+	case EventEnqueue, EventJoin, EventApprove, EventCancelCaller,
+		EventClaim, EventReserve, EventStart, EventUncertain, EventTerminal, EventOverride:
 		return true
 	default:
 		return false
@@ -82,8 +87,9 @@ type CallerRecord struct {
 	Canceled       bool   `json:"canceled,omitzero"`
 }
 
-// RequestMetadata preserves full request and caller metadata on EventClaim so
-// failover synthesis onto an empty standby retains idempotency and routing data.
+// RequestMetadata preserves full request and caller metadata on EventEnqueue
+// and EventClaim so failover synthesis onto an empty standby retains queue
+// ordering, idempotency, and routing data.
 type RequestMetadata struct {
 	CallerID        string                `json:"caller_id"`
 	IdempotencyKey  string                `json:"idempotency_key"`
@@ -92,6 +98,7 @@ type RequestMetadata struct {
 	TargetKey       string                `json:"target_key"`
 	JoinKey         string                `json:"join_key,omitzero"`
 	CallerDeployRef string                `json:"caller_deploy_ref,omitzero"`
+	NotBefore       time.Time             `json:"not_before,omitzero"`
 	Callers         []CallerRecord        `json:"callers,omitzero"`
 }
 
@@ -105,8 +112,10 @@ type Event struct {
 	Outcome           contract.Outcome      `json:"outcome,omitzero"`
 	TargetKey         string                `json:"target_key,omitzero"`
 	DeployRef         string                `json:"deploy_ref,omitzero"`
+	SupersededBy      string                `json:"superseded_by,omitzero"`
 	LatchFailedDeploy bool                  `json:"latch_failed_deploy,omitzero"`
 	RequestMeta       *RequestMetadata      `json:"request_meta,omitzero"`
+	Caller            *CallerRecord         `json:"caller,omitzero"`
 	Resources         []string              `json:"resources,omitzero"`
 	Reason            string                `json:"reason,omitzero"`
 	UnresolvedPlans   []string              `json:"unresolved_plans,omitzero"`
@@ -123,6 +132,10 @@ func cloneRequestMeta(m *RequestMetadata) *RequestMetadata {
 
 func cloneEvent(ev Event) Event {
 	ev.RequestMeta = cloneRequestMeta(ev.RequestMeta)
+	if ev.Caller != nil {
+		cp := *ev.Caller
+		ev.Caller = &cp
+	}
 	ev.Resources = slices.Clone(ev.Resources)
 	ev.UnresolvedPlans = slices.Clone(ev.UnresolvedPlans)
 	return ev
@@ -173,6 +186,20 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	if ev.DeployRef != "" && ev.TargetKey == "" {
 		return fmt.Errorf("%w: deploy_ref requires target_key", ErrInvalidEvent)
 	}
+	if ev.SupersededBy != "" {
+		if !validOptionalText(ev.SupersededBy) {
+			return fmt.Errorf("%w: invalid superseded_by %q", ErrInvalidEvent, ev.SupersededBy)
+		}
+		if ev.SupersededBy == ev.RequestID {
+			return fmt.Errorf("%w: superseded_by equals request_id %q", ErrInvalidEvent, ev.RequestID)
+		}
+		if ev.Kind != EventTerminal || ev.State != contract.StateSuperseded {
+			return fmt.Errorf("%w: superseded_by only allowed on terminal superseded event", ErrInvalidEvent)
+		}
+	}
+	if ev.Kind == EventTerminal && ev.State == contract.StateSuperseded && ev.SupersededBy == "" {
+		return fmt.Errorf("%w: terminal superseded event requires superseded_by", ErrInvalidEvent)
+	}
 	if ev.LatchFailedDeploy {
 		if ev.Kind != EventTerminal {
 			return fmt.Errorf("%w: latch_failed_deploy requires terminal event", ErrInvalidEvent)
@@ -185,24 +212,88 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		}
 	}
 	if ev.RequestMeta != nil {
-		if ev.Kind != EventClaim {
-			return fmt.Errorf("%w: request_meta only allowed on %q, got %q", ErrInvalidEvent, EventClaim, ev.Kind)
+		if ev.Kind != EventEnqueue && ev.Kind != EventClaim {
+			return fmt.Errorf("%w: request_meta only allowed on %q or %q, got %q", ErrInvalidEvent, EventEnqueue, EventClaim, ev.Kind)
 		}
 		if err := validateRequestMeta(ev.RequestMeta); err != nil {
 			return err
 		}
 	}
-	if requireCanonical && len(ev.Resources) > 0 {
-		canon, err := contract.CanonicalResources(ev.Resources...)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+	if ev.Caller != nil {
+		if ev.Kind != EventJoin && ev.Kind != EventCancelCaller {
+			return fmt.Errorf("%w: caller only allowed on %q or %q, got %q", ErrInvalidEvent, EventJoin, EventCancelCaller, ev.Kind)
 		}
-		if !slices.Equal(ev.Resources, canon) {
-			return fmt.Errorf("%w: resources must be canonical", ErrInvalidEvent)
+		if err := validateCallerRecord(*ev.Caller); err != nil {
+			return err
+		}
+		if ev.Caller.Canceled {
+			return fmt.Errorf("%w: caller.canceled must be false on %q", ErrInvalidEvent, ev.Kind)
+		}
+	}
+	if len(ev.Resources) > 0 {
+		if ev.Kind != EventEnqueue && ev.Kind != EventReserve && ev.Kind != EventUncertain {
+			return fmt.Errorf("%w: resources not allowed on %q", ErrInvalidEvent, ev.Kind)
+		}
+		if requireCanonical {
+			canon, err := contract.CanonicalResources(ev.Resources...)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidEvent, err)
+			}
+			if !slices.Equal(ev.Resources, canon) {
+				return fmt.Errorf("%w: resources must be canonical", ErrInvalidEvent)
+			}
 		}
 	}
 
 	switch ev.Kind {
+	case EventEnqueue:
+		if ev.RequestMeta == nil {
+			return fmt.Errorf("%w: enqueue requires request_meta", ErrInvalidEvent)
+		}
+		if ev.State != contract.StateQueued && ev.State != contract.StateWaitingApproval {
+			return fmt.Errorf("%w: enqueue requires state queued or waiting_approval, got %q", ErrInvalidEvent, ev.State)
+		}
+		if ev.Outcome != "" {
+			return fmt.Errorf("%w: enqueue must not set outcome %q", ErrInvalidEvent, ev.Outcome)
+		}
+		if len(ev.Resources) == 0 {
+			return fmt.Errorf("%w: enqueue requires resources", ErrInvalidEvent)
+		}
+		if ev.Reason != "" {
+			return fmt.Errorf("%w: enqueue must not set reason", ErrInvalidEvent)
+		}
+		if len(ev.UnresolvedPlans) > 0 {
+			return fmt.Errorf("%w: enqueue must not set unresolved_plans", ErrInvalidEvent)
+		}
+		if len(ev.RequestMeta.Callers) > 0 {
+			want := CallerRecord{CallerID: ev.RequestMeta.CallerID, IdempotencyKey: ev.RequestMeta.IdempotencyKey}
+			if len(ev.RequestMeta.Callers) != 1 || ev.RequestMeta.Callers[0] != want {
+				return fmt.Errorf("%w: enqueue request_meta.callers must match primary uncanceled caller", ErrInvalidEvent)
+			}
+		}
+	case EventJoin:
+		if ev.Caller == nil {
+			return fmt.Errorf("%w: join requires caller", ErrInvalidEvent)
+		}
+		if ev.State != "" || ev.Outcome != "" || len(ev.Resources) != 0 || ev.Reason != "" || len(ev.UnresolvedPlans) != 0 {
+			return fmt.Errorf("%w: join must only set caller", ErrInvalidEvent)
+		}
+	case EventApprove:
+		if ev.State != "" || ev.Outcome != "" || len(ev.Resources) != 0 || ev.Reason != "" || len(ev.UnresolvedPlans) != 0 {
+			return fmt.Errorf("%w: approve must not set state, outcome, resources, reason, or unresolved_plans", ErrInvalidEvent)
+		}
+	case EventCancelCaller:
+		if ev.Caller == nil {
+			return fmt.Errorf("%w: cancel_caller requires caller", ErrInvalidEvent)
+		}
+		if len(ev.Resources) != 0 || ev.Reason != "" || len(ev.UnresolvedPlans) != 0 {
+			return fmt.Errorf("%w: cancel_caller must not set resources, reason, or unresolved_plans", ErrInvalidEvent)
+		}
+		partial := ev.State == "" && ev.Outcome == ""
+		final := ev.State == contract.StateCanceled && ev.Outcome == contract.OutcomeCanceled
+		if !partial && !final {
+			return fmt.Errorf("%w: cancel_caller requires empty or canceled state/outcome, got (%q, %q)", ErrInvalidEvent, ev.State, ev.Outcome)
+		}
 	case EventReserve:
 		if len(ev.Resources) == 0 {
 			return fmt.Errorf("%w: reserve requires resources", ErrInvalidEvent)
@@ -232,6 +323,13 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	return nil
 }
 
+func validateCallerRecord(c CallerRecord) error {
+	if c.CallerID == "" || !validOptionalText(c.CallerID) || c.IdempotencyKey == "" || !validOptionalText(c.IdempotencyKey) {
+		return fmt.Errorf("%w: invalid caller entry (%q, %q)", ErrInvalidEvent, c.CallerID, c.IdempotencyKey)
+	}
+	return nil
+}
+
 func validateRequestMeta(m *RequestMetadata) error {
 	for _, field := range []struct {
 		name, val string
@@ -257,7 +355,7 @@ func validateRequestMeta(m *RequestMetadata) error {
 	type callerKey struct{ caller, key string }
 	seen := make(map[callerKey]struct{}, len(m.Callers))
 	for _, c := range m.Callers {
-		if c.CallerID == "" || !validOptionalText(c.CallerID) || c.IdempotencyKey == "" || !validOptionalText(c.IdempotencyKey) {
+		if err := validateCallerRecord(c); err != nil {
 			return fmt.Errorf("%w: invalid request_meta.callers entry (%q, %q)", ErrInvalidEvent, c.CallerID, c.IdempotencyKey)
 		}
 		ck := callerKey{c.CallerID, c.IdempotencyKey}
@@ -456,6 +554,9 @@ func (l *Log) Append(ctx context.Context, ev Event) (Event, error) {
 		ev.Time = time.Now().UTC()
 	} else {
 		ev.Time = ev.Time.UTC()
+	}
+	if ev.RequestMeta != nil && !ev.RequestMeta.NotBefore.IsZero() {
+		ev.RequestMeta.NotBefore = ev.RequestMeta.NotBefore.UTC()
 	}
 	if len(ev.Resources) > 0 {
 		canon, err := contract.CanonicalResources(ev.Resources...)

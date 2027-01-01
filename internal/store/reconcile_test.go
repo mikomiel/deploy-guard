@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/store"
@@ -367,11 +368,8 @@ func runReconcileSuite(t *testing.T, newH func(*testing.T, bool) recH) {
 
 	t.Run("fail_closed_terminal_db_without_wal_terminal", func(t *testing.T) {
 		h := newH(t, true)
-		id := h.q("t", tcChk, "host:t")
-		if _, err := h.s.Supersede(tcCtx, id, "other", "dup", tcT0); err != nil {
-			h.Fatal(err)
-		}
-		h.evC(id)
+		h.insertRow("req-term-only", 200, contract.StateSuperseded, `["host:t"]`, "dup", "[]")
+		h.evC("req-term-only")
 		acts, err := h.s.Reconcile(tcCtx, nil, tcT0)
 		if acts != nil || !errors.Is(err, tcInv) {
 			h.Fatalf("got (%v, %v), want (nil, ErrInvalidTransition)", acts, err)
@@ -716,4 +714,414 @@ func TestLoneClaimSkipsJoinAndPreservesCallers(t *testing.T) {
 			t.Fatalf("replay %s = (%+v, %v), want reused %s", tc.caller, replay, err, tc.wantID)
 		}
 	}
+}
+
+func TestPreClaimQueueFailoverSQLite(t *testing.T) {
+	runPreClaimQueueFailoverSuite(t, func(t *testing.T) (func(t *testing.T) *store.Store, *wal.Log) {
+		t.Helper()
+		dir := t.TempDir()
+		w := openWAL(t, dir, true)
+		counter := 0
+		openDB := func(t *testing.T) *store.Store {
+			t.Helper()
+			counter++
+			p := filepath.Join(dir, "pc-"+strconv.Itoa(counter)+".sqlite")
+			s, err := store.OpenSQLite(tcCtx, p, w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}
+		return openDB, w
+	})
+}
+
+func TestPreClaimQueueFailoverPostgres(t *testing.T) {
+	dsn := os.Getenv("DEPLOY_GUARD_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("DEPLOY_GUARD_TEST_PG_DSN is not set")
+	}
+	reset := func(t *testing.T) {
+		t.Helper()
+		execDB(t, "pgx", dsn, "DROP TABLE IF EXISTS reservations,request_callers,failed_deploys,requests,schema_migrations")
+	}
+	t.Cleanup(func() { reset(t) })
+	runPreClaimQueueFailoverSuite(t, func(t *testing.T) (func(t *testing.T) *store.Store, *wal.Log) {
+		t.Helper()
+		reset(t)
+		w := openWAL(t, t.TempDir(), true)
+		var prev *store.Store
+		openDB := func(t *testing.T) *store.Store {
+			t.Helper()
+			if prev != nil {
+				if err := prev.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reset(t)
+			}
+			s, err := store.OpenPostgres(tcCtx, dsn, w)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prev = s
+			t.Cleanup(func() {
+				if prev == s {
+					_ = s.Close()
+				}
+			})
+			return s
+		}
+		return openDB, w
+	})
+}
+
+func runPreClaimQueueFailoverSuite(t *testing.T, newEnv func(*testing.T) (func(*testing.T) *store.Store, *wal.Log)) {
+	t.Run("empty_standby_preserves_queue_fifo_not_before_callers_and_terminals", func(t *testing.T) {
+		openDB, w := newEnv(t)
+		db1 := openDB(t)
+		nb := tcT0.Add(10 * time.Minute)
+
+		// Enqueue FIFO pair (delayed first, ready second) to verify created_seq order and NotBefore.
+		delayed, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-d1", IdempotencyKey: "k-d1", Operation: "deploy", TargetKey: "svc-d1",
+			Class: contract.ClassDeploy, Resources: []string{"host:d1"}, NotBefore: nb, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ready, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-r1", IdempotencyKey: "k-r1", Operation: "deploy", TargetKey: "svc-r1",
+			Class: contract.ClassDeploy, Resources: []string{"host:r1"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// waiting_approval stays waiting_approval; approved becomes queued.
+		waitStay, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-w1", IdempotencyKey: "k-w1", Operation: "deploy", TargetKey: "svc-w1",
+			Class: contract.ClassDeploy, Resources: []string{"host:w1"}, NeedsApproval: true, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitApproved, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-w2", IdempotencyKey: "k-w2", Operation: "deploy", TargetKey: "svc-w2",
+			Class: contract.ClassDeploy, Resources: []string{"host:w2"}, NeedsApproval: true, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db1.Approve(tcCtx, waitApproved.Request.ID, tcT0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Join + partial cancel stays queued with c1 canceled and c2 active.
+		partCan, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-p1", IdempotencyKey: "k-p1", Operation: "deploy", TargetKey: "svc-p",
+			JoinKey: "join-p", Class: contract.ClassDeploy, Resources: []string{"host:p"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-p2", IdempotencyKey: "k-p2", Operation: "deploy", TargetKey: "svc-p",
+			JoinKey: "join-p", Class: contract.ClassDeploy, Resources: []string{"host:p"}, Now: tcT0,
+		}); err != nil || !j.Joined || j.Request.ID != partCan.Request.ID {
+			t.Fatalf("join partCan = (%+v, %v)", j, err)
+		}
+		if cr, err := db1.CancelCaller(tcCtx, partCan.Request.ID, "c-p1", "k-p1", tcT0); err != nil || cr.RequestCanceled {
+			t.Fatalf("partial cancel = (%+v, %v)", cr, err)
+		}
+
+		// Join + partial + final cancel -> canceled tombstone (never executed on db2).
+		fullCan, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-f1", IdempotencyKey: "k-f1", Operation: "deploy", TargetKey: "svc-f",
+			JoinKey: "join-f", Class: contract.ClassDeploy, Resources: []string{"host:f"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-f2", IdempotencyKey: "k-f2", Operation: "deploy", TargetKey: "svc-f",
+			JoinKey: "join-f", Class: contract.ClassDeploy, Resources: []string{"host:f"}, Now: tcT0,
+		}); err != nil || !j.Joined || j.Request.ID != fullCan.Request.ID {
+			t.Fatalf("join fullCan = (%+v, %v)", j, err)
+		}
+		if _, err := db1.CancelCaller(tcCtx, fullCan.Request.ID, "c-f1", "k-f1", tcT0); err != nil {
+			t.Fatal(err)
+		}
+		if cr, err := db1.CancelCaller(tcCtx, fullCan.Request.ID, "c-f2", "k-f2", tcT0); err != nil || !cr.RequestCanceled {
+			t.Fatalf("final cancel = (%+v, %v)", cr, err)
+		}
+
+		// Supersede, Refuse, Expire pre-claim terminals.
+		supReq, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-sup", IdempotencyKey: "k-sup", Operation: "deploy", TargetKey: "svc-sup",
+			Class: contract.ClassDeploy, Resources: []string{"host:sup"}, NotBefore: nb, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db1.Supersede(tcCtx, supReq.Request.ID, ready.Request.ID, "replaced", tcT0); err != nil {
+			t.Fatal(err)
+		}
+		refReq, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-ref", IdempotencyKey: "k-ref", Operation: "deploy", TargetKey: "svc-ref",
+			Class: contract.ClassDeploy, Resources: []string{"host:ref"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db1.Refuse(tcCtx, refReq.Request.ID, "denied", tcT0); err != nil {
+			t.Fatal(err)
+		}
+		expReq, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-exp", IdempotencyKey: "k-exp", Operation: "deploy", TargetKey: "svc-exp",
+			Class: contract.ClassDeploy, Resources: []string{"host:exp"}, NeedsApproval: true, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db1.Expire(tcCtx, expReq.Request.ID, "timed out", tcT0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Enqueue + lone EventClaim (no EventReserve) restores as queued on empty db2.
+		loneReq, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "c-lone", IdempotencyKey: "k-lone", Operation: "deploy", TargetKey: "svc-lone",
+			Class: contract.ClassDeploy, Resources: []string{"host:lone"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Append(tcCtx, wal.Event{Time: tcT0, Kind: wal.EventClaim, RequestID: loneReq.Request.ID}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Fail over to empty db2 sharing the same WAL.
+		db2 := openDB(t)
+		if _, err := db2.Reconcile(tcCtx, nil, tcT0); err != nil {
+			t.Fatalf("db2.Reconcile: %v", err)
+		}
+		if again, err := db2.Reconcile(tcCtx, nil, tcT0); err != nil || again == nil || len(again) != 0 {
+			t.Fatalf("second db2.Reconcile = (%#v, %v), want empty non-nil", again, err)
+		}
+
+		// FIFO queue order matches db1 enqueue order.
+		q, err := db2.ListQueue(tcCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotQ := make([]string, len(q))
+		for i, r := range q {
+			gotQ[i] = r.ID
+		}
+		wantQ := []string{delayed.Request.ID, ready.Request.ID, waitStay.Request.ID, waitApproved.Request.ID, partCan.Request.ID, loneReq.Request.ID}
+		if !slices.Equal(gotQ, wantQ) {
+			t.Fatalf("db2 ListQueue = %v, want %v", gotQ, wantQ)
+		}
+
+		// Pre-claim terminals preserved with resources, reason, superseded_by, not_before.
+		if r, err := db2.Get(tcCtx, supReq.Request.ID); err != nil || r.State != contract.StateSuperseded ||
+			r.SupersededBy != ready.Request.ID || r.Reason != "replaced" || !r.NotBefore.Equal(nb) ||
+			!slices.Equal(r.Resources, []string{"host:sup"}) {
+			t.Fatalf("db2 supReq = (%+v, %v)", r, err)
+		}
+		if r, err := db2.Get(tcCtx, refReq.Request.ID); err != nil || r.State != contract.StateRefused || r.Outcome != tcRf || r.Reason != "denied" {
+			t.Fatalf("db2 refReq = (%+v, %v)", r, err)
+		}
+		if r, err := db2.Get(tcCtx, expReq.Request.ID); err != nil || r.State != contract.StateExpired || r.Outcome != tcCa || r.Reason != "timed out" {
+			t.Fatalf("db2 expReq = (%+v, %v)", r, err)
+		}
+		if r, err := db2.Get(tcCtx, fullCan.Request.ID); err != nil || r.State != contract.StateCanceled || r.Outcome != tcCa ||
+			!slices.Equal(r.Resources, []string{"host:f"}) {
+			t.Fatalf("db2 fullCan = (%+v, %v)", r, err)
+		}
+		for _, pair := range [][2]string{{"c-f1", "k-f1"}, {"c-f2", "k-f2"}} {
+			replay, err := db2.Enqueue(tcCtx, store.EnqueueInput{
+				CallerID: pair[0], IdempotencyKey: pair[1], Operation: "deploy", TargetKey: "svc-f",
+				JoinKey: "join-f", Class: contract.ClassDeploy, Resources: []string{"host:f"}, Now: tcT0,
+			})
+			if err != nil || !replay.Reused || replay.Request.ID != fullCan.Request.ID || replay.Request.State != contract.StateCanceled {
+				t.Fatalf("replay %v = (%+v, %v)", pair, replay, err)
+			}
+		}
+
+		// Canceling the remaining active caller on partCan cancels it on db2.
+		if cr, err := db2.CancelCaller(tcCtx, partCan.Request.ID, "c-p2", "k-p2", tcT0); err != nil || !cr.RequestCanceled {
+			t.Fatalf("db2 cancel c-p2 = (%+v, %v)", cr, err)
+		}
+
+		// ClaimNext skips delayed (NotBefore), waiting_approval, and canceled requests.
+		var claimed []string
+		for range 3 {
+			c, err := db2.ClaimNext(tcCtx, tcT0)
+			if err != nil || !c.Claimed {
+				t.Fatalf("db2 ClaimNext = (%+v, %v)", c, err)
+			}
+			claimed = append(claimed, c.Request.ID)
+		}
+		wantClaimed := []string{ready.Request.ID, waitApproved.Request.ID, loneReq.Request.ID}
+		if !slices.Equal(claimed, wantClaimed) {
+			t.Fatalf("db2 claimed = %v, want %v", claimed, wantClaimed)
+		}
+		if c, err := db2.ClaimNext(tcCtx, tcT0); err != nil || c.Claimed {
+			t.Fatalf("expected no more claimable requests at t0, got (%+v, %v)", c, err)
+		}
+		if c, err := db2.ClaimNext(tcCtx, nb); err != nil || !c.Claimed || c.Request.ID != delayed.Request.ID {
+			t.Fatalf("expected delayed claimable at nb, got (%+v, %v)", c, err)
+		}
+	})
+
+	t.Run("lagging_standby_syncs_final_cancel_approve_join_and_partial_cancel", func(t *testing.T) {
+		openDB, w := newEnv(t)
+		db := openDB(t)
+
+		// Case 1: DB has queued(c1); WAL adds join(c2) + cancel(c1) + final cancel(c2).
+		rCan, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "l-c1", IdempotencyKey: "l-k1", Operation: "deploy", TargetKey: "svc-lc",
+			JoinKey: "join-lc", Class: contract.ClassDeploy, Resources: []string{"host:lc"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Case 2: DB has waiting_approval; WAL adds approve.
+		rApp, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "l-a1", IdempotencyKey: "l-ak1", Operation: "deploy", TargetKey: "svc-la",
+			Class: contract.ClassDeploy, Resources: []string{"host:la"}, NeedsApproval: true, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Case 3: DB has queued(c1); WAL adds join(c2) so canceling c1 must NOT cancel the request.
+		rJoin, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "l-j1", IdempotencyKey: "l-jk1", Operation: "deploy", TargetKey: "svc-lj",
+			JoinKey: "join-lj", Class: contract.ClassDeploy, Resources: []string{"host:lj"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Case 4: DB has queued(c1, c2); WAL adds partial cancel(c1) so canceling c2 cancels the request.
+		rPart, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "l-p1", IdempotencyKey: "l-pk1", Operation: "deploy", TargetKey: "svc-lp",
+			JoinKey: "join-lp", Class: contract.ClassDeploy, Resources: []string{"host:lp"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "l-p2", IdempotencyKey: "l-pk2", Operation: "deploy", TargetKey: "svc-lp",
+			JoinKey: "join-lp", Class: contract.ClassDeploy, Resources: []string{"host:lp"}, Now: tcT0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inject WAL-ahead events simulating a lagging standby DB snapshot.
+		for _, ev := range []wal.Event{
+			{Time: tcT0, Kind: wal.EventJoin, RequestID: rCan.Request.ID, Caller: &wal.CallerRecord{CallerID: "l-c2", IdempotencyKey: "l-k2"}},
+			{Time: tcT0, Kind: wal.EventCancelCaller, RequestID: rCan.Request.ID, Caller: &wal.CallerRecord{CallerID: "l-c1", IdempotencyKey: "l-k1"}},
+			{Time: tcT0, Kind: wal.EventCancelCaller, RequestID: rCan.Request.ID, Caller: &wal.CallerRecord{CallerID: "l-c2", IdempotencyKey: "l-k2"}, State: contract.StateCanceled, Outcome: contract.OutcomeCanceled},
+			{Time: tcT0, Kind: wal.EventApprove, RequestID: rApp.Request.ID},
+			{Time: tcT0, Kind: wal.EventJoin, RequestID: rJoin.Request.ID, Caller: &wal.CallerRecord{CallerID: "l-j2", IdempotencyKey: "l-jk2"}},
+			{Time: tcT0, Kind: wal.EventCancelCaller, RequestID: rPart.Request.ID, Caller: &wal.CallerRecord{CallerID: "l-p1", IdempotencyKey: "l-pk1"}},
+		} {
+			if _, err := w.Append(tcCtx, ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Unreconciled WAL-ahead mutations fail closed.
+		if _, err := db.ClaimNext(tcCtx, tcT0); !errors.Is(err, tcRec) {
+			t.Fatalf("ClaimNext before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+		if _, err := db.CancelCaller(tcCtx, rJoin.Request.ID, "l-j1", "l-jk1", tcT0); !errors.Is(err, tcRec) {
+			t.Fatalf("CancelCaller(rJoin) before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+		if _, err := db.Approve(tcCtx, rApp.Request.ID, tcT0); !errors.Is(err, tcRec) {
+			t.Fatalf("Approve(rApp) before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+
+		if _, err := db.Reconcile(tcCtx, nil, tcT0); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		if again, err := db.Reconcile(tcCtx, nil, tcT0); err != nil || again == nil || len(again) != 0 {
+			t.Fatalf("second Reconcile = (%#v, %v), want empty non-nil", again, err)
+		}
+
+		if r, err := db.Get(tcCtx, rCan.Request.ID); err != nil || r.State != contract.StateCanceled {
+			t.Fatalf("rCan = (%+v, %v), want canceled", r, err)
+		}
+		if r, err := db.Get(tcCtx, rApp.Request.ID); err != nil || r.State != contract.StateQueued {
+			t.Fatalf("rApp = (%+v, %v), want queued", r, err)
+		}
+		// Canceling l-j1 must leave rJoin queued because l-j2 was restored from WAL.
+		if cr, err := db.CancelCaller(tcCtx, rJoin.Request.ID, "l-j1", "l-jk1", tcT0); err != nil || cr.RequestCanceled {
+			t.Fatalf("CancelCaller(l-j1) = (%+v, %v), want partial cancel", cr, err)
+		}
+		// Canceling l-p2 must cancel rPart because l-p1 was marked canceled from WAL.
+		if cr, err := db.CancelCaller(tcCtx, rPart.Request.ID, "l-p2", "l-pk2", tcT0); err != nil || !cr.RequestCanceled {
+			t.Fatalf("CancelCaller(l-p2) = (%+v, %v), want full cancel", cr, err)
+		}
+		// ClaimNext claims rApp and rJoin, never rCan or rPart.
+		var got []string
+		for range 2 {
+			c, err := db.ClaimNext(tcCtx, tcT0)
+			if err != nil || !c.Claimed {
+				t.Fatalf("ClaimNext = (%+v, %v)", c, err)
+			}
+			got = append(got, c.Request.ID)
+		}
+		if !slices.Equal(got, []string{rApp.Request.ID, rJoin.Request.ID}) {
+			t.Fatalf("claimed = %v, want [%s %s]", got, rApp.Request.ID, rJoin.Request.ID)
+		}
+	})
+
+	t.Run("closed_wal_rejects_pre_claim_mutations", func(t *testing.T) {
+		openDB, w := newEnv(t)
+		db := openDB(t)
+		rJoin, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "cw-1", IdempotencyKey: "ck-1", Operation: "deploy", TargetKey: "svc-cw",
+			JoinKey: "join-cw", Class: contract.ClassDeploy, Resources: []string{"host:cw"}, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rWait, err := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "cw-w", IdempotencyKey: "ck-w", Operation: "deploy", TargetKey: "svc-cw-w",
+			Class: contract.ClassDeploy, Resources: []string{"host:cw-w"}, NeedsApproval: true, Now: tcT0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, eEnq := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "cw-new", IdempotencyKey: "ck-new", Operation: "deploy", TargetKey: "svc-new",
+			Class: contract.ClassDeploy, Resources: []string{"host:new"}, Now: tcT0,
+		})
+		_, eJoin := db.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: "cw-2", IdempotencyKey: "ck-2", Operation: "deploy", TargetKey: "svc-cw",
+			JoinKey: "join-cw", Class: contract.ClassDeploy, Resources: []string{"host:cw"}, Now: tcT0,
+		})
+		_, eApp := db.Approve(tcCtx, rWait.Request.ID, tcT0)
+		_, eCan := db.CancelCaller(tcCtx, rJoin.Request.ID, "cw-1", "ck-1", tcT0)
+		_, eSup := db.Supersede(tcCtx, rJoin.Request.ID, rWait.Request.ID, "dup", tcT0)
+		_, eRef := db.Refuse(tcCtx, rJoin.Request.ID, "no", tcT0)
+		_, eExp := db.Expire(tcCtx, rWait.Request.ID, "old", tcT0)
+		for _, err := range []error{eEnq, eJoin, eApp, eCan, eSup, eRef, eExp} {
+			if !errors.Is(err, wal.ErrClosed) {
+				t.Fatalf("expected wal.ErrClosed, got %v", err)
+			}
+		}
+		if g, err := db.Get(tcCtx, rJoin.Request.ID); err != nil || g.State != contract.StateQueued {
+			t.Fatalf("rJoin mutated: (%+v, %v)", g, err)
+		}
+		if g, err := db.Get(tcCtx, rWait.Request.ID); err != nil || g.State != contract.StateWaitingApproval {
+			t.Fatalf("rWait mutated: (%+v, %v)", g, err)
+		}
+	})
 }

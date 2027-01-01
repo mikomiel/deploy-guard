@@ -145,6 +145,11 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 
 	var result EnqueueResult
 	err = s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var fold map[string]*walSummary
+		var byCaller map[callerKey]string
+		if s.wal != nil {
+			fold, byCaller = foldWALWithCallers(s.wal.Events())
+		}
 		var existingID string
 		lookupErr := tx.QueryRowContext(
 			ctx,
@@ -156,6 +161,19 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 			req, getErr := s.getRequestTx(ctx, tx, existingID)
 			if getErr != nil {
 				return getErr
+			}
+			if s.wal != nil {
+				if walID, ok := byCaller[callerKey{in.CallerID, in.IdempotencyKey}]; ok && walID != existingID {
+					return recErr("wal caller (%s, %s) bound to %s", in.CallerID, in.IdempotencyKey, walID)
+				}
+				if st := fold[existingID]; st != nil {
+					if (st.terminal && !req.State.IsTerminal()) ||
+						(st.approved && req.State == contract.StateWaitingApproval) ||
+						((st.reserved || st.started || st.uncertain) && (req.State == contract.StateQueued || req.State == contract.StateWaitingApproval)) ||
+						(st.uncertain && req.State != contract.StateUncertain) {
+						return recErr("wal ahead for %s", existingID)
+					}
+				}
 			}
 			if req.Class != in.Class ||
 				req.Operation != in.Operation ||
@@ -172,13 +190,15 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 		if !errors.Is(lookupErr, sql.ErrNoRows) {
 			return fmt.Errorf("lookup caller: %w", lookupErr)
 		}
+		if s.wal != nil {
+			if walID, ok := byCaller[callerKey{in.CallerID, in.IdempotencyKey}]; ok {
+				return recErr("wal caller (%s, %s) ahead for %s", in.CallerID, in.IdempotencyKey, walID)
+			}
+		}
 
 		if in.JoinKey != "" && !in.NeedsApproval {
-			var fold map[string]*walSummary
-			if s.wal != nil {
-				fold = s.foldWAL()
-			}
 			var joinID string
+			seenCand := map[string]bool{}
 			if err := s.queryTx(
 				ctx,
 				tx,
@@ -199,9 +219,14 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 					if err := r.Scan(&candID); err != nil {
 						return err
 					}
+					seenCand[candID] = true
+					st := fold[candID]
+					if st != nil && (st.terminal || st.reserved || st.started || st.uncertain) {
+						return recErr("wal ahead for join candidate %s", candID)
+					}
 					// Never join onto a queued request whose claim already reached the WAL,
 					// or its Claim Event.RequestMeta snapshot would omit this caller.
-					if joinID == "" && fold[candID] == nil {
+					if joinID == "" && (st == nil || !st.claimed) {
 						joinID = candID
 					}
 					return nil
@@ -209,7 +234,36 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 			); err != nil {
 				return fmt.Errorf("lookup joinable request: %w", err)
 			}
+			if joinID == "" && s.wal != nil {
+				for id, st := range fold {
+					if seenCand[id] || !st.enqueued || st.terminal || st.claimed || st.reserved || st.started || st.uncertain {
+						continue
+					}
+					if st.queueState == contract.StateQueued &&
+						st.joinKey == in.JoinKey &&
+						st.class == in.Class &&
+						st.operation == in.Operation &&
+						st.targetKey == in.TargetKey &&
+						st.callerDeployRef == in.DeployRef &&
+						slices.Equal(st.enqueuedResources, canon) {
+						return recErr("wal joinable request %s ahead of db", id)
+					}
+				}
+			}
 			if joinID != "" {
+				if s.wal != nil {
+					if _, err := s.wal.Append(ctx, wal.Event{
+						Time:      now,
+						Kind:      wal.EventJoin,
+						RequestID: joinID,
+						Caller: &wal.CallerRecord{
+							CallerID:       in.CallerID,
+							IdempotencyKey: in.IdempotencyKey,
+						},
+					}); err != nil {
+						return err
+					}
+				}
 				if err := s.insertCallerTx(ctx, tx, joinID, in.CallerID, in.IdempotencyKey, nowStr); err != nil {
 					return err
 				}
@@ -233,6 +287,27 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 		state := contract.StateQueued
 		if in.NeedsApproval {
 			state = contract.StateWaitingApproval
+		}
+		if s.wal != nil {
+			if _, err := s.wal.Append(ctx, wal.Event{
+				Time:      now,
+				Kind:      wal.EventEnqueue,
+				RequestID: id,
+				State:     state,
+				Resources: canon,
+				RequestMeta: &wal.RequestMetadata{
+					CallerID:        in.CallerID,
+					IdempotencyKey:  in.IdempotencyKey,
+					Class:           in.Class,
+					Operation:       in.Operation,
+					TargetKey:       in.TargetKey,
+					JoinKey:         in.JoinKey,
+					CallerDeployRef: in.DeployRef,
+					NotBefore:       notBefore,
+				},
+			}); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(
 			ctx,
@@ -356,10 +431,29 @@ func (s *Store) Approve(ctx context.Context, requestID string, now time.Time) (R
 		var getErr error
 		req, getErr = s.getRequestTx(ctx, tx, requestID)
 		if getErr != nil {
+			if errors.Is(getErr, ErrNotFound) && s.wal != nil && s.foldWAL()[requestID] != nil {
+				return recErr("wal ahead for missing request %s", requestID)
+			}
 			return getErr
 		}
 		if err := contract.ValidateTransition(req.State, contract.StateQueued, contract.TransitionOptions{}); err != nil {
 			return err
+		}
+		if s.wal != nil {
+			st := s.foldWAL()[requestID]
+			if st != nil && (st.approved || st.claimed || st.reserved || st.started || st.uncertain || st.terminal) {
+				return recErr("wal ahead for %s", requestID)
+			}
+			if st != nil && st.enqueued && st.initialState != contract.StateWaitingApproval {
+				return recErr("wal enqueue state ahead for %s", requestID)
+			}
+			if _, err := s.wal.Append(ctx, wal.Event{
+				Time:      normNow,
+				Kind:      wal.EventApprove,
+				RequestID: requestID,
+			}); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(
 			ctx,
@@ -389,7 +483,13 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 	if err := requireNonEmptyTrimmed("caller_id", callerID); err != nil {
 		return CancelResult{}, err
 	}
+	if err := validateOptionalText("caller_id", callerID); err != nil {
+		return CancelResult{}, err
+	}
 	if err := requireNonEmptyTrimmed("idempotency_key", idempotencyKey); err != nil {
+		return CancelResult{}, err
+	}
+	if err := validateOptionalText("idempotency_key", idempotencyKey); err != nil {
 		return CancelResult{}, err
 	}
 	normNow := normalizeNow(now)
@@ -397,15 +497,22 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 
 	var res CancelResult
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var st *walSummary
+		if s.wal != nil {
+			st = s.foldWAL()[requestID]
+		}
 		req, getErr := s.getRequestTx(ctx, tx, requestID)
 		if getErr != nil {
+			if errors.Is(getErr, ErrNotFound) && st != nil {
+				return recErr("wal ahead for missing request %s", requestID)
+			}
 			return getErr
 		}
 		if req.State != contract.StateWaitingApproval && req.State != contract.StateQueued {
 			return fmt.Errorf("%w: request %s is in state %s", ErrCannotCancel, requestID, req.State)
 		}
-		if err := s.ensureNoWALActivity(requestID); err != nil {
-			return err
+		if st != nil && (st.claimed || st.reserved || st.started || st.uncertain || st.terminal) {
+			return recErr("wal ahead for %s", requestID)
 		}
 
 		var canceled int
@@ -415,10 +522,60 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 			requestID, callerID, idempotencyKey,
 		).Scan(&canceled)
 		if errors.Is(err, sql.ErrNoRows) {
+			if st != nil {
+				if _, inWAL := st.callers[callerKey{callerID, idempotencyKey}]; inWAL {
+					return recErr("wal caller (%s, %s) ahead for %s", callerID, idempotencyKey, requestID)
+				}
+			}
 			return fmt.Errorf("%w: caller (%s, %s) on request %s", ErrNotFound, callerID, idempotencyKey, requestID)
 		}
 		if err != nil {
 			return fmt.Errorf("lookup caller for cancel: %w", err)
+		}
+		if err := s.checkWALCallersMatchDB(ctx, tx, requestID, st); err != nil {
+			return err
+		}
+
+		var activeCount int64
+		if err := tx.QueryRowContext(
+			ctx,
+			s.rebind("SELECT COUNT(*) FROM request_callers WHERE request_id = ? AND canceled = 0"),
+			requestID,
+		).Scan(&activeCount); err != nil {
+			return fmt.Errorf("count active callers: %w", err)
+		}
+		if canceled == 1 && activeCount > 0 {
+			res = CancelResult{
+				Request:         req,
+				CallerOutcome:   contract.OutcomeCanceled,
+				RequestCanceled: false,
+			}
+			return nil
+		}
+
+		willCancelRequest := (canceled == 0 && activeCount == 1) || (canceled == 1 && activeCount == 0)
+		if willCancelRequest {
+			if err := contract.ValidateTransition(req.State, contract.StateCanceled, contract.TransitionOptions{}); err != nil {
+				return err
+			}
+		}
+		if s.wal != nil {
+			ev := wal.Event{
+				Time:      normNow,
+				Kind:      wal.EventCancelCaller,
+				RequestID: requestID,
+				Caller: &wal.CallerRecord{
+					CallerID:       callerID,
+					IdempotencyKey: idempotencyKey,
+				},
+			}
+			if willCancelRequest {
+				ev.State = contract.StateCanceled
+				ev.Outcome = contract.OutcomeCanceled
+			}
+			if _, err := s.wal.Append(ctx, ev); err != nil {
+				return err
+			}
 		}
 
 		if canceled == 0 {
@@ -430,26 +587,13 @@ func (s *Store) CancelCaller(ctx context.Context, requestID, callerID, idempoten
 				return fmt.Errorf("mark caller canceled: %w", err)
 			}
 		}
-
-		var remaining int64
-		if err := tx.QueryRowContext(
-			ctx,
-			s.rebind("SELECT COUNT(*) FROM request_callers WHERE request_id = ? AND canceled = 0"),
-			requestID,
-		).Scan(&remaining); err != nil {
-			return fmt.Errorf("count active callers: %w", err)
-		}
-		if remaining > 0 {
+		if !willCancelRequest {
 			res = CancelResult{
 				Request:         req,
 				CallerOutcome:   contract.OutcomeCanceled,
 				RequestCanceled: false,
 			}
 			return nil
-		}
-
-		if err := contract.ValidateTransition(req.State, contract.StateCanceled, contract.TransitionOptions{}); err != nil {
-			return err
 		}
 		if _, err := tx.ExecContext(
 			ctx,

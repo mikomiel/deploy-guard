@@ -280,11 +280,17 @@ func TestAppendCanceledContextAndConcurrent(t *testing.T) {
 
 func FuzzParseRecord(f *testing.F) {
 	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`))
+	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"enqueue","request_id":"req-1","state":"queued","resources":["host:a"],"request_meta":{"caller_id":"c1","idempotency_key":"k1","class":"deploy","operation":"deploy","target_key":"svc"}}`))
+	f.Add(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"join","request_id":"req-1","caller":{"caller_id":"c2","idempotency_key":"k2"}}`))
+	f.Add(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"approve","request_id":"req-1"}`))
+	f.Add(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"cancel_caller","request_id":"req-1","caller":{"caller_id":"c1","idempotency_key":"k1"},"state":"canceled","outcome":"canceled"}`))
 	f.Add(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"reserve","request_id":"req-1","resources":["a","b"]}`))
 	f.Add(makeFrame(`{"seq":3,"time":"2026-05-01T12:00:00Z","kind":"terminal","request_id":"req-1","state":"succeeded","outcome":"ok"}`))
+	f.Add(makeFrame(`{"seq":3,"time":"2026-05-01T12:00:00Z","kind":"terminal","request_id":"req-1","state":"superseded","outcome":"canceled","superseded_by":"req-2"}`))
 	f.Add([]byte("not-a-valid-frame\n"))
 	f.Add(bytes.TrimSuffix(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`), []byte("\n")))
 	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1","unknown":1}`))
+	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"cancel_caller","request_id":"req-1","caller":{"caller_id":"c1","idempotency_key":"k1","canceled":true}}`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		ev, err := wal.ParseRecord(data)
@@ -386,6 +392,131 @@ func TestRequestMetaRoundtripAndValidation(t *testing.T) {
 				CallerID: "c", IdempotencyKey: "k", Class: contract.ClassDeploy, Operation: "op", TargetKey: tooLong,
 			}},
 		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := reopened.Append(ctx, tc.ev); !errors.Is(err, wal.ErrInvalidEvent) {
+				t.Fatalf("Append(%s) err = %v, want ErrInvalidEvent", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestPreClaimEventsRoundtripAndValidation(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "preclaim.wal")
+	log, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	baseTime := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	notBeforeLocal := time.Date(2026, 6, 1, 12, 30, 0, 0, time.FixedZone("UTC+2", 2*3600))
+	wantNotBefore := notBeforeLocal.UTC()
+
+	caller2 := &wal.CallerRecord{CallerID: "c-2", IdempotencyKey: "k-2"}
+	enqMeta := &wal.RequestMetadata{
+		CallerID:        "c-1",
+		IdempotencyKey:  "k-1",
+		Class:           contract.ClassDeploy,
+		Operation:       "deploy-app",
+		TargetKey:       "svc-alpha",
+		JoinKey:         "join-alpha",
+		CallerDeployRef: "ref-1",
+		NotBefore:       notBeforeLocal,
+		Callers:         []wal.CallerRecord{{CallerID: "c-1", IdempotencyKey: "k-1"}},
+	}
+	events := []wal.Event{
+		{Time: baseTime, Kind: wal.EventEnqueue, RequestID: "req-1", State: contract.StateWaitingApproval, Resources: []string{"svc:b", "svc:a", "svc:b"}, RequestMeta: enqMeta},
+		{Time: baseTime, Kind: wal.EventApprove, RequestID: "req-1"},
+		{Time: baseTime, Kind: wal.EventJoin, RequestID: "req-1", Caller: caller2},
+		{Time: baseTime, Kind: wal.EventCancelCaller, RequestID: "req-1", Caller: &wal.CallerRecord{CallerID: "c-1", IdempotencyKey: "k-1"}},
+		{Time: baseTime, Kind: wal.EventCancelCaller, RequestID: "req-1", Caller: caller2, State: contract.StateCanceled, Outcome: contract.OutcomeCanceled},
+		{Time: baseTime, Kind: wal.EventTerminal, RequestID: "req-2", State: contract.StateSuperseded, Outcome: contract.OutcomeCanceled, SupersededBy: "req-3", Reason: "replaced"},
+	}
+
+	var appended []wal.Event
+	for i, ev := range events {
+		got, err := log.Append(ctx, ev)
+		if err != nil {
+			t.Fatalf("Append[%d]: %v", i, err)
+		}
+		appended = append(appended, got)
+	}
+	// Mutating caller pointers and returned values must not leak into the log.
+	caller2.CallerID = "tampered-input"
+	enqMeta.CallerID = "tampered-meta"
+	appended[2].Caller.CallerID = "tampered-returned"
+	appended[0].Resources[0] = "tampered-res"
+
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := wal.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got := reopened.Events()
+	if len(got) != len(events) {
+		t.Fatalf("len(events) = %d, want %d", len(got), len(events))
+	}
+	if !slices.Equal(got[0].Resources, []string{"svc:a", "svc:b"}) ||
+		got[0].RequestMeta.CallerID != "c-1" ||
+		!got[0].RequestMeta.NotBefore.Equal(wantNotBefore) ||
+		got[0].RequestMeta.NotBefore.Location() != time.UTC {
+		t.Fatalf("unexpected reopened enqueue: %+v (%+v)", got[0], got[0].RequestMeta)
+	}
+	if got[2].Caller == nil || got[2].Caller.CallerID != "c-2" || got[2].Caller.IdempotencyKey != "k-2" {
+		t.Fatalf("unexpected reopened join caller: %+v", got[2].Caller)
+	}
+	if got[4].State != contract.StateCanceled || got[4].Outcome != contract.OutcomeCanceled || got[4].Caller.CallerID != "c-2" {
+		t.Fatalf("unexpected reopened final cancel: %+v", got[4])
+	}
+	if got[5].SupersededBy != "req-3" || got[5].State != contract.StateSuperseded {
+		t.Fatalf("unexpected reopened superseded terminal: %+v", got[5])
+	}
+
+	validMeta := func() *wal.RequestMetadata {
+		return &wal.RequestMetadata{
+			CallerID: "c-1", IdempotencyKey: "k-1", Class: contract.ClassDeploy, Operation: "op", TargetKey: "t",
+		}
+	}
+	badCases := []struct {
+		name string
+		ev   wal.Event
+	}{
+		{"enqueue_missing_meta", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, Resources: []string{"h:a"}}},
+		{"enqueue_missing_resources", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, RequestMeta: validMeta()}},
+		{"enqueue_bad_state", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateRunning, Resources: []string{"h:a"}, RequestMeta: validMeta()}},
+		{"enqueue_with_outcome", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, Outcome: contract.OutcomeOK, Resources: []string{"h:a"}, RequestMeta: validMeta()}},
+		{"enqueue_with_reason", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, Reason: "x", Resources: []string{"h:a"}, RequestMeta: validMeta()}},
+		{"enqueue_with_plans", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, UnresolvedPlans: []string{"p"}, Resources: []string{"h:a"}, RequestMeta: validMeta()}},
+		{"enqueue_mismatched_callers", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, Resources: []string{"h:a"}, RequestMeta: &wal.RequestMetadata{
+			CallerID: "c-1", IdempotencyKey: "k-1", Class: contract.ClassDeploy, Operation: "op", TargetKey: "t",
+			Callers: []wal.CallerRecord{{CallerID: "c-2", IdempotencyKey: "k-2"}},
+		}}},
+		{"enqueue_canceled_primary_caller", wal.Event{Kind: wal.EventEnqueue, RequestID: "r", State: contract.StateQueued, Resources: []string{"h:a"}, RequestMeta: &wal.RequestMetadata{
+			CallerID: "c-1", IdempotencyKey: "k-1", Class: contract.ClassDeploy, Operation: "op", TargetKey: "t",
+			Callers: []wal.CallerRecord{{CallerID: "c-1", IdempotencyKey: "k-1", Canceled: true}},
+		}}},
+		{"join_missing_caller", wal.Event{Kind: wal.EventJoin, RequestID: "r"}},
+		{"join_caller_canceled", wal.Event{Kind: wal.EventJoin, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k", Canceled: true}}},
+		{"join_with_state", wal.Event{Kind: wal.EventJoin, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}, State: contract.StateQueued}},
+		{"join_with_resources", wal.Event{Kind: wal.EventJoin, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}, Resources: []string{"h:a"}}},
+		{"approve_with_state", wal.Event{Kind: wal.EventApprove, RequestID: "r", State: contract.StateQueued}},
+		{"approve_with_resources", wal.Event{Kind: wal.EventApprove, RequestID: "r", Resources: []string{"h:a"}}},
+		{"cancel_missing_caller", wal.Event{Kind: wal.EventCancelCaller, RequestID: "r"}},
+		{"cancel_caller_canceled_flag", wal.Event{Kind: wal.EventCancelCaller, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k", Canceled: true}}},
+		{"cancel_partial_with_outcome", wal.Event{Kind: wal.EventCancelCaller, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}, Outcome: contract.OutcomeCanceled}},
+		{"cancel_final_wrong_outcome", wal.Event{Kind: wal.EventCancelCaller, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}, State: contract.StateCanceled, Outcome: contract.OutcomeRefused}},
+		{"cancel_wrong_state", wal.Event{Kind: wal.EventCancelCaller, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}, State: contract.StateFailed, Outcome: contract.OutcomeCanceled}},
+		{"cancel_with_resources", wal.Event{Kind: wal.EventCancelCaller, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}, Resources: []string{"h:a"}}},
+		{"superseded_missing_by", wal.Event{Kind: wal.EventTerminal, RequestID: "r", State: contract.StateSuperseded, Outcome: contract.OutcomeCanceled}},
+		{"superseded_self", wal.Event{Kind: wal.EventTerminal, RequestID: "r", State: contract.StateSuperseded, Outcome: contract.OutcomeCanceled, SupersededBy: "r"}},
+		{"superseded_by_on_failed", wal.Event{Kind: wal.EventTerminal, RequestID: "r", State: contract.StateFailed, Outcome: contract.OutcomeCanceled, SupersededBy: "r2"}},
+		{"caller_on_claim", wal.Event{Kind: wal.EventClaim, RequestID: "r", Caller: &wal.CallerRecord{CallerID: "c", IdempotencyKey: "k"}}},
+		{"resources_on_start", wal.Event{Kind: wal.EventStart, RequestID: "r", Resources: []string{"h:a"}}},
+		{"meta_on_approve", wal.Event{Kind: wal.EventApprove, RequestID: "r", RequestMeta: validMeta()}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {
