@@ -170,7 +170,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 					if (st.terminal && !req.State.IsTerminal()) ||
 						(st.approved && req.State == contract.StateWaitingApproval) ||
 						((st.reserved || st.started || st.uncertain) && (req.State == contract.StateQueued || req.State == contract.StateWaitingApproval)) ||
-						(st.uncertain && req.State != contract.StateUncertain) {
+						(st.uncertain && !st.terminal && req.State != contract.StateUncertain) {
 						return recErr("wal ahead for %s", existingID)
 					}
 				}
