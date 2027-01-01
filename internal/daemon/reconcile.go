@@ -2,10 +2,14 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
+	"github.com/mikomiel/deploy-guard/internal/scope"
 	"github.com/mikomiel/deploy-guard/internal/store"
 )
 
@@ -41,8 +45,10 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("list active requests: %w", listErr)
 	}
 
+	activeSet := make(map[string]bool, len(active))
 	var firstErr error
 	for _, req := range active {
+		activeSet[req.ID] = true
 		if err := ctx.Err(); err != nil {
 			c.setHealth(false, true)
 			return err
@@ -79,6 +85,56 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 				firstErr = uErr
 			}
 		}
+	}
+
+	// Fail closed if any live scope belongs to a non-active request.
+	for _, id := range slices.Sorted(maps.Keys(live)) {
+		if !live[id] || activeSet[id] {
+			continue
+		}
+		_, stillLive, rErr := c.backend.Reattach(ctx, id)
+		if rErr != nil && !errors.Is(rErr, scope.ErrScopeNotFound) {
+			err := fmt.Errorf("reattach live scope %s not in active set: %w", id, rErr)
+			if firstErr == nil {
+				firstErr = err
+			}
+			c.emit(Event{
+				Time:      c.now(),
+				Kind:      EventUncertain,
+				RequestID: id,
+				Detail:    "failed to recheck live scope outside active set",
+				Err:       err.Error(),
+			})
+			continue
+		}
+		if !stillLive {
+			continue
+		}
+		var (
+			req    store.Request
+			getErr error
+		)
+		c.withStore(func(s *store.Store) {
+			req, getErr = s.Get(ctx, id)
+		})
+		var err error
+		if getErr != nil {
+			err = fmt.Errorf("live scope %s missing from active set: %w", id, getErr)
+		} else {
+			err = fmt.Errorf("%w: live scope %s belongs to non-active request (state=%s)", contract.ErrInvalidTransition, id, req.State)
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		c.emit(Event{
+			Time:      c.now(),
+			Kind:      EventUncertain,
+			RequestID: id,
+			State:     req.State,
+			Outcome:   req.Outcome,
+			Detail:    "live scope observed for non-active request",
+			Err:       err.Error(),
+		})
 	}
 
 	if firstErr != nil {

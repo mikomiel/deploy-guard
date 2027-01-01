@@ -347,6 +347,9 @@ func TestCoordinatorHappyPathAndEvents(t *testing.T) {
 	}
 
 	// Verify Run closes subscriber channels cleanly on exit.
+	h.backend.mu.Lock()
+	h.backend.scopes[req.ID].live = false
+	h.backend.mu.Unlock()
 	runCtx, cancel := context.WithCancel(ctx)
 	allCh, allUnsub := h.coord.Subscribe("")
 	defer allUnsub()
@@ -1458,6 +1461,149 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 		snapAfter, err := h.coord.Snapshot(ctx)
 		if err != nil || !snapAfter.Healthy || snapAfter.NeedsReconcile || len(snapAfter.Reservations) != 0 {
 			t.Fatalf("snap after reconcile = (%+v, %v), want healthy with no locks", snapAfter, err)
+		}
+	})
+
+	t.Run("override_serializes_with_launch_and_reconcile_rejects_terminal_live_scope", func(t *testing.T) {
+		ctx := context.Background()
+
+		// 1. Override arriving during Resolve prevents MarkStarted and Backend.Start.
+		hRes := newHarness(t, false)
+		rRes := hRes.enqueue("ov-resolve", contract.ClassDeploy, "svc-ovr-res", "host:ovres.example.test")
+		inResolve := make(chan struct{})
+		releaseResolve := make(chan struct{})
+		hRes.resolver.onResolve = func(r store.Request) {
+			if r.ID == rRes.ID {
+				close(inResolve)
+				<-releaseResolve
+			}
+		}
+		stepDone := make(chan error, 1)
+		go func() {
+			_, err := hRes.coord.Step(ctx)
+			stepDone <- err
+		}()
+		<-inResolve
+
+		ovDone := make(chan error, 1)
+		go func() {
+			_, err := hRes.coord.Override(ctx, rRes.ID, "cancel before start", contract.OutcomeCanceled)
+			ovDone <- err
+		}()
+		select {
+		case err := <-ovDone:
+			t.Fatalf("Override returned early while launch in progress: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releaseResolve)
+		if err := <-stepDone; err != nil {
+			t.Fatalf("Step err = %v, want nil", err)
+		}
+		if err := <-ovDone; err != nil {
+			t.Fatalf("Override err = %v, want nil", err)
+		}
+		if starts, _ := hRes.backend.counts(); starts != 0 {
+			t.Fatalf("expected 0 starts when override raced Resolve, got %d", starts)
+		}
+		gotRes, err := hRes.st.Get(ctx, rRes.ID)
+		if err != nil || gotRes.State != contract.StateFailed || gotRes.Outcome != contract.OutcomeCanceled {
+			t.Fatalf("row = (%+v, %v), want failed/canceled", gotRes, err)
+		}
+		if locks, err := hRes.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("locks = (%v, %v), want empty", locks, err)
+		}
+
+		// 2. Override arriving after MarkStarted and during Backend.Start waits for
+		// watcher registration, stops the newly launched scope, and commits cleanly.
+		hLaunch := newHarness(t, false)
+		rLaunch := hLaunch.enqueue("ov-launch", contract.ClassDeploy, "svc-ovr-launch", "host:ovlaunch.example.test")
+		stLaunch := newFakeScope(rLaunch.ID, false, nil)
+		stLaunch.handle.waitFn = func(ctx context.Context) (scope.RunResult, error) {
+			select {
+			case <-stLaunch.stopCh:
+				return scope.RunResult{RequestID: rLaunch.ID, ExitState: scope.ExitProven, Stopped: true}, nil
+			case <-ctx.Done():
+				return scope.RunResult{}, ctx.Err()
+			}
+		}
+		hLaunch.backend.put(rLaunch.ID, stLaunch)
+		enteredStart := make(chan struct{})
+		releaseStart := make(chan struct{})
+		hLaunch.backend.startFn = func(_ context.Context, id string, _ scope.ExecSpec, _ driver.Request) (daemon.ScopeHandle, error) {
+			sawWALStart := false
+			for _, ev := range hLaunch.walLog.Events() {
+				if ev.RequestID == id && ev.Kind == wal.EventStart {
+					sawWALStart = true
+				}
+			}
+			if !sawWALStart {
+				return nil, errors.New("expected WAL EventStart before Backend.Start")
+			}
+			close(enteredStart)
+			<-releaseStart
+			hLaunch.backend.mu.Lock()
+			stLaunch.live = true
+			hLaunch.backend.mu.Unlock()
+			return stLaunch.handle, nil
+		}
+
+		stepDone2 := make(chan error, 1)
+		go func() {
+			_, err := hLaunch.coord.Step(ctx)
+			stepDone2 <- err
+		}()
+		<-enteredStart
+
+		ovDone2 := make(chan error, 1)
+		go func() {
+			_, err := hLaunch.coord.Override(ctx, rLaunch.ID, "cancel during start", contract.OutcomeCanceled)
+			ovDone2 <- err
+		}()
+		select {
+		case err := <-ovDone2:
+			t.Fatalf("Override returned early while Backend.Start in progress: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releaseStart)
+		if err := <-stepDone2; err != nil {
+			t.Fatalf("Step(2) err = %v, want nil", err)
+		}
+		if err := <-ovDone2; err != nil {
+			t.Fatalf("Override(2) err = %v, want nil", err)
+		}
+		starts2, stops2 := hLaunch.backend.counts()
+		if starts2 != 1 || stops2 != 1 {
+			t.Fatalf("counts = (starts=%d, stops=%d), want (1, 1)", starts2, stops2)
+		}
+		hLaunch.backend.mu.Lock()
+		stillLive := stLaunch.live
+		hLaunch.backend.mu.Unlock()
+		if stillLive {
+			t.Fatalf("expected launched scope stopped by serialized override")
+		}
+		gotLaunch, err := hLaunch.st.Get(ctx, rLaunch.ID)
+		if err != nil || gotLaunch.State != contract.StateFailed || gotLaunch.Outcome != contract.OutcomeCanceled {
+			t.Fatalf("row = (%+v, %v), want failed/canceled", gotLaunch, err)
+		}
+		if locks, err := hLaunch.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("locks after stopped override = (%v, %v), want empty", locks, err)
+		}
+		if err := hLaunch.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile after stopped override: %v", err)
+		}
+
+		// 3. Reconcile fails closed if a terminal request still has a live scope.
+		hLaunch.backend.mu.Lock()
+		stLaunch.live = true
+		hLaunch.backend.mu.Unlock()
+		if err := hLaunch.coord.Reconcile(ctx); !errors.Is(err, contract.ErrInvalidTransition) {
+			t.Fatalf("Reconcile(live terminal scope) err = %v, want ErrInvalidTransition", err)
+		}
+		snap, err := hLaunch.coord.Snapshot(ctx)
+		if err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap after live terminal scope = (%+v, %v), want unhealthy & needsReconcile", snap, err)
 		}
 	})
 }

@@ -159,6 +159,14 @@ type watcherEntry struct {
 	done chan struct{}
 }
 
+type launchEntry struct {
+	done chan struct{}
+}
+
+type overrideEntry struct {
+	guardRisk bool
+}
+
 // Coordinator drives claim, launch, watch, override, and reconciliation loops.
 // Lock order: storeMu -> mu. walMu is a leaf lock used only for WAL fallback
 // checks and appends. Neither storeMu nor mu is held across blocking I/O.
@@ -180,7 +188,8 @@ type Coordinator struct {
 	needsReconcile bool
 	runCtx         context.Context
 	watchers       map[string]*watcherEntry
-	overriding     map[string]bool
+	launching      map[string]*launchEntry
+	overriding     map[string]*overrideEntry
 	subs           map[*subscriber]struct{}
 	subsClosed     bool
 
@@ -220,7 +229,8 @@ func New(cfg Config) (*Coordinator, error) {
 		nowFn:          nowFn,
 		needsReconcile: true,
 		watchers:       make(map[string]*watcherEntry),
-		overriding:     make(map[string]bool),
+		launching:      make(map[string]*launchEntry),
+		overriding:     make(map[string]*overrideEntry),
 		subs:           make(map[*subscriber]struct{}),
 	}, nil
 }
@@ -253,6 +263,16 @@ func (c *Coordinator) hasWatcher(id string) bool {
 	_, ok := c.watchers[id]
 	c.mu.Unlock()
 	return ok
+}
+
+func (c *Coordinator) yieldToOverride(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ov := c.overriding[id]; ov != nil {
+		ov.guardRisk = true
+		return true
+	}
+	return false
 }
 
 func (c *Coordinator) runCtxOr(fallback context.Context) context.Context {
@@ -514,12 +534,28 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 	}
 
 	req := claim.Request
+	ls := &launchEntry{done: make(chan struct{})}
+	c.mu.Lock()
+	c.launching[req.ID] = ls
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.launching[req.ID] == ls {
+			delete(c.launching, req.ID)
+		}
+		c.mu.Unlock()
+		close(ls.done)
+	}()
+
 	c.emit(Event{
 		Time:      c.now(),
 		Kind:      EventClaimed,
 		RequestID: req.ID,
 		State:     req.State,
 	})
+	if c.yieldToOverride(req.ID) {
+		return true, nil
+	}
 
 	spec, err := c.resolver.Resolve(ctx, req)
 	if err != nil {
@@ -587,11 +623,17 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		c.setHealth(false, true)
 		return true, err
 	}
+	if c.yieldToOverride(req.ID) {
+		return true, nil
+	}
 
 	// Persist EventStart (with TargetKey and DeployRef when set) before launch so
 	// standby failover never loses start intent or rollback-latch ref metadata.
 	if startErr := c.markStartedOrWAL(ctx, req); startErr != nil {
 		return true, startErr
+	}
+	if c.yieldToOverride(req.ID) {
+		return true, nil
 	}
 
 	driverReq := prepareDriverRequest(spec.DriverReq, req)
@@ -669,9 +711,12 @@ func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, 
 			return
 		}
 		c.mu.Lock()
-		skip := c.overriding[req.ID]
+		ov := c.overriding[req.ID]
+		if ov != nil {
+			ov.guardRisk = true
+		}
 		c.mu.Unlock()
-		if skip {
+		if ov != nil {
 			return
 		}
 		if _, err := c.finalizeRunResult(watchCtx, req, res, waitErr, viaReconcile); err != nil {
@@ -694,37 +739,53 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 	}
 
 	c.mu.Lock()
-	if c.overriding[id] {
+	if c.overriding[id] != nil {
 		c.mu.Unlock()
 		return store.Request{}, fmt.Errorf("%w: override already in progress for %s", store.ErrInvalidRequest, id)
 	}
-	c.overriding[id] = true
+	ls := c.launching[id]
 	entry := c.watchers[id]
+	ov := &overrideEntry{guardRisk: entry != nil || ls != nil}
+	c.overriding[id] = ov
 	c.mu.Unlock()
 
 	committed := false
-	guardRisk := entry != nil
 	defer func() {
 		c.mu.Lock()
 		delete(c.overriding, id)
-		if !committed && guardRisk {
+		if !committed && ov.guardRisk {
 			c.healthy = false
 			c.needsReconcile = true
 		}
 		c.mu.Unlock()
 	}()
 
+	if ls != nil {
+		select {
+		case <-ls.done:
+		case <-ctx.Done():
+			return store.Request{}, ctx.Err()
+		}
+		c.mu.Lock()
+		entry = c.watchers[id]
+		c.mu.Unlock()
+	}
+
 	needStop := entry != nil
 	if !needStop {
 		_, live, err := c.backend.Reattach(ctx, id)
 		if err != nil && !errors.Is(err, scope.ErrScopeNotFound) {
-			guardRisk = true
+			c.mu.Lock()
+			ov.guardRisk = true
+			c.mu.Unlock()
 			return store.Request{}, fmt.Errorf("reattach before override %s: %w", id, err)
 		}
 		needStop = live
 	}
 	if needStop {
-		guardRisk = true
+		c.mu.Lock()
+		ov.guardRisk = true
+		c.mu.Unlock()
 		if err := c.backend.Stop(ctx, id); err != nil {
 			return store.Request{}, fmt.Errorf("stop before override %s: %w", id, err)
 		}
