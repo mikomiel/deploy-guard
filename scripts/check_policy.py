@@ -31,7 +31,11 @@ expected_ordinary = {
     "CHANGELOG.md",
     "docs/*.md",
     "examples/*.yaml",
+    "examples/*.toml",
     "skills/deploy-guard/SKILL.md",
+    # Temporary until v0.2.0 is released (WHY-019).
+    "cmd/**",
+    "internal/**",
 }
 assert set(rules.ordinary_paths) == expected_ordinary
 
@@ -40,13 +44,16 @@ for path in (
     "CHANGELOG.md",
     "docs/architecture.md",
     "examples/deploy-guard.example.yaml",
+    "examples/deploy-guard.example.toml",
     "skills/deploy-guard/SKILL.md",
+    "cmd/deploy-guard/main.go",
+    "internal/buildinfo/version.go",
 ):
     assert policy.ordinary(path, rules), path
 
 for path in (
-    "cmd/deploy-guard/main.go",
-    "internal/buildinfo/version.go",
+    "internals/x.go",
+    "docs/decisions/WHY-WE-DO-IT.md",
     "Dockerfile",
     ".dockerignore",
     "scripts/build_wheels.py",
@@ -83,6 +90,7 @@ for path in (
     "LICENSE",
     "docs/nested/architecture.md",
     "examples/nested/extra.yaml",
+    "examples/nested/extra.toml",
     "unknown",
 ):
     assert not policy.ordinary(path, rules), path
