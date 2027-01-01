@@ -764,6 +764,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 				setErr  error
 			)
 			c.walMu.Lock()
+			beforeSeq := c.wal.LastSeq()
 			c.withStore(func(s *store.Store) {
 				c.mu.Lock()
 				ok := c.launchAuthorizedLocked(hEpoch, stEpoch)
@@ -774,13 +775,17 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 				}
 				updated, setErr = s.SetDeployRef(setCtx, req.ID, effRef, c.now())
 			})
+			walAhead := setErr != nil && (c.wal.LastSeq() != beforeSeq || errors.Is(setErr, store.ErrReconcileRequired))
+			if walAhead {
+				c.markUnhealthy()
+			}
 			c.walMu.Unlock()
 			setCancel()
 			if errors.Is(setErr, errReconcileStale) {
 				return true, setErr
 			}
 			if setErr != nil {
-				if isValidationError(setErr) {
+				if !walAhead && isValidationError(setErr) {
 					_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(setErr.Error()), nil, "", "", false, false)
 					return true, errors.Join(setErr, compErr)
 				}

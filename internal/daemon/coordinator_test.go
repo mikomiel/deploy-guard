@@ -2360,4 +2360,57 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 			t.Fatalf("snap after WAL-ahead CancelCaller = (%+v, %v), want unhealthy & needsReconcile", snap, err)
 		}
 	})
+
+	t.Run("set_deploy_ref_post_wal_failure_marks_unhealthy_even_when_mark_uncertain_succeeds", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		dbPath := filepath.Join(h.dir, "queue1.sqlite")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		defer func() { _ = rawDB.Close() }()
+		if _, err := rawDB.ExecContext(ctx, `CREATE TRIGGER fail_set_deploy_ref
+			BEFORE UPDATE OF deploy_ref ON requests
+			WHEN NEW.deploy_ref = 'ref-set-transient'
+			BEGIN
+				SELECT RAISE(ABORT, 'injected set_deploy_ref failure');
+			END`); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+
+		req := h.enqueue("reg-set-tr", contract.ClassDeploy, "svc-set-tr", "host:st.example.test")
+		h.resolver.specs[req.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-set-transient"}
+		beforeSeq := h.walLog.LastSeq()
+		_, stepErr := h.coord.Step(ctx)
+		if stepErr == nil || !strings.Contains(stepErr.Error(), "injected set_deploy_ref failure") {
+			t.Fatalf("Step err = %v, want injected set_deploy_ref failure", stepErr)
+		}
+		if h.walLog.LastSeq() <= beforeSeq {
+			t.Fatalf("expected WAL advance before SetDeployRef SQL failure")
+		}
+		// MarkUncertain succeeded on DB, leaving DB row uncertain with empty deploy_ref while WAL holds ref-set-transient.
+		got, err := h.st.Get(ctx, req.ID)
+		if err != nil || got.State != contract.StateUncertain || got.DeployRef != "" {
+			t.Fatalf("row before reconcile = (%+v, %v), want uncertain with empty deploy_ref", got, err)
+		}
+		if snap, err := h.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap after post-WAL SetDeployRef failure = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+		}
+
+		// Clear the injected fault, then Reconcile restores deploy_ref from WAL and recovers health.
+		if _, err := rawDB.ExecContext(ctx, `DROP TRIGGER fail_set_deploy_ref`); err != nil {
+			t.Fatalf("drop trigger: %v", err)
+		}
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		reconciled, err := h.st.Get(ctx, req.ID)
+		if err != nil || reconciled.State != contract.StateUncertain || reconciled.DeployRef != "ref-set-transient" {
+			t.Fatalf("row after reconcile = (%+v, %v), want uncertain with deploy_ref=ref-set-transient", reconciled, err)
+		}
+		if snap, err := h.coord.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile {
+			t.Fatalf("snap after reconcile = (%+v, %v), want healthy & reconciled", snap, err)
+		}
+	})
 }
