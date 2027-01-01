@@ -1,5 +1,6 @@
 """Offline consumer contract for the pinned ExactMerge checkout."""
 
+import json
 import re
 import sys
 from dataclasses import replace
@@ -38,6 +39,14 @@ expected_ordinary = {
     "internal/**",
 }
 assert set(rules.ordinary_paths) == expected_ordinary
+
+# WHY-019: the v0.2.0 release pull request raises this version, so its checks
+# fail until the temporary entries are gone.
+temporary = {"cmd/**", "internal/**", "examples/*.toml"}
+version = json.loads(Path(".release-please-manifest.json").read_text())["."]
+assert tuple(map(int, version.split("."))) < (0, 2, 0) or not temporary & set(
+    rules.ordinary_paths
+), "v0.2.0: remove the temporary merge paths of WHY-019"
 
 for path in (
     "README.md",

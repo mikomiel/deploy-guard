@@ -175,4 +175,4 @@ Never rewrite an entry: supersede it with a new one.
 - **Why:** The first runnable daemon path is many small code changes, and a human merge of each one stalls the work. A release still needs a maintainer merge of the release PR.
 - **Rejected:** A permanent exception; auto-merge of `scripts/**`, `.github/**` or `go.mod`, which control the checks and the dependencies.
 - **Evidence:** [exactmerge.toml](../../.github/exactmerge.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md); `WHY-016`.
-- **Revisit when:** `v0.2.0` is released. Remove the exception before further code merges.
+- **Revisit when:** The `v0.2.0` release is due. The release pull request fails the policy check until the exception is removed.
