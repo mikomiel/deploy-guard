@@ -30,9 +30,11 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 		return errReconcileStale
 	}
 	var recErr error
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
 		_, recErr = s.Reconcile(ctx, live, c.now())
 	})
+	c.walMu.Unlock()
 	if recErr != nil {
 		c.markUnhealthy()
 		return fmt.Errorf("reconcile store: %w", recErr)
@@ -66,43 +68,71 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 			c.markUnhealthy()
 			return err
 		}
-		if c.hasWatcher(req.ID) || c.inFlightForReconcile(req.ID) {
+		ls, ok := c.tryBeginReconcileOp(req.ID)
+		if !ok {
 			continue
 		}
-		h, isLive, err := c.backend.Reattach(ctx, req.ID)
-		if !c.healthEpochCurrent(epoch) {
-			return errReconcileStale
-		}
-		if err != nil {
-			if req.State == contract.StateRunning {
-				if _, uErr := c.markUncertainOrWAL(ctx, req, "reattach failed: "+trimReason(err.Error())); uErr != nil && firstErr == nil {
+		if stale := func() bool {
+			defer c.endLaunch(req.ID, ls)
+			h, isLive, err := c.backend.Reattach(ctx, req.ID)
+			if !c.healthEpochCurrent(epoch) {
+				return true
+			}
+			if err != nil {
+				if errors.Is(err, scope.ErrScopeNotFound) {
+					if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
+						firstErr = uErr
+					}
+					return false
+				}
+				var uErr error
+				if req.State == contract.StateRunning {
+					_, uErr = c.markUncertainOrWAL(ctx, req, "reattach failed: "+trimReason(err.Error()))
+				}
+				reattachErr := fmt.Errorf("reattach %s: %w", req.ID, err)
+				if uErr != nil {
+					reattachErr = errors.Join(reattachErr, uErr)
+				}
+				if firstErr == nil {
+					firstErr = reattachErr
+				}
+				c.emit(Event{
+					Time:      c.now(),
+					Kind:      EventUncertain,
+					RequestID: req.ID,
+					State:     req.State,
+					Outcome:   req.Outcome,
+					Detail:    "reattach failed",
+					Err:       reattachErr.Error(),
+				})
+				return false
+			}
+			switch {
+			case h != nil && isLive:
+				c.startWatcher(c.runCtxOr(ctx), req, h, true)
+				c.emit(Event{
+					Time:      c.now(),
+					Kind:      EventReattached,
+					RequestID: req.ID,
+					State:     req.State,
+					Detail:    "reattached live scope",
+				})
+			case h != nil && !isLive:
+				res, waitErr := h.Wait(ctx)
+				if !c.healthEpochCurrent(epoch) {
+					return true
+				}
+				if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true); fErr != nil && firstErr == nil {
+					firstErr = fErr
+				}
+			default:
+				if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
 					firstErr = uErr
 				}
 			}
-			continue
-		}
-		switch {
-		case h != nil && isLive:
-			c.startWatcher(c.runCtxOr(ctx), req, h, true)
-			c.emit(Event{
-				Time:      c.now(),
-				Kind:      EventReattached,
-				RequestID: req.ID,
-				State:     req.State,
-				Detail:    "reattached live scope",
-			})
-		case h != nil && !isLive:
-			res, waitErr := h.Wait(ctx)
-			if !c.healthEpochCurrent(epoch) {
-				return errReconcileStale
-			}
-			if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true); fErr != nil && firstErr == nil {
-				firstErr = fErr
-			}
-		default:
-			if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
-				firstErr = uErr
-			}
+			return false
+		}(); stale {
+			return errReconcileStale
 		}
 	}
 
@@ -183,9 +213,11 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 // ReconcileUncertain runs read-only observation for a single running or
 // uncertain request that has no active watcher, launch, or override.
 func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.Request, error) {
-	if c.hasActiveInFlight(id) {
+	ls, ok := c.beginUncertainOp(id)
+	if !ok {
 		return store.Request{}, fmt.Errorf("%w: request %s has an active watcher, launch, or override", contract.ErrInvalidTransition, id)
 	}
+	defer c.endLaunch(id, ls)
 	var (
 		req store.Request
 		err error

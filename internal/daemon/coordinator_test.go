@@ -1779,4 +1779,241 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 			t.Fatalf("snap after second reconcile = (%+v, %v), want healthy & reconciled", snapAfter, err)
 		}
 	})
+
+	t.Run("override_verifies_stop_for_finished_non_live_reattached_handle", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("ov-fin-handle", contract.ClassDeploy, "svc-ofh", "host:ofh.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkUncertain(ctx, req.ID, "prior unproven exit", h.now); err != nil {
+			t.Fatal(err)
+		}
+		st := newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitUnproven}, nil
+		})
+		st.stopErr = scope.ErrTeardownFailed
+		h.backend.put(req.ID, st)
+
+		if _, err := h.coord.Override(ctx, req.ID, "force cancel", contract.OutcomeCanceled); !errors.Is(err, scope.ErrTeardownFailed) {
+			t.Fatalf("Override err = %v, want ErrTeardownFailed", err)
+		}
+		if _, stops := h.backend.counts(); stops != 1 {
+			t.Fatalf("expected Stop called once on non-live handle, got %d", stops)
+		}
+		gotUnc, err := h.st.Get(ctx, req.ID)
+		if err != nil || gotUnc.State != contract.StateUncertain {
+			t.Fatalf("row after failed stop = (%+v, %v), want uncertain", gotUnc, err)
+		}
+		if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 1 {
+			t.Fatalf("locks after failed stop = (%v, %v), want 1 held", locks, err)
+		}
+
+		h.backend.mu.Lock()
+		st.stopErr = nil
+		h.backend.mu.Unlock()
+		ov, err := h.coord.Override(ctx, req.ID, "force cancel", contract.OutcomeCanceled)
+		if err != nil || ov.State != contract.StateFailed || ov.Outcome != contract.OutcomeCanceled {
+			t.Fatalf("Override(2) = (%+v, %v), want failed/canceled", ov, err)
+		}
+		if _, stops := h.backend.counts(); stops != 2 {
+			t.Fatalf("expected Stop called twice, got %d", stops)
+		}
+		if locks, err := h.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("locks after override = (%v, %v), want empty", locks, err)
+		}
+	})
+
+	t.Run("step_aborts_before_start_if_unhealthy_or_swapped_mid_step", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Subcase A: SwapStore during Resolve aborts Step before Backend.Start.
+		hSwap := newHarness(t, false)
+		rSwap := hSwap.enqueue("step-swap", contract.ClassDeploy, "svc-ss", "host:ss.example.test")
+		db2, err := store.OpenSQLite(ctx, filepath.Join(hSwap.dir, "queue-ss2.sqlite"), hSwap.walLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		hSwap.resolver.onResolve = func(r store.Request) {
+			if r.ID == rSwap.ID {
+				if swapErr := hSwap.coord.SwapStore(db2); swapErr != nil {
+					t.Errorf("SwapStore(db2): %v", swapErr)
+				}
+			}
+		}
+		if _, err := hSwap.coord.Step(ctx); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("Step(swap) err = %v, want ErrReconcileRequired", err)
+		}
+		if starts, _ := hSwap.backend.counts(); starts != 0 {
+			t.Fatalf("expected 0 starts after mid-step swap, got %d", starts)
+		}
+		if snap, err := hSwap.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap(swap) = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+		}
+
+		// Subcase B: aborted Override bumping healthEpoch during Resolve aborts Step before Start.
+		hUn := newHarness(t, false)
+		rOther := hUn.enqueue("step-other", contract.ClassDeploy, "svc-so-run", "host:so-run.example.test")
+		relOther := make(chan struct{})
+		stOther := newFakeScope(rOther.ID, false, func(ctx context.Context) (scope.RunResult, error) {
+			select {
+			case <-relOther:
+				return scope.RunResult{RequestID: rOther.ID, ExitState: scope.ExitProven, Response: runResp(rOther.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+			case <-ctx.Done():
+				return scope.RunResult{}, ctx.Err()
+			}
+		})
+		stOther.stopErr = scope.ErrTeardownFailed
+		hUn.backend.put(rOther.ID, stOther)
+		chOther, uOther := hUn.coord.Subscribe(rOther.ID)
+		defer uOther()
+		if _, err := hUn.coord.Step(ctx); err != nil {
+			t.Fatalf("Step(rOther): %v", err)
+		}
+		waitEvent(t, chOther, func(ev daemon.Event) bool { return ev.Kind == daemon.EventStarted })
+
+		rNext := hUn.enqueue("step-next", contract.ClassDeploy, "svc-so-next", "host:so-next.example.test")
+		hUn.resolver.onResolve = func(r store.Request) {
+			if r.ID == rNext.ID {
+				if _, ovErr := hUn.coord.Override(ctx, rOther.ID, "abort", contract.OutcomeCanceled); !errors.Is(ovErr, scope.ErrTeardownFailed) {
+					t.Errorf("Override(rOther) err = %v, want ErrTeardownFailed", ovErr)
+				}
+			}
+		}
+		if _, err := hUn.coord.Step(ctx); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("Step(rNext) err = %v, want ErrReconcileRequired", err)
+		}
+		close(relOther)
+		waitEvent(t, chOther, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+		if starts, _ := hUn.backend.counts(); starts != 1 {
+			t.Fatalf("expected only rOther started (starts=1), got %d", starts)
+		}
+		if snap, err := hUn.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap(unhealthy) = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+		}
+	})
+
+	t.Run("reconcile_finished_scope_serializes_with_override_no_double_terminal_wal", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("rec-ov-wal", contract.ClassDeploy, "svc-row", "host:row.example.test")
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+
+		inWait := make(chan struct{})
+		releaseWait := make(chan struct{})
+		var waitOnce sync.Once
+		st := newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			waitOnce.Do(func() {
+				if err := h.st.Close(); err != nil {
+					t.Errorf("Close h.st: %v", err)
+				}
+				close(inWait)
+			})
+			<-releaseWait
+			return scope.RunResult{
+				RequestID: req.ID,
+				ExitState: scope.ExitProven,
+				Response:  runResp(req.ID, contract.OutcomeOK, contract.StateSucceeded),
+			}, nil
+		})
+		h.backend.put(req.ID, st)
+
+		recDone := make(chan error, 1)
+		go func() { recDone <- h.coord.Reconcile(ctx) }()
+		<-inWait
+
+		ovDone := make(chan error, 1)
+		go func() {
+			_, err := h.coord.Override(ctx, req.ID, "override race", contract.OutcomeCanceled)
+			ovDone <- err
+		}()
+		select {
+		case err := <-ovDone:
+			t.Fatalf("Override returned early while Reconcile finished-scope wait in progress: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(releaseWait)
+		<-recDone
+		<-ovDone
+
+		termCount := 0
+		for _, ev := range h.walLog.Events() {
+			if ev.RequestID == req.ID && (ev.Kind == wal.EventTerminal || ev.Kind == wal.EventOverride) {
+				termCount++
+			}
+		}
+		if termCount != 1 {
+			t.Fatalf("WAL terminal/override count = %d, want 1", termCount)
+		}
+		if _, err := wal.PlanReconciliation(h.walLog.Events(), nil, nil); err != nil {
+			t.Fatalf("PlanReconciliation after fallback/override race: %v", err)
+		}
+	})
+
+	t.Run("reconcile_reattach_error_on_uncertain_fails_closed_and_not_found_observes", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Subcase A: real reattach error on uncertain request fails closed.
+		hErr := newHarness(t, false)
+		rErr := hErr.enqueue("unc-reattach-err", contract.ClassDeploy, "svc-ure", "host:ure.example.test")
+		if _, err := hErr.st.ClaimNext(ctx, hErr.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hErr.st.MarkUncertain(ctx, rErr.ID, "lost", hErr.now); err != nil {
+			t.Fatal(err)
+		}
+		hErr.backend.mu.Lock()
+		hErr.backend.reattach[rErr.ID] = scope.ErrScopeNotLive
+		hErr.backend.mu.Unlock()
+		if err := hErr.coord.Reconcile(ctx); !errors.Is(err, scope.ErrScopeNotLive) {
+			t.Fatalf("Reconcile err = %v, want ErrScopeNotLive", err)
+		}
+		if snap, err := hErr.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap(reattach err) = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+		}
+
+		// Subcase B: ErrScopeNotFound on uncertain request falls through to Observe.
+		hNF := newHarness(t, true)
+		rNF := hNF.enqueue("unc-reattach-nf", contract.ClassDeploy, "svc-urnf", "host:urnf.example.test")
+		if _, err := hNF.st.ClaimNext(ctx, hNF.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hNF.st.MarkUncertain(ctx, rNF.ID, "lost", hNF.now); err != nil {
+			t.Fatal(err)
+		}
+		hNF.backend.mu.Lock()
+		hNF.backend.reattach[rNF.ID] = scope.ErrScopeNotFound
+		hNF.backend.mu.Unlock()
+		hNF.observer.fn = func(_ context.Context, r driver.Request) (driver.Response, error) {
+			return driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: r.RequestID,
+				Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+				Observed: &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StateSucceeded},
+			}, nil
+		}
+		if err := hNF.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile(not found): %v", err)
+		}
+		if hNF.observer.callCount() != 1 {
+			t.Fatalf("expected 1 observe call, got %d", hNF.observer.callCount())
+		}
+		gotNF, err := hNF.st.Get(ctx, rNF.ID)
+		if err != nil || gotNF.State != contract.StateSucceeded {
+			t.Fatalf("row(not found) = (%+v, %v), want succeeded", gotNF, err)
+		}
+		if locks, err := hNF.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("locks(not found) = (%v, %v), want empty", locks, err)
+		}
+		if snap, err := hNF.coord.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile {
+			t.Fatalf("snap(not found) = (%+v, %v), want healthy & reconciled", snap, err)
+		}
+	})
 }

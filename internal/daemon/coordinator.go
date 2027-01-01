@@ -170,8 +170,8 @@ type overrideEntry struct {
 }
 
 // Coordinator drives claim, launch, watch, override, and reconciliation loops.
-// Lock order: storeMu -> mu. walMu is a leaf lock used only for WAL fallback
-// checks and appends. Neither storeMu nor mu is held across blocking I/O.
+// Lock order: walMu -> storeMu -> mu. Neither walMu, storeMu, nor mu is held
+// across backend, resolver, or observer calls.
 type Coordinator struct {
 	storeMu sync.RWMutex
 	store   *store.Store
@@ -273,18 +273,6 @@ func (c *Coordinator) healthEpochCurrent(epoch uint64) bool {
 	return c.healthEpoch == epoch
 }
 
-func (c *Coordinator) currentStoreEpoch() uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.storeEpoch
-}
-
-func (c *Coordinator) storeEpochCurrent(epoch uint64) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.storeEpoch == epoch
-}
-
 func (c *Coordinator) finishReconcile(epoch uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -304,11 +292,49 @@ func (c *Coordinator) needsReconcileFlag() bool {
 	return c.needsReconcile
 }
 
-func (c *Coordinator) hasWatcher(id string) bool {
+func (c *Coordinator) launchAuthorizedLocked(hEpoch, stEpoch uint64) bool {
+	return c.healthy && !c.needsReconcile && c.healthEpoch == hEpoch && c.storeEpoch == stEpoch
+}
+
+func (c *Coordinator) launchAuthorized(hEpoch, stEpoch uint64) bool {
 	c.mu.Lock()
-	_, ok := c.watchers[id]
+	defer c.mu.Unlock()
+	return c.launchAuthorizedLocked(hEpoch, stEpoch)
+}
+
+func (c *Coordinator) tryBeginReconcileOp(id string) (*launchEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ov := c.overriding[id]; ov != nil {
+		ov.guardRisk = true
+		return nil, false
+	}
+	if c.watchers[id] != nil || c.launching[id] != nil {
+		return nil, false
+	}
+	ls := &launchEntry{done: make(chan struct{})}
+	c.launching[id] = ls
+	return ls, true
+}
+
+func (c *Coordinator) beginUncertainOp(id string) (*launchEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.watchers[id] != nil || c.launching[id] != nil || c.overriding[id] != nil {
+		return nil, false
+	}
+	ls := &launchEntry{done: make(chan struct{})}
+	c.launching[id] = ls
+	return ls, true
+}
+
+func (c *Coordinator) endLaunch(id string, ls *launchEntry) {
+	c.mu.Lock()
+	if c.launching[id] == ls {
+		delete(c.launching, id)
+	}
 	c.mu.Unlock()
-	return ok
+	close(ls.done)
 }
 
 func (c *Coordinator) inFlightForReconcile(id string) bool {
@@ -319,12 +345,6 @@ func (c *Coordinator) inFlightForReconcile(id string) bool {
 		return true
 	}
 	return c.launching[id] != nil
-}
-
-func (c *Coordinator) hasActiveInFlight(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.watchers[id] != nil || c.launching[id] != nil || c.overriding[id] != nil
 }
 
 func (c *Coordinator) yieldToOverride(id string) bool {
@@ -575,16 +595,35 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		}
 	}
 
-	stEpoch := c.currentStoreEpoch()
 	var (
-		claim store.ClaimResult
-		err   error
+		claim   store.ClaimResult
+		hEpoch  uint64
+		stEpoch uint64
+		ls      *launchEntry
+		err     error
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		hEpoch = c.healthEpoch
+		stEpoch = c.storeEpoch
+		c.mu.Unlock()
 		claim, err = s.ClaimNext(ctx, c.now())
+		if err == nil && claim.Claimed {
+			ls = &launchEntry{done: make(chan struct{})}
+			c.mu.Lock()
+			c.launching[claim.Request.ID] = ls
+			c.mu.Unlock()
+		}
 	})
+	c.walMu.Unlock()
 	if err != nil {
-		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, errReconcileStale) && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			c.markUnhealthy()
 		}
 		return false, err
@@ -603,18 +642,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 	}
 
 	req := claim.Request
-	ls := &launchEntry{done: make(chan struct{})}
-	c.mu.Lock()
-	c.launching[req.ID] = ls
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		if c.launching[req.ID] == ls {
-			delete(c.launching, req.ID)
-		}
-		c.mu.Unlock()
-		close(ls.done)
-	}()
+	defer c.endLaunch(req.ID, ls)
 
 	c.emit(Event{
 		Time:      c.now(),
@@ -650,16 +678,23 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		effRef = req.DeployRef
 	}
 	if req.Class == contract.ClassDeploy && effRef != "" {
-		if !c.storeEpochCurrent(stEpoch) {
-			return true, errReconcileStale
-		}
 		var (
 			held    bool
 			holdErr error
 		)
 		c.withStore(func(s *store.Store) {
+			c.mu.Lock()
+			ok := c.launchAuthorizedLocked(hEpoch, stEpoch)
+			c.mu.Unlock()
+			if !ok {
+				holdErr = errReconcileStale
+				return
+			}
 			held, holdErr = s.IsFailedDeployHeld(ctx, req.TargetKey, effRef)
 		})
+		if errors.Is(holdErr, errReconcileStale) {
+			return true, holdErr
+		}
 		if holdErr != nil {
 			_, uErr := c.markUncertainOrWAL(ctx, req, "failed deploy hold check error: "+trimReason(holdErr.Error()))
 			return true, errors.Join(holdErr, uErr)
@@ -675,10 +710,22 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 				updated store.Request
 				setErr  error
 			)
+			c.walMu.Lock()
 			c.withStore(func(s *store.Store) {
+				c.mu.Lock()
+				ok := c.launchAuthorizedLocked(hEpoch, stEpoch)
+				c.mu.Unlock()
+				if !ok {
+					setErr = errReconcileStale
+					return
+				}
 				updated, setErr = s.SetDeployRef(setCtx, req.ID, effRef, c.now())
 			})
+			c.walMu.Unlock()
 			setCancel()
+			if errors.Is(setErr, errReconcileStale) {
+				return true, setErr
+			}
 			if setErr != nil {
 				if isValidationError(setErr) {
 					_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(setErr.Error()), nil, "", "", false, false)
@@ -695,7 +742,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		c.markUnhealthy()
 		return true, err
 	}
-	if !c.storeEpochCurrent(stEpoch) {
+	if !c.launchAuthorized(hEpoch, stEpoch) {
 		return true, errReconcileStale
 	}
 	if c.yieldToOverride(req.ID) {
@@ -704,8 +751,11 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 
 	// Persist EventStart (with TargetKey and DeployRef when set) before launch so
 	// standby failover never loses start intent or rollback-latch ref metadata.
-	if startErr := c.markStartedOrWAL(ctx, req); startErr != nil {
+	if startErr := c.markStartedOrWAL(ctx, req, hEpoch, stEpoch); startErr != nil {
 		return true, startErr
+	}
+	if !c.launchAuthorized(hEpoch, stEpoch) {
+		return true, errReconcileStale
 	}
 	if c.yieldToOverride(req.ID) {
 		return true, nil
@@ -847,14 +897,14 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 
 	needStop := entry != nil
 	if !needStop {
-		_, live, err := c.backend.Reattach(ctx, id)
+		h, live, err := c.backend.Reattach(ctx, id)
 		if err != nil && !errors.Is(err, scope.ErrScopeNotFound) {
 			c.mu.Lock()
 			ov.guardRisk = true
 			c.mu.Unlock()
 			return store.Request{}, fmt.Errorf("reattach before override %s: %w", id, err)
 		}
-		needStop = live
+		needStop = h != nil || live
 	}
 	if needStop {
 		c.mu.Lock()
@@ -877,9 +927,12 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 	now := c.now()
 
 	var (
-		req store.Request
-		err error
+		req      store.Request
+		err      error
+		walErr   error
+		fallback bool
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
 		req, err = s.Override(writeCtx, id, reason, out, now)
 	})
@@ -887,8 +940,14 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		if errors.Is(err, store.ErrReconcileRequired) {
 			c.markUnhealthy()
 		} else if isDBFallbackEligible(err) {
-			walErr := c.appendWALOverrideIfNeeded(ctx, id, reason, out, now)
+			walErr = c.appendWALOverrideIfNeededLocked(ctx, id, reason, out, now)
 			c.markUnhealthy()
+			fallback = true
+		}
+	}
+	c.walMu.Unlock()
+	if err != nil {
+		if fallback {
 			c.emit(Event{
 				Time:      now,
 				Kind:      EventWALFallback,
@@ -1093,22 +1152,40 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, true)
 }
 
-func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request) error {
+func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request, hEpoch, stEpoch uint64) error {
 	writeCtx, cancel := c.writeContext(ctx)
 	defer cancel()
 
-	var err error
+	var (
+		err      error
+		walErr   error
+		fallback bool
+	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		ok := c.launchAuthorizedLocked(hEpoch, stEpoch)
+		c.mu.Unlock()
+		if !ok {
+			err = errReconcileStale
+			return
+		}
 		_, err = s.MarkStarted(writeCtx, req.ID, c.now())
 	})
+	if err != nil && !errors.Is(err, errReconcileStale) {
+		if errors.Is(err, store.ErrReconcileRequired) {
+			c.markUnhealthy()
+		} else if isDBFallbackEligible(err) {
+			walErr = c.appendWALStartIfNeededLocked(writeCtx, req)
+			c.markUnhealthy()
+			fallback = true
+		}
+	}
+	c.walMu.Unlock()
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, store.ErrReconcileRequired) {
-		c.markUnhealthy()
-	} else if isDBFallbackEligible(err) {
-		walErr := c.appendWALStartIfNeeded(writeCtx, req)
-		c.markUnhealthy()
+	if fallback {
 		c.emit(Event{
 			Time:      c.now(),
 			Kind:      EventWALFallback,
@@ -1140,12 +1217,38 @@ func (c *Coordinator) markUncertainOrWAL(ctx context.Context, req store.Request,
 	}
 
 	var (
-		updated store.Request
-		err     error
+		updated  store.Request
+		cur      store.Request
+		already  bool
+		err      error
+		walErr   error
+		fallback bool
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
 		updated, err = s.MarkUncertain(writeCtx, req.ID, reason, now)
 	})
+	if err != nil {
+		if errors.Is(err, contract.ErrInvalidTransition) {
+			var getErr error
+			c.withStore(func(s *store.Store) {
+				cur, getErr = s.Get(writeCtx, req.ID)
+			})
+			if getErr == nil && cur.State == contract.StateUncertain {
+				already = true
+			}
+		}
+		if !already {
+			if errors.Is(err, store.ErrReconcileRequired) {
+				c.markUnhealthy()
+			} else if isDBFallbackEligible(err) {
+				walErr = c.appendWALUncertainIfNeededLocked(writeCtx, req, reason, now)
+				c.markUnhealthy()
+				fallback = true
+			}
+		}
+	}
+	c.walMu.Unlock()
 	if err == nil {
 		c.emit(Event{
 			Time:      now,
@@ -1157,32 +1260,19 @@ func (c *Coordinator) markUncertainOrWAL(ctx context.Context, req store.Request,
 		})
 		return updated, nil
 	}
-	if errors.Is(err, contract.ErrInvalidTransition) {
-		var (
-			cur    store.Request
-			getErr error
-		)
-		c.withStore(func(s *store.Store) {
-			cur, getErr = s.Get(writeCtx, req.ID)
+	if already {
+		c.emit(Event{
+			Time:      now,
+			Kind:      EventUncertain,
+			RequestID: cur.ID,
+			State:     cur.State,
+			Outcome:   cur.Outcome,
+			Reason:    cur.Reason,
+			Detail:    reason,
 		})
-		if getErr == nil && cur.State == contract.StateUncertain {
-			c.emit(Event{
-				Time:      now,
-				Kind:      EventUncertain,
-				RequestID: cur.ID,
-				State:     cur.State,
-				Outcome:   cur.Outcome,
-				Reason:    cur.Reason,
-				Detail:    reason,
-			})
-			return cur, nil
-		}
+		return cur, nil
 	}
-	if errors.Is(err, store.ErrReconcileRequired) {
-		c.markUnhealthy()
-	} else if isDBFallbackEligible(err) {
-		walErr := c.appendWALUncertainIfNeeded(writeCtx, req, reason, now)
-		c.markUnhealthy()
+	if fallback {
 		c.emit(Event{
 			Time:      now,
 			Kind:      EventWALFallback,
@@ -1225,9 +1315,12 @@ func (c *Coordinator) completeOrWAL(
 		(state == contract.StateFailed || state == contract.StatePartial)
 
 	var (
-		done store.Request
-		err  error
+		done     store.Request
+		err      error
+		walErr   error
+		fallback bool
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
 		done, err = s.Complete(writeCtx, store.CompleteInput{
 			RequestID:          req.ID,
@@ -1240,6 +1333,16 @@ func (c *Coordinator) completeOrWAL(
 			Now:                now,
 		})
 	})
+	if err != nil {
+		if errors.Is(err, store.ErrReconcileRequired) {
+			c.markUnhealthy()
+		} else if isDBFallbackEligible(err) {
+			walErr = c.appendWALTerminalIfNeededLocked(writeCtx, req.ID, state, outcome, reason, canonPlans, latch, req.TargetKey, req.DeployRef, now)
+			c.markUnhealthy()
+			fallback = true
+		}
+	}
+	c.walMu.Unlock()
 	if err == nil {
 		kind := EventCompleted
 		if outcome == contract.OutcomeRefused {
@@ -1257,11 +1360,7 @@ func (c *Coordinator) completeOrWAL(
 		})
 		return done, nil
 	}
-	if errors.Is(err, store.ErrReconcileRequired) {
-		c.markUnhealthy()
-	} else if isDBFallbackEligible(err) {
-		walErr := c.appendWALTerminalIfNeeded(writeCtx, req.ID, state, outcome, reason, canonPlans, latch, req.TargetKey, req.DeployRef, now)
-		c.markUnhealthy()
+	if fallback {
 		c.emit(Event{
 			Time:       now,
 			Kind:       EventWALFallback,
@@ -1309,11 +1408,9 @@ func (c *Coordinator) summarizeWAL(id string) walRequestSummary {
 	return sum
 }
 
-func (c *Coordinator) appendWALStartIfNeeded(ctx context.Context, req store.Request) error {
+func (c *Coordinator) appendWALStartIfNeededLocked(ctx context.Context, req store.Request) error {
 	walCtx, cancel := c.writeContext(ctx)
 	defer cancel()
-	c.walMu.Lock()
-	defer c.walMu.Unlock()
 	sum := c.summarizeWAL(req.ID)
 	if !sum.claimed || sum.started || sum.uncertain || sum.terminal {
 		return nil
@@ -1331,11 +1428,9 @@ func (c *Coordinator) appendWALStartIfNeeded(ctx context.Context, req store.Requ
 	return err
 }
 
-func (c *Coordinator) appendWALUncertainIfNeeded(ctx context.Context, req store.Request, reason string, now time.Time) error {
+func (c *Coordinator) appendWALUncertainIfNeededLocked(ctx context.Context, req store.Request, reason string, now time.Time) error {
 	walCtx, cancel := c.writeContext(ctx)
 	defer cancel()
-	c.walMu.Lock()
-	defer c.walMu.Unlock()
 	sum := c.summarizeWAL(req.ID)
 	if sum.uncertain || sum.terminal {
 		return nil
@@ -1366,11 +1461,9 @@ func (c *Coordinator) appendWALUncertainIfNeeded(ctx context.Context, req store.
 	return err
 }
 
-func (c *Coordinator) appendWALTerminalIfNeeded(ctx context.Context, id string, state contract.RequestState, outcome contract.Outcome, reason string, plans []string, latch bool, targetKey, deployRef string, now time.Time) error {
+func (c *Coordinator) appendWALTerminalIfNeededLocked(ctx context.Context, id string, state contract.RequestState, outcome contract.Outcome, reason string, plans []string, latch bool, targetKey, deployRef string, now time.Time) error {
 	walCtx, cancel := c.writeContext(ctx)
 	defer cancel()
-	c.walMu.Lock()
-	defer c.walMu.Unlock()
 	sum := c.summarizeWAL(id)
 	if sum.terminal {
 		return nil
@@ -1395,11 +1488,9 @@ func (c *Coordinator) appendWALTerminalIfNeeded(ctx context.Context, id string, 
 	return err
 }
 
-func (c *Coordinator) appendWALOverrideIfNeeded(ctx context.Context, id, reason string, out contract.Outcome, now time.Time) error {
+func (c *Coordinator) appendWALOverrideIfNeededLocked(ctx context.Context, id, reason string, out contract.Outcome, now time.Time) error {
 	walCtx, cancel := c.writeContext(ctx)
 	defer cancel()
-	c.walMu.Lock()
-	defer c.walMu.Unlock()
 	sum := c.summarizeWAL(id)
 	if sum.terminal {
 		return nil
