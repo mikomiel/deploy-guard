@@ -358,6 +358,12 @@ func TestDriverHelperProcess(t *testing.T) {
 	case "sleep":
 		time.Sleep(5 * time.Second)
 		os.Exit(0)
+	case "check-env":
+		if os.Getenv("DEPLOY_GUARD_SECRET_DSN") != "" || os.Getenv("DEPLOY_GUARD_FORGE_TOKEN") != "" || os.Getenv("HTTPS_PROXY") != "" {
+			_, _ = os.Stderr.WriteString("leaked daemon env")
+			os.Exit(77)
+		}
+		r.State = stOK
 	default:
 		os.Exit(99)
 	}
@@ -434,5 +440,34 @@ func TestExecDriver(t *testing.T) {
 	defer cancel()
 	if _, err := mk("sleep", 0).Run(tctx, rq); !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &execErr) {
 		t.Fatalf("timeout: %v", err)
+	}
+
+	// Nil ExecDriver.Env must never inherit parent secrets or unapproved proxy vars.
+	t.Setenv("DEPLOY_GUARD_SECRET_DSN", "postgres://secret")
+	t.Setenv("DEPLOY_GUARD_FORGE_TOKEN", "tok-secret")
+	t.Setenv("HTTPS_PROXY", "http://proxy.example.test:8080")
+	// BuildEnv strips secrets even when ProxyEnvVars are explicitly opted in.
+	built := BuildEnv(os.Environ(), ProxyEnvVars, map[string]string{"DEPLOY_GUARD_DRIVER_HELPER": "1", "DEPLOY_GUARD_HELPER_MODE": "check-env"})
+	joined := "\n" + strings.Join(built, "\n") + "\n"
+	if strings.Contains(joined, "DEPLOY_GUARD_SECRET_DSN=") || strings.Contains(joined, "DEPLOY_GUARD_FORGE_TOKEN=") {
+		t.Fatalf("BuildEnv leaked daemon secret: %v", built)
+	}
+	if !strings.Contains(joined, "\nHTTPS_PROXY=http://proxy.example.test:8080\n") {
+		t.Fatalf("BuildEnv dropped opted-in HTTPS_PROXY: %v", built)
+	}
+	nilEnv := BuildEnv(os.Environ(), nil, nil)
+	nilJoined := "\n" + strings.Join(nilEnv, "\n") + "\n"
+	if strings.Contains(nilJoined, "DEPLOY_GUARD_SECRET_DSN=") || strings.Contains(nilJoined, "HTTPS_PROXY=") {
+		t.Fatalf("default BuildEnv leaked secret or proxy var: %v", nilEnv)
+	}
+	// Exercise ExecDriver with d.Env == nil directly via sh (when available).
+	if shBin, err := exec.LookPath("sh"); err == nil {
+		drv := &ExecDriver{
+			Command: shBin,
+			Args:    []string{"-c", `test -z "${DEPLOY_GUARD_SECRET_DSN:-}" && test -z "${DEPLOY_GUARD_FORGE_TOKEN:-}" && test -z "${HTTPS_PROXY:-}" && cat >/dev/null && printf '{"protocol":"deploy-guard-driver.v1","verb":"run","request_id":"req-1","outcome":"ok","state":"succeeded"}\n'`},
+		}
+		if resp, err := drv.Run(ctx, rq); err != nil || resp.State != stOK {
+			t.Fatalf("nil ExecDriver.Env leaked daemon env: (%+v, %v)", resp, err)
+		}
 	}
 }
