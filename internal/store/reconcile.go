@@ -105,7 +105,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			case wal.ActionAdoptTerminal, wal.ActionMarkUncertain, wal.ActionReattachRunning, wal.ActionSyncQueue:
 				toInsert = append(toInsert, act)
 			case wal.ActionReleaseUnstartedClaim:
-				if act.RequestMeta != nil {
+				if act.RequestMeta != nil && len(act.RequestResources) > 0 {
 					toInsert = append(toInsert, act)
 				}
 			}
@@ -196,7 +196,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 				applied = append(applied, act)
 			case wal.ActionReleaseUnstartedClaim:
 				if !existing[act.RequestID] {
-					if act.RequestMeta == nil {
+					if act.RequestMeta == nil || len(act.RequestResources) == 0 {
 						continue
 					}
 					resJSON, err := marshalStringSlice(act.RequestResources)

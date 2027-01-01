@@ -686,6 +686,13 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 				return nil, err
 			}
 			if live {
+				if snap.present && snap.state == contract.StateUncertain && !callersLag {
+					continue
+				}
+				reason := "live scope observed without start event"
+				if snap.present && snap.state == contract.StateUncertain {
+					reason = "wal callers ahead for uncertain db row"
+				}
 				actions = append(actions, ReconcileAction{
 					RequestID:        reqID,
 					Kind:             ActionMarkUncertain,
@@ -697,7 +704,7 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 					Callers:          wantCallers,
 					RequestResources: nonNilClone(req.enqueuedResources),
 					Resources:        nonNilClone(snap.resources),
-					Reason:           "live scope observed without start event",
+					Reason:           reason,
 					CreatedAt:        req.createdAt,
 					FirstSeq:         req.firstSeq,
 				})

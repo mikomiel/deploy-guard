@@ -900,10 +900,26 @@ func runPreClaimQueueFailoverSuite(t *testing.T, newEnv func(*testing.T) (func(*
 			t.Fatal(err)
 		}
 
+		// Legacy metadata-only lone EventClaim (no EventEnqueue/EventReserve) must be
+		// skipped on empty db2 instead of inserting a queued row with empty resources.
+		if _, err := w.Append(tcCtx, wal.Event{
+			Time: tcT0, Kind: wal.EventClaim, RequestID: "req-legacy-meta-only",
+			RequestMeta: &wal.RequestMetadata{
+				CallerID: "c-leg", IdempotencyKey: "k-leg", Class: contract.ClassDeploy,
+				Operation: "deploy", TargetKey: "svc-leg",
+				Callers: []wal.CallerRecord{{CallerID: "c-leg", IdempotencyKey: "k-leg"}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
 		// Fail over to empty db2 sharing the same WAL.
 		db2 := openDB(t)
 		if _, err := db2.Reconcile(tcCtx, nil, tcT0); err != nil {
 			t.Fatalf("db2.Reconcile: %v", err)
+		}
+		if _, err := db2.Get(tcCtx, "req-legacy-meta-only"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected legacy metadata-only lone claim skipped, got err=%v", err)
 		}
 		if again, err := db2.Reconcile(tcCtx, nil, tcT0); err != nil || again == nil || len(again) != 0 {
 			t.Fatalf("second db2.Reconcile = (%#v, %v), want empty non-nil", again, err)

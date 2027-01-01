@@ -286,6 +286,22 @@ func TestPlanReconciliationPreClaim(t *testing.T) {
 		if err != nil || len(gotLive) != 1 || gotLive[0].Kind != wal.ActionMarkUncertain {
 			t.Fatalf("live = (%+v, %v)", gotLive, err)
 		}
+		// Once DB reflects uncertain with matching callers, repeating Reconcile is a no-op.
+		noopLive, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{
+			{RequestID: "req-1", State: contract.StateUncertain, Callers: []wal.CallerRecord{c1}},
+		}, map[string]bool{"req-1": true})
+		if err != nil || noopLive == nil || len(noopLive) != 0 {
+			t.Fatalf("repeated live = (%#v, %v), want empty non-nil", noopLive, err)
+		}
+		// If WAL callers are ahead of an uncertain DB row with live scope, emit ActionMarkUncertain to sync callers.
+		evsJoin := append(slices.Clone(evs), mkJoin(2, "req-1", "c2", "k2"))
+		lagLive, err := wal.PlanReconciliation(evsJoin, []wal.DBSnapshot{
+			{RequestID: "req-1", State: contract.StateUncertain, Callers: []wal.CallerRecord{c1}},
+		}, map[string]bool{"req-1": true})
+		if err != nil || len(lagLive) != 1 || lagLive[0].Kind != wal.ActionMarkUncertain ||
+			!slices.Equal(lagLive[0].Callers, []wal.CallerRecord{c1, c2}) {
+			t.Fatalf("lagging live = (%+v, %v)", lagLive, err)
+		}
 		gotActive, err := wal.PlanReconciliation(evs, []wal.DBSnapshot{mkDB("req-1", contract.StateRunning, "host:a")}, nil)
 		if err != nil || len(gotActive) != 1 || gotActive[0].Kind != wal.ActionMarkUncertain ||
 			!slices.Equal(gotActive[0].Resources, []string{"host:a"}) {
