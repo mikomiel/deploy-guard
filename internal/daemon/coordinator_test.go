@@ -268,7 +268,7 @@ func newHarness(t *testing.T, withObserver bool) *harness {
 
 func (h *harness) enqueue(key string, class contract.RequestClass, target string, resources ...string) store.Request {
 	h.t.Helper()
-	res, err := h.coord.Enqueue(context.Background(), store.EnqueueInput{
+	res, err := h.st.Enqueue(context.Background(), store.EnqueueInput{
 		CallerID:       "test-caller",
 		IdempotencyKey: key,
 		Operation:      "deploy",
@@ -1673,8 +1673,29 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 			t.Fatalf("snap after mid-reconcile SwapStore = (%+v, %v), want unhealthy & needsReconcile", snap, err)
 		}
 
-		// Next Step must reconcile db2 first, finalize rActive, replay the latch, and refuse rNext.
-		rNext := h.enqueue("swap-rec-next", contract.ClassDeploy, "svc-swap-rec", "host:swap-rec.example.test")
+		// Enqueue against unreconciled db2 must fail closed.
+		nextIn := store.EnqueueInput{
+			CallerID:       "test-caller",
+			IdempotencyKey: "swap-rec-next",
+			Operation:      "deploy",
+			TargetKey:      "svc-swap-rec",
+			Class:          contract.ClassDeploy,
+			Resources:      []string{"host:swap-rec.example.test"},
+			Now:            h.now,
+		}
+		if _, err := h.coord.Enqueue(ctx, nextIn); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("Enqueue on unreconciled db2 err = %v, want ErrReconcileRequired", err)
+		}
+
+		// Reconcile db2 first to finalize rActive and replay the failed-deploy latch.
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile(db2): %v", err)
+		}
+		enqNext, err := h.coord.Enqueue(ctx, nextIn)
+		if err != nil {
+			t.Fatalf("Enqueue(rNext on reconciled db2): %v", err)
+		}
+		rNext := enqNext.Request
 		h.resolver.specs[rNext.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-swap-rec"}
 		if _, err := h.coord.Step(ctx); err != nil {
 			t.Fatalf("Step(rNext): %v", err)
@@ -2014,6 +2035,77 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 		}
 		if snap, err := hNF.coord.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile {
 			t.Fatalf("snap(not found) = (%+v, %v), want healthy & reconciled", snap, err)
+		}
+	})
+
+	t.Run("enqueue_approve_cancel_and_reconcile_uncertain_blocked_until_reconciled", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+
+		enqIn := store.EnqueueInput{
+			CallerID:       "retry-caller",
+			IdempotencyKey: "retry-key",
+			Operation:      "deploy",
+			TargetKey:      "svc-retry",
+			Class:          contract.ClassDeploy,
+			Resources:      []string{"host:retry.example.test"},
+			Now:            h.now,
+		}
+		enq, err := h.st.Enqueue(ctx, enqIn)
+		if err != nil {
+			t.Fatalf("seed Enqueue: %v", err)
+		}
+		req := enq.Request
+		if _, err := h.st.ClaimNext(ctx, h.now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.st.MarkStarted(ctx, req.ID, h.now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Swap in a blank lagging standby missing req while WAL holds Claim (RequestMeta) + Start.
+		db2, err := store.OpenSQLite(ctx, filepath.Join(h.dir, "queue-retry-gate.sqlite"), h.walLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db2.Close() })
+		if err := h.coord.SwapStore(db2); err != nil {
+			t.Fatal(err)
+		}
+
+		// All queue mutations and ReconcileUncertain must fail closed until Reconcile completes.
+		if _, err := h.coord.Enqueue(ctx, enqIn); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("Enqueue retry before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+		if _, err := h.coord.Approve(ctx, req.ID); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("Approve before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+		if _, err := h.coord.CancelCaller(ctx, req.ID, enqIn.CallerID, enqIn.IdempotencyKey); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("CancelCaller before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+		if _, err := h.coord.ReconcileUncertain(ctx, req.ID); !errors.Is(err, store.ErrReconcileRequired) {
+			t.Fatalf("ReconcileUncertain before reconcile err = %v, want ErrReconcileRequired", err)
+		}
+
+		// Reconcile synthesizes req without UNIQUE(caller_id, idempotency_key) conflict.
+		h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			return scope.RunResult{
+				RequestID: req.ID,
+				ExitState: scope.ExitProven,
+				Response:  runResp(req.ID, contract.OutcomeOK, contract.StateSucceeded),
+			}, nil
+		}))
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile(db2): %v", err)
+		}
+		if snap, err := h.coord.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile {
+			t.Fatalf("snap after reconcile = (%+v, %v), want healthy & reconciled", snap, err)
+		}
+
+		// Idempotent retry after reconcile returns the original synthesized request ID.
+		replay, err := h.coord.Enqueue(ctx, enqIn)
+		if err != nil || !replay.Reused || replay.Request.ID != req.ID || replay.Request.State != contract.StateSucceeded {
+			t.Fatalf("replay after reconcile = (%+v, %v), want reused %s succeeded", replay, err, req.ID)
 		}
 	})
 }

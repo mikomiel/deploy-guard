@@ -223,6 +223,13 @@ func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.
 		err error
 	)
 	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
 		req, err = s.Get(ctx, id)
 	})
 	if err != nil {

@@ -453,7 +453,8 @@ func (c *Coordinator) SwapStore(s *store.Store) error {
 	return nil
 }
 
-// Enqueue forwards to the active Store under storeMu.RLock.
+// Enqueue forwards to the active Store under walMu -> storeMu.RLock -> mu,
+// failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store.EnqueueResult, error) {
 	if in.Now.IsZero() {
 		in.Now = c.now()
@@ -462,43 +463,74 @@ func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store
 		res store.EnqueueResult
 		err error
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
 		res, err = s.Enqueue(ctx, in)
 	})
+	c.walMu.Unlock()
 	return res, err
 }
 
-// Approve forwards to the active Store under storeMu.RLock.
+// Approve forwards to the active Store under walMu -> storeMu.RLock -> mu,
+// failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) Approve(ctx context.Context, requestID string) (store.Request, error) {
 	var (
 		req store.Request
 		err error
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
 		req, err = s.Approve(ctx, requestID, c.now())
 	})
+	c.walMu.Unlock()
 	return req, err
 }
 
-// CancelCaller forwards to the active Store under storeMu.RLock.
+// CancelCaller forwards to the active Store under walMu -> storeMu.RLock -> mu,
+// failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) CancelCaller(ctx context.Context, requestID, callerID, idempotencyKey string) (store.CancelResult, error) {
 	var (
 		res store.CancelResult
 		err error
 	)
+	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
 		res, err = s.CancelCaller(ctx, requestID, callerID, idempotencyKey, c.now())
 	})
+	c.walMu.Unlock()
 	return res, err
 }
 
 // Snapshot returns health, queue depth, active requests, and current locks.
 func (c *Coordinator) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 	var (
-		queue  []store.Request
-		active []store.Request
-		res    []store.Reservation
-		err    error
+		queue          []store.Request
+		active         []store.Request
+		res            []store.Reservation
+		healthy        bool
+		needsReconcile bool
+		err            error
 	)
 	c.withStore(func(s *store.Store) {
 		if queue, err = s.ListQueue(ctx); err != nil {
@@ -507,14 +539,16 @@ func (c *Coordinator) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 		if active, err = s.ListActive(ctx); err != nil {
 			return
 		}
-		res, err = s.ListReservations(ctx)
+		if res, err = s.ListReservations(ctx); err != nil {
+			return
+		}
+		c.mu.Lock()
+		healthy, needsReconcile = c.healthy, c.needsReconcile
+		c.mu.Unlock()
 	})
 	if err != nil {
 		return StatusSnapshot{}, err
 	}
-	c.mu.Lock()
-	healthy, needsReconcile := c.healthy, c.needsReconcile
-	c.mu.Unlock()
 	snap := StatusSnapshot{
 		Healthy:          healthy,
 		NeedsReconcile:   needsReconcile,
@@ -656,19 +690,25 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 
 	spec, err := c.resolver.Resolve(ctx, req)
 	if err != nil {
-		if isValidationError(err) {
-			_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(err.Error()), nil, "", "", false, false)
-			return true, errors.Join(err, compErr)
-		}
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			c.markUnhealthy()
 			return true, err
+		}
+		if !c.launchAuthorized(hEpoch, stEpoch) {
+			return true, errReconcileStale
+		}
+		if isValidationError(err) {
+			_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(err.Error()), nil, "", "", false, false)
+			return true, errors.Join(err, compErr)
 		}
 		_, uErr := c.markUncertainOrWAL(ctx, req, "resolve failed: "+trimReason(err.Error()))
 		return true, errors.Join(err, uErr)
 	}
 
 	if req.DeployRef != "" && spec.Ref != "" && spec.Ref != req.DeployRef {
+		if !c.launchAuthorized(hEpoch, stEpoch) {
+			return true, errReconcileStale
+		}
 		mismatchErr := fmt.Errorf("%w: resolved ref %q conflicts with deploy_ref %q", store.ErrInvalidRequest, spec.Ref, req.DeployRef)
 		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(mismatchErr.Error()), nil, "", "", false, false)
 		return true, errors.Join(mismatchErr, compErr)
