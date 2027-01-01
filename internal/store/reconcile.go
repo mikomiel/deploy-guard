@@ -192,11 +192,34 @@ func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.Reco
 	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(created_seq), 0) + 1 FROM requests").Scan(&nextSeq); err != nil {
 		return fmt.Errorf("allocate created_seq for %s: %w", act.RequestID, err)
 	}
+	callerID := "wal-reconcile"
+	idemKey := "wal-reconcile:" + act.RequestID
 	class, prio := string(contract.ClassOperator), 0
-	if act.DeployRef != "" {
+	op := "reconciled"
+	target := act.TargetKey
+	joinKey := ""
+	callerRef := ""
+	deployRef := act.DeployRef
+	if m := act.RequestMeta; m != nil {
+		p, err := m.Class.Priority()
+		if err != nil {
+			return fmt.Errorf("reconciled request %s metadata: %w", act.RequestID, err)
+		}
+		callerID = m.CallerID
+		idemKey = m.IdempotencyKey
+		class, prio = string(m.Class), p
+		op = m.Operation
+		if target == "" {
+			target = m.TargetKey
+		}
+		joinKey = m.JoinKey
+		callerRef = m.CallerDeployRef
+		if deployRef == "" {
+			deployRef = m.CallerDeployRef
+		}
+	} else if deployRef != "" {
 		class, prio = string(contract.ClassDeploy), 1
 	}
-	target := act.TargetKey
 	if target == "" {
 		target = "reconciled"
 	}
@@ -204,13 +227,34 @@ func (s *Store) insertReconciledTx(ctx context.Context, tx *sql.Tx, act wal.Reco
 		ctx, tx,
 		`INSERT INTO requests (
 			id, created_seq, caller_id, idempotency_key, class, priority, operation, target_key,
-			join_key, deploy_ref, resources_json, state, outcome, not_before, reason, superseded_by,
+			join_key, caller_deploy_ref, deploy_ref, resources_json, state, outcome, not_before, reason, superseded_by,
 			unresolved_plans_json, created_at, updated_at
-		) VALUES (?, ?, 'wal-reconcile', ?, ?, ?, 'reconciled', ?, '', ?, ?, ?, ?, '', ?, '', ?, ?, ?)`,
-		act.RequestID, nextSeq, "wal-reconcile:"+act.RequestID, class, prio, target, act.DeployRef, resJSON,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '', ?, ?, ?)`,
+		act.RequestID, nextSeq, callerID, idemKey, class, prio, op, target, joinKey, callerRef, deployRef, resJSON,
 		string(act.TargetState), string(act.Outcome), act.Reason, plansJSON, ts, ts,
 	); err != nil {
 		return fmt.Errorf("insert reconciled request %s: %w", act.RequestID, err)
+	}
+	if m := act.RequestMeta; m != nil {
+		callers := m.Callers
+		if len(callers) == 0 {
+			callers = []wal.CallerRecord{{CallerID: m.CallerID, IdempotencyKey: m.IdempotencyKey}}
+		}
+		for _, c := range callers {
+			canceled := 0
+			if c.Canceled {
+				canceled = 1
+			}
+			if err := s.execTx(
+				ctx, tx,
+				`INSERT INTO request_callers (request_id, caller_id, idempotency_key, canceled, created_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT (request_id, caller_id, idempotency_key) DO NOTHING`,
+				act.RequestID, c.CallerID, c.IdempotencyKey, canceled, ts,
+			); err != nil {
+				return fmt.Errorf("insert reconciled caller (%s, %s) for %s: %w", c.CallerID, c.IdempotencyKey, act.RequestID, err)
+			}
+		}
 	}
 	return nil
 }

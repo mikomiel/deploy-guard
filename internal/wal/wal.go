@@ -75,6 +75,26 @@ func (k EventKind) Valid() bool {
 	}
 }
 
+// CallerRecord records one caller association captured at claim time.
+type CallerRecord struct {
+	CallerID       string `json:"caller_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	Canceled       bool   `json:"canceled,omitzero"`
+}
+
+// RequestMetadata preserves full request and caller metadata on EventClaim so
+// failover synthesis onto an empty standby retains idempotency and routing data.
+type RequestMetadata struct {
+	CallerID        string                `json:"caller_id"`
+	IdempotencyKey  string                `json:"idempotency_key"`
+	Class           contract.RequestClass `json:"class"`
+	Operation       string                `json:"operation"`
+	TargetKey       string                `json:"target_key"`
+	JoinKey         string                `json:"join_key,omitzero"`
+	CallerDeployRef string                `json:"caller_deploy_ref,omitzero"`
+	Callers         []CallerRecord        `json:"callers,omitzero"`
+}
+
 // Event is a single committed WAL entry.
 type Event struct {
 	Seq               uint64                `json:"seq"`
@@ -86,12 +106,23 @@ type Event struct {
 	TargetKey         string                `json:"target_key,omitzero"`
 	DeployRef         string                `json:"deploy_ref,omitzero"`
 	LatchFailedDeploy bool                  `json:"latch_failed_deploy,omitzero"`
+	RequestMeta       *RequestMetadata      `json:"request_meta,omitzero"`
 	Resources         []string              `json:"resources,omitzero"`
 	Reason            string                `json:"reason,omitzero"`
 	UnresolvedPlans   []string              `json:"unresolved_plans,omitzero"`
 }
 
+func cloneRequestMeta(m *RequestMetadata) *RequestMetadata {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.Callers = slices.Clone(m.Callers)
+	return &cp
+}
+
 func cloneEvent(ev Event) Event {
+	ev.RequestMeta = cloneRequestMeta(ev.RequestMeta)
 	ev.Resources = slices.Clone(ev.Resources)
 	ev.UnresolvedPlans = slices.Clone(ev.UnresolvedPlans)
 	return ev
@@ -135,7 +166,8 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	if !validOptionalText(ev.DeployRef) {
 		return fmt.Errorf("%w: invalid deploy_ref %q", ErrInvalidEvent, ev.DeployRef)
 	}
-	if (ev.TargetKey != "" || ev.DeployRef != "") && ev.Kind != EventStart && ev.Kind != EventTerminal {
+	if (ev.TargetKey != "" || ev.DeployRef != "") &&
+		ev.Kind != EventReserve && ev.Kind != EventStart && ev.Kind != EventUncertain && ev.Kind != EventTerminal {
 		return fmt.Errorf("%w: target_key/deploy_ref not allowed on %q", ErrInvalidEvent, ev.Kind)
 	}
 	if ev.DeployRef != "" && ev.TargetKey == "" {
@@ -150,6 +182,14 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		}
 		if ev.State != contract.StateFailed && ev.State != contract.StatePartial {
 			return fmt.Errorf("%w: latch_failed_deploy requires failed or partial state, got %q", ErrInvalidEvent, ev.State)
+		}
+	}
+	if ev.RequestMeta != nil {
+		if ev.Kind != EventClaim {
+			return fmt.Errorf("%w: request_meta only allowed on %q, got %q", ErrInvalidEvent, EventClaim, ev.Kind)
+		}
+		if err := validateRequestMeta(ev.RequestMeta); err != nil {
+			return err
 		}
 	}
 	if requireCanonical && len(ev.Resources) > 0 {
@@ -188,6 +228,43 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		if !ev.Outcome.Valid() {
 			return fmt.Errorf("%w: override requires valid outcome, got %q", ErrInvalidEvent, ev.Outcome)
 		}
+	}
+	return nil
+}
+
+func validateRequestMeta(m *RequestMetadata) error {
+	for _, field := range []struct {
+		name, val string
+	}{
+		{"caller_id", m.CallerID},
+		{"idempotency_key", m.IdempotencyKey},
+		{"operation", m.Operation},
+		{"target_key", m.TargetKey},
+	} {
+		if field.val == "" || !validOptionalText(field.val) {
+			return fmt.Errorf("%w: invalid request_meta.%s %q", ErrInvalidEvent, field.name, field.val)
+		}
+	}
+	if !m.Class.Valid() {
+		return fmt.Errorf("%w: invalid request_meta.class %q", ErrInvalidEvent, m.Class)
+	}
+	if !validOptionalText(m.JoinKey) {
+		return fmt.Errorf("%w: invalid request_meta.join_key %q", ErrInvalidEvent, m.JoinKey)
+	}
+	if !validOptionalText(m.CallerDeployRef) {
+		return fmt.Errorf("%w: invalid request_meta.caller_deploy_ref %q", ErrInvalidEvent, m.CallerDeployRef)
+	}
+	type callerKey struct{ caller, key string }
+	seen := make(map[callerKey]struct{}, len(m.Callers))
+	for _, c := range m.Callers {
+		if c.CallerID == "" || !validOptionalText(c.CallerID) || c.IdempotencyKey == "" || !validOptionalText(c.IdempotencyKey) {
+			return fmt.Errorf("%w: invalid request_meta.callers entry (%q, %q)", ErrInvalidEvent, c.CallerID, c.IdempotencyKey)
+		}
+		ck := callerKey{c.CallerID, c.IdempotencyKey}
+		if _, dup := seen[ck]; dup {
+			return fmt.Errorf("%w: duplicate request_meta.callers entry (%q, %q)", ErrInvalidEvent, c.CallerID, c.IdempotencyKey)
+		}
+		seen[ck] = struct{}{}
 	}
 	return nil
 }

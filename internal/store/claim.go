@@ -188,7 +188,34 @@ func (s *Store) ClaimNext(ctx context.Context, now time.Time) (ClaimResult, erro
 				continue
 			}
 			if st := fold[c.ID]; st == nil || !st.claimed {
-				if _, e := s.wal.Append(ctx, wal.Event{Time: now, Kind: wal.EventClaim, RequestID: c.ID}); e != nil {
+				callers := make([]wal.CallerRecord, 0)
+				if e := s.queryTx(ctx, tx,
+					"SELECT caller_id, idempotency_key, canceled FROM request_callers WHERE request_id = ? ORDER BY caller_id ASC, idempotency_key ASC",
+					[]any{c.ID},
+					func(r *sql.Rows) error {
+						var cr wal.CallerRecord
+						var canceled int
+						if scanErr := r.Scan(&cr.CallerID, &cr.IdempotencyKey, &canceled); scanErr != nil {
+							return scanErr
+						}
+						cr.Canceled = canceled != 0
+						callers = append(callers, cr)
+						return nil
+					},
+				); e != nil {
+					return fmt.Errorf("load callers for claim %s: %w", c.ID, e)
+				}
+				meta := &wal.RequestMetadata{
+					CallerID:        c.CallerID,
+					IdempotencyKey:  c.IdempotencyKey,
+					Class:           c.Class,
+					Operation:       c.Operation,
+					TargetKey:       c.TargetKey,
+					JoinKey:         c.JoinKey,
+					CallerDeployRef: c.CallerDeployRef,
+					Callers:         callers,
+				}
+				if _, e := s.wal.Append(ctx, wal.Event{Time: now, Kind: wal.EventClaim, RequestID: c.ID, RequestMeta: meta}); e != nil {
 					return e
 				}
 			}
@@ -291,6 +318,12 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 				return recErr("wal uncertain for %s", t.id)
 			}
 		}
+		if t.kind == wal.EventTerminal && t.recordFailedDeploy {
+			if req.Class != contract.ClassDeploy || req.DeployRef == "" ||
+				(t.state != contract.StateFailed && t.state != contract.StatePartial) {
+				return fmt.Errorf("%w: record_failed_deploy requires failed or partial deploy with deploy_ref", ErrInvalidRequest)
+			}
+		}
 		latch := t.kind == wal.EventTerminal &&
 			t.recordFailedDeploy &&
 			req.Class == contract.ClassDeploy &&
@@ -298,10 +331,12 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 			(t.state == contract.StateFailed || t.state == contract.StatePartial)
 		if t.kind != "" {
 			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
-			if latch {
-				ev.LatchFailedDeploy = true
+			if (t.kind == wal.EventTerminal || t.kind == wal.EventUncertain) && req.DeployRef != "" {
 				ev.TargetKey = req.TargetKey
 				ev.DeployRef = req.DeployRef
+				if latch {
+					ev.LatchFailedDeploy = true
+				}
 			}
 			if t.kind == wal.EventUncertain {
 				if err := s.queryTx(ctx, tx, "SELECT resource FROM reservations WHERE request_id=? ORDER BY resource ASC", []any{t.id}, func(r *sql.Rows) error {
