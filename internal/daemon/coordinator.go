@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
@@ -22,6 +23,7 @@ const (
 	defaultPollInterval = 50 * time.Millisecond
 	subscriberBufSize   = 32
 	walFallbackTimeout  = 5 * time.Second
+	maxReasonBytes      = 4096
 )
 
 // ErrInvalidConfig reports missing or invalid coordinator configuration.
@@ -428,9 +430,11 @@ func (c *Coordinator) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 	return snap, nil
 }
 
-// Run reconciles once and polls Step until ctx is canceled. On cancellation it
-// leaves live detached scopes running without calling Stop or marking them
-// uncertain, waits for watcher goroutines to exit, and closes subscribers.
+// Run is single-use per Coordinator instance (construct a new Coordinator to
+// restart). It reconciles once and polls Step until ctx is canceled. On
+// cancellation it leaves live detached scopes running without calling Stop or
+// marking them uncertain, waits for watcher goroutines to exit, and closes
+// subscribers.
 func (c *Coordinator) Run(ctx context.Context) error {
 	c.mu.Lock()
 	c.runCtx = ctx
@@ -488,7 +492,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		claim, err = s.ClaimNext(ctx, c.now())
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrReconcileRequired) {
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			c.setHealth(false, true)
 		}
 		return false, err
@@ -516,12 +520,16 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 
 	spec, err := c.resolver.Resolve(ctx, req)
 	if err != nil {
-		outcome := contract.OutcomeRefused
 		if isValidationError(err) {
-			outcome = contract.OutcomeInvalidRequest
+			_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeInvalidRequest, trimReason(err.Error()), nil, "", "", false, false)
+			return true, errors.Join(err, compErr)
 		}
-		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, outcome, trimReason(err.Error()), nil, "", "", false, false)
-		return true, errors.Join(err, compErr)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			c.setHealth(false, true)
+			return true, err
+		}
+		_, uErr := c.markUncertainOrWAL(ctx, req, "resolve failed: "+trimReason(err.Error()))
+		return true, errors.Join(err, uErr)
 	}
 
 	if req.DeployRef != "" && spec.Ref != "" && spec.Ref != req.DeployRef {
@@ -1238,7 +1246,8 @@ func isDBFallbackEligible(err error) bool {
 		!errors.Is(err, store.ErrInvalidRequest) &&
 		!errors.Is(err, store.ErrNotFound) &&
 		!errors.Is(err, store.ErrWALRequired) &&
-		!errors.Is(err, store.ErrReconcileRequired)
+		!errors.Is(err, store.ErrReconcileRequired) &&
+		!errors.Is(err, wal.ErrInvalidEvent)
 }
 
 func isPreLaunchStartError(err error) bool {
@@ -1287,5 +1296,13 @@ func contentionDetail(ct *store.Contention) string {
 }
 
 func trimReason(s string) string {
-	return strings.TrimSpace(s)
+	s = strings.TrimSpace(s)
+	if len(s) <= maxReasonBytes {
+		return s
+	}
+	cut := maxReasonBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
 }

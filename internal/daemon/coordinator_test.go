@@ -1166,4 +1166,106 @@ func TestCoordinatorReviewRegressions(t *testing.T) {
 		close(release)
 		waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
 	})
+
+	t.Run("resolve_cancel_and_transient_do_not_terminalize", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Cancellation leaves the claimed request non-terminal and marks unhealthy.
+		hCancel := newHarness(t, false)
+		rCancel := hCancel.enqueue("res-cancel", contract.ClassDeploy, "svc-rc", "host:rc.example.test")
+		hCancel.resolver.errs[rCancel.ID] = context.Canceled
+		if _, err := hCancel.coord.Step(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Step(cancel) err = %v, want context.Canceled", err)
+		}
+		if got, err := hCancel.st.Get(ctx, rCancel.ID); err != nil || got.State != contract.StateRunning {
+			t.Fatalf("cancel row = (%+v, %v), want running", got, err)
+		}
+		if snap, err := hCancel.coord.Snapshot(ctx); err != nil || snap.Healthy || !snap.NeedsReconcile || len(snap.Reservations) != 1 {
+			t.Fatalf("cancel snap = (%+v, %v), want unhealthy & 1 lock", snap, err)
+		}
+
+		// Transient error marks uncertain (holding locks), not terminal failed/refused.
+		hTrans := newHarness(t, false)
+		rTrans := hTrans.enqueue("res-trans", contract.ClassDeploy, "svc-rt", "host:rt.example.test")
+		hTrans.resolver.errs[rTrans.ID] = errors.New("temporary dns error")
+		if _, err := hTrans.coord.Step(ctx); err == nil {
+			t.Fatalf("expected transient resolve error")
+		}
+		if got, err := hTrans.st.Get(ctx, rTrans.ID); err != nil || got.State != contract.StateUncertain {
+			t.Fatalf("transient row = (%+v, %v), want uncertain", got, err)
+		}
+		if locks, err := hTrans.st.ListReservations(ctx); err != nil || len(locks) != 1 {
+			t.Fatalf("transient locks = (%v, %v), want 1 held", locks, err)
+		}
+
+		// Validation error still terminalizes as failed/invalid_request and releases locks.
+		hVal := newHarness(t, false)
+		rVal := hVal.enqueue("res-val", contract.ClassDeploy, "svc-rv", "host:rv.example.test")
+		hVal.resolver.errs[rVal.ID] = store.ErrInvalidRequest
+		if _, err := hVal.coord.Step(ctx); !errors.Is(err, store.ErrInvalidRequest) {
+			t.Fatalf("Step(validation) err = %v, want ErrInvalidRequest", err)
+		}
+		if got, err := hVal.st.Get(ctx, rVal.ID); err != nil || got.State != contract.StateFailed || got.Outcome != contract.OutcomeInvalidRequest {
+			t.Fatalf("validation row = (%+v, %v), want failed/invalid_request", got, err)
+		}
+		if locks, err := hVal.st.ListReservations(ctx); err != nil || len(locks) != 0 {
+			t.Fatalf("validation locks = (%v, %v), want empty", locks, err)
+		}
+	})
+
+	t.Run("claim_next_error_marks_unhealthy", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("claim-err", contract.ClassDeploy, "svc-ce", "host:ce.example.test")
+		if err := h.coord.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile: %v", err)
+		}
+		blocker, err := sql.Open("sqlite", filepath.Join(h.dir, "queue1.sqlite"))
+		if err != nil {
+			t.Fatalf("sql.Open(blocker): %v", err)
+		}
+		defer func() { _ = blocker.Close() }()
+		tx, err := blocker.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx(blocker): %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, "UPDATE requests SET updated_at = updated_at WHERE id = ?", req.ID); err != nil {
+			t.Fatalf("blocker UPDATE: %v", err)
+		}
+
+		if _, err := h.coord.Step(ctx); err == nil {
+			t.Fatalf("expected Step error on locked SQLite ClaimNext")
+		}
+		snap, err := h.coord.Snapshot(ctx)
+		if err != nil || snap.Healthy || !snap.NeedsReconcile {
+			t.Fatalf("snap after ClaimNext error = (%+v, %v), want unhealthy & needsReconcile", snap, err)
+		}
+	})
+
+	t.Run("oversized_reason_truncated_within_wal_limit", func(t *testing.T) {
+		h := newHarness(t, false)
+		ctx := context.Background()
+		req := h.enqueue("big-reason", contract.ClassDeploy, "svc-br", "host:br.example.test")
+		h.backend.put(req.ID, newFakeScope(req.ID, false, func(context.Context) (scope.RunResult, error) {
+			resp := runResp(req.ID, contract.OutcomeOK, contract.StateFailed)
+			resp.Summary = strings.Repeat("s", (1<<20)+1024)
+			return scope.RunResult{RequestID: req.ID, ExitState: scope.ExitProven, Response: resp}, nil
+		}))
+		ch, unsub := h.coord.Subscribe(req.ID)
+		defer unsub()
+		if _, err := h.coord.Step(ctx); err != nil {
+			t.Fatalf("Step: %v", err)
+		}
+		ev := waitEvent(t, ch, func(ev daemon.Event) bool {
+			return ev.Kind == daemon.EventCompleted || ev.Kind == daemon.EventWALFallback
+		})
+		if ev.Kind != daemon.EventCompleted {
+			t.Fatalf("expected EventCompleted, got %+v", ev)
+		}
+		got, err := h.st.Get(ctx, req.ID)
+		if err != nil || got.State != contract.StateFailed || len(got.Reason) == 0 || len(got.Reason) > 4096 {
+			t.Fatalf("got = (state=%s, reasonLen=%d, err=%v), want failed with 1..4096 byte reason", got.State, len(got.Reason), err)
+		}
+	})
 }
