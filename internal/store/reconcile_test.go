@@ -1140,4 +1140,69 @@ func runPreClaimQueueFailoverSuite(t *testing.T, newEnv func(*testing.T) (func(*
 			t.Fatalf("rWait mutated: (%+v, %v)", g, err)
 		}
 	})
+
+	t.Run("replay_allowed_after_uncertain_resolved_terminal", func(t *testing.T) {
+		openDB, _ := newEnv(t)
+		db := openDB(t)
+
+		in1 := store.EnqueueInput{
+			CallerID: "ur-1", IdempotencyKey: "uk-1", Operation: "deploy", TargetKey: "svc-ur1",
+			Class: contract.ClassDeploy, Resources: []string{"host:ur1"}, Now: tcT0,
+		}
+		in2 := store.EnqueueInput{
+			CallerID: "ur-2", IdempotencyKey: "uk-2", Operation: "deploy", TargetKey: "svc-ur2",
+			Class: contract.ClassDeploy, Resources: []string{"host:ur2"}, Now: tcT0,
+		}
+		r1, err := db.Enqueue(tcCtx, in1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := db.Enqueue(tcCtx, in2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if c, err := db.ClaimNext(tcCtx, tcT0); err != nil || !c.Claimed {
+				t.Fatalf("ClaimNext = (%+v, %v)", c, err)
+			}
+		}
+		for _, id := range []string{r1.Request.ID, r2.Request.ID} {
+			if _, err := db.MarkUncertain(tcCtx, id, "lost scope", tcT0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			in     store.EnqueueInput
+			wantID string
+		}{
+			{in1, r1.Request.ID},
+			{in2, r2.Request.ID},
+		} {
+			replay, err := db.Enqueue(tcCtx, tc.in)
+			if err != nil || !replay.Reused || replay.Request.ID != tc.wantID || replay.Request.State != contract.StateUncertain {
+				t.Fatalf("uncertain replay %s = (%+v, %v), want reused uncertain", tc.wantID, replay, err)
+			}
+		}
+
+		if _, err := db.Complete(tcCtx, store.CompleteInput{
+			RequestID: r1.Request.ID, State: tcSFl, Outcome: tcOK, ViaReconcile: true, Reason: "observed failed", Now: tcT0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Override(tcCtx, r2.Request.ID, "cleared", tcCa, tcT0); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			in     store.EnqueueInput
+			wantID string
+		}{
+			{in1, r1.Request.ID},
+			{in2, r2.Request.ID},
+		} {
+			replay, err := db.Enqueue(tcCtx, tc.in)
+			if err != nil || !replay.Reused || replay.Request.ID != tc.wantID || replay.Request.State != tcSFl {
+				t.Fatalf("terminal replay %s = (%+v, %v), want reused failed", tc.wantID, replay, err)
+			}
+		}
+	})
 }
