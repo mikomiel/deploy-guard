@@ -331,10 +331,12 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 			(t.state == contract.StateFailed || t.state == contract.StatePartial)
 		if t.kind != "" {
 			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
-			if latch {
-				ev.LatchFailedDeploy = true
+			if (t.kind == wal.EventTerminal || t.kind == wal.EventUncertain) && req.DeployRef != "" {
 				ev.TargetKey = req.TargetKey
 				ev.DeployRef = req.DeployRef
+				if latch {
+					ev.LatchFailedDeploy = true
+				}
 			}
 			if t.kind == wal.EventUncertain {
 				if err := s.queryTx(ctx, tx, "SELECT resource FROM reservations WHERE request_id=? ORDER BY resource ASC", []any{t.id}, func(r *sql.Rows) error {

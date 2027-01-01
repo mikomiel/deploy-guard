@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/wal"
 )
 
 const maxMetaTextBytes = 4096
@@ -173,22 +174,42 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 		}
 
 		if in.JoinKey != "" && !in.NeedsApproval {
+			var fold map[string]*walSummary
+			if s.wal != nil {
+				fold = s.foldWAL()
+			}
 			var joinID string
-			joinErr := tx.QueryRowContext(
+			if err := s.queryTx(
 				ctx,
-				s.rebind(`SELECT id FROM requests
+				tx,
+				`SELECT id FROM requests
 					WHERE join_key = ? AND state = ? AND class = ? AND operation = ? AND target_key = ? AND caller_deploy_ref = ? AND resources_json = ?
-					ORDER BY created_seq ASC
-					LIMIT 1`),
-				in.JoinKey,
-				string(contract.StateQueued),
-				string(in.Class),
-				in.Operation,
-				in.TargetKey,
-				in.DeployRef,
-				resJSON,
-			).Scan(&joinID)
-			if joinErr == nil {
+					ORDER BY created_seq ASC`,
+				[]any{
+					in.JoinKey,
+					string(contract.StateQueued),
+					string(in.Class),
+					in.Operation,
+					in.TargetKey,
+					in.DeployRef,
+					resJSON,
+				},
+				func(r *sql.Rows) error {
+					var candID string
+					if err := r.Scan(&candID); err != nil {
+						return err
+					}
+					// Never join onto a queued request whose claim already reached the WAL,
+					// or its Claim Event.RequestMeta snapshot would omit this caller.
+					if joinID == "" && fold[candID] == nil {
+						joinID = candID
+					}
+					return nil
+				},
+			); err != nil {
+				return fmt.Errorf("lookup joinable request: %w", err)
+			}
+			if joinID != "" {
 				if err := s.insertCallerTx(ctx, tx, joinID, in.CallerID, in.IdempotencyKey, nowStr); err != nil {
 					return err
 				}
@@ -198,9 +219,6 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 				}
 				result = EnqueueResult{Request: req, Joined: true}
 				return nil
-			}
-			if !errors.Is(joinErr, sql.ErrNoRows) {
-				return fmt.Errorf("lookup joinable request: %w", joinErr)
 			}
 		}
 
@@ -489,6 +507,22 @@ func (s *Store) SetDeployRef(ctx context.Context, requestID, ref string, now tim
 		}
 		if req.DeployRef != "" {
 			return fmt.Errorf("%w: deploy_ref already set for %s", ErrInvalidRequest, requestID)
+		}
+		if s.wal != nil {
+			st := s.foldWAL()[requestID]
+			if st == nil || !st.claimed || st.started || st.uncertain || st.terminal {
+				return recErr("set deploy_ref requires pre-start claimed wal state for %s", requestID)
+			}
+			if _, err := s.wal.Append(ctx, wal.Event{
+				Time:      normNow,
+				Kind:      wal.EventReserve,
+				RequestID: requestID,
+				Resources: req.Resources,
+				TargetKey: req.TargetKey,
+				DeployRef: ref,
+			}); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(
 			ctx,

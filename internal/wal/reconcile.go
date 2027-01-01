@@ -159,6 +159,12 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			if err != nil {
 				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, ev.RequestID, err)
 			}
+			if ev.TargetKey != "" {
+				req.targetKey = ev.TargetKey
+			}
+			if ev.DeployRef != "" {
+				req.deployRef = ev.DeployRef
+			}
 			req.resources = merged
 		case EventStart:
 			if !req.claimed {
@@ -181,6 +187,12 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 					return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, ev.RequestID, err)
 				}
 				req.resources = merged
+			}
+			if ev.TargetKey != "" {
+				req.targetKey = ev.TargetKey
+			}
+			if ev.DeployRef != "" {
+				req.deployRef = ev.DeployRef
 			}
 			req.uncertain = &evCopy
 		case EventTerminal, EventOverride:
@@ -358,6 +370,7 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			if err != nil {
 				return nil, fmt.Errorf("%w: request %q: %w", contract.ErrInvalidResource, reqID, err)
 			}
+			refLag := req.deployRef != "" && snap.deployRef != req.deployRef
 			if !live && len(wantRes) == 0 && !(snap.present && snap.state == contract.StateUncertain) {
 				if !snap.present || snap.state != contract.StateQueued {
 					actions = append(actions, ReconcileAction{
@@ -367,7 +380,7 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 						Resources:   []string{},
 					})
 				}
-			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) {
+			} else if !snap.present || snap.state != contract.StateUncertain || !slices.Equal(snap.resources, wantRes) || refLag {
 				reason := "live scope observed without start event"
 				if !live {
 					if snap.present && snap.state == contract.StateUncertain {

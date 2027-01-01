@@ -166,7 +166,8 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	if !validOptionalText(ev.DeployRef) {
 		return fmt.Errorf("%w: invalid deploy_ref %q", ErrInvalidEvent, ev.DeployRef)
 	}
-	if (ev.TargetKey != "" || ev.DeployRef != "") && ev.Kind != EventStart && ev.Kind != EventTerminal {
+	if (ev.TargetKey != "" || ev.DeployRef != "") &&
+		ev.Kind != EventReserve && ev.Kind != EventStart && ev.Kind != EventUncertain && ev.Kind != EventTerminal {
 		return fmt.Errorf("%w: target_key/deploy_ref not allowed on %q", ErrInvalidEvent, ev.Kind)
 	}
 	if ev.DeployRef != "" && ev.TargetKey == "" {

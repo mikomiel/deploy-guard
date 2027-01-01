@@ -534,6 +534,23 @@ func runFailoverSynthesisSuite(t *testing.T, db1 *store.Store, openEmptyDB2 func
 		t.Fatal(err)
 	}
 
+	// 3. Server-resolved DeployRef completed Succeeded with RecordFailedDeploy=false and no MarkStarted.
+	enqOk, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+		CallerID: "c4", IdempotencyKey: "k4", Operation: "deploy-ok", TargetKey: "svc-ok",
+		Class: contract.ClassDeploy, Resources: []string{"host:ok.example.test"}, Now: tcT0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4. Server-resolved DeployRef interrupted right after SetDeployRef (before MarkStarted).
+	enqPre, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+		CallerID: "c5", IdempotencyKey: "k5", Operation: "deploy-pre", TargetKey: "svc-pre",
+		Class: contract.ClassDeploy, Resources: []string{"host:pre.example.test"}, Now: tcT0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if c, err := db1.ClaimNext(tcCtx, tcT0); err != nil || !c.Claimed || c.Request.ID != enq1.Request.ID {
 		t.Fatalf("ClaimNext(1) = (%+v, %v)", c, err)
 	}
@@ -554,6 +571,25 @@ func runFailoverSynthesisSuite(t *testing.T, db1 *store.Store, openEmptyDB2 func
 		t.Fatalf("ClaimNext(active) = (%+v, %v)", c, err)
 	}
 	if _, err := db1.MarkStarted(tcCtx, enqAct.Request.ID, tcT0); err != nil {
+		t.Fatal(err)
+	}
+
+	if c, err := db1.ClaimNext(tcCtx, tcT0); err != nil || !c.Claimed || c.Request.ID != enqOk.Request.ID {
+		t.Fatalf("ClaimNext(ok) = (%+v, %v)", c, err)
+	}
+	if _, err := db1.SetDeployRef(tcCtx, enqOk.Request.ID, "ref-ok", tcT0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.Complete(tcCtx, store.CompleteInput{
+		RequestID: enqOk.Request.ID, State: tcSOK, Outcome: tcOK, Now: tcT0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if c, err := db1.ClaimNext(tcCtx, tcT0); err != nil || !c.Claimed || c.Request.ID != enqPre.Request.ID {
+		t.Fatalf("ClaimNext(pre) = (%+v, %v)", c, err)
+	}
+	if _, err := db1.SetDeployRef(tcCtx, enqPre.Request.ID, "ref-pre", tcT0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -598,5 +634,86 @@ func runFailoverSynthesisSuite(t *testing.T, db1 *store.Store, openEmptyDB2 func
 	if gotAct.Operation != "deploy-svc" || gotAct.TargetKey != "svc-active" ||
 		gotAct.CallerDeployRef != "ref-active" || gotAct.DeployRef != "ref-active" || gotAct.State != contract.StateRunning {
 		t.Fatalf("synthesized active row = %+v", gotAct)
+	}
+
+	gotOk, err := db2.Get(tcCtx, enqOk.Request.ID)
+	if err != nil || gotOk.DeployRef != "ref-ok" || gotOk.CallerDeployRef != "" || gotOk.State != tcSOK {
+		t.Fatalf("synthesized ok row = (%+v, %v), want succeeded with deploy_ref=ref-ok", gotOk, err)
+	}
+	gotPre, err := db2.Get(tcCtx, enqPre.Request.ID)
+	if err != nil || gotPre.DeployRef != "ref-pre" || gotPre.CallerDeployRef != "" ||
+		gotPre.TargetKey != "svc-pre" || gotPre.Operation != "deploy-pre" || gotPre.State != tcSUn {
+		t.Fatalf("synthesized pre-start row = (%+v, %v), want uncertain with deploy_ref=ref-pre", gotPre, err)
+	}
+}
+
+func TestLoneClaimSkipsJoinAndPreservesCallers(t *testing.T) {
+	dir := t.TempDir()
+	w := openWAL(t, dir, true)
+	db1, err := store.OpenSQLite(tcCtx, filepath.Join(dir, "lc1.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db1.Close() })
+
+	j1, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+		CallerID: "lc-1", IdempotencyKey: "lk-1", Operation: "deploy-j", TargetKey: "svc-j",
+		JoinKey: "join-crash", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: tcT0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate crash after EventClaim fsync before EventReserve / DB commit.
+	if _, err := w.Append(tcCtx, wal.Event{
+		Time: tcT0, Kind: wal.EventClaim, RequestID: j1.Request.ID,
+		RequestMeta: &wal.RequestMetadata{
+			CallerID: "lc-1", IdempotencyKey: "lk-1", Class: contract.ClassDeploy,
+			Operation: "deploy-j", TargetKey: "svc-j", JoinKey: "join-crash",
+			Callers: []wal.CallerRecord{{CallerID: "lc-1", IdempotencyKey: "lk-1"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second caller with matching JoinKey must NOT join onto j1 once EventClaim hit WAL.
+	j2, err := db1.Enqueue(tcCtx, store.EnqueueInput{
+		CallerID: "lc-2", IdempotencyKey: "lk-2", Operation: "deploy-j", TargetKey: "svc-j",
+		JoinKey: "join-crash", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: tcT0,
+	})
+	if err != nil || j2.Joined || j2.Request.ID == j1.Request.ID {
+		t.Fatalf("j2 = (%+v, %v), want separate non-joined request", j2, err)
+	}
+
+	for _, id := range []string{j1.Request.ID, j2.Request.ID} {
+		c, err := db1.ClaimNext(tcCtx, tcT0)
+		if err != nil || !c.Claimed || c.Request.ID != id {
+			t.Fatalf("ClaimNext(%s) = (%+v, %v)", id, c, err)
+		}
+		if _, err := db1.Complete(tcCtx, store.CompleteInput{
+			RequestID: id, State: tcSOK, Outcome: tcOK, Now: tcT0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db2, err := store.OpenSQLite(tcCtx, filepath.Join(dir, "lc2.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	if _, err := db2.Reconcile(tcCtx, nil, tcT0); err != nil {
+		t.Fatalf("db2.Reconcile: %v", err)
+	}
+	for _, tc := range []struct{ caller, key, wantID string }{
+		{"lc-1", "lk-1", j1.Request.ID},
+		{"lc-2", "lk-2", j2.Request.ID},
+	} {
+		replay, err := db2.Enqueue(tcCtx, store.EnqueueInput{
+			CallerID: tc.caller, IdempotencyKey: tc.key, Operation: "deploy-j", TargetKey: "svc-j",
+			JoinKey: "join-crash", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: tcT0,
+		})
+		if err != nil || !replay.Reused || replay.Request.ID != tc.wantID {
+			t.Fatalf("replay %s = (%+v, %v), want reused %s", tc.caller, replay, err, tc.wantID)
+		}
 	}
 }
