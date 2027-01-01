@@ -125,7 +125,7 @@ Never rewrite an entry: supersede it with a new one.
 
 ## WHY-014: Human maintainer merges code, policy and decision ledgers
 
-- **Status:** active, 2026-12-30
+- **Status:** superseded by `WHY-016`, 2027-01-01
 - **Decision:** Limit `.github/merge-guard.toml` auto-merge to top-level docs/examples (`README.md`, `CHANGELOG.md`, `docs/*.md`, `examples/*.yaml`, `skills/deploy-guard/SKILL.md`). Code, build/release files, workflows, security docs, release/fork PRs, and `docs/decisions/` require a human maintainer merge after exact-head app approval and green checks. In force.
 - **Why:** A human maintainer owns executable code, policy, and what the project does or refuses to do.
 - **Rejected:** Broad `docs/**` auto-merge covering `docs/decisions/` or code.
@@ -140,3 +140,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** Daemon-owned child processes; transient `.scope` units without a supervisor; unhashed unit names or unchecked `systemctl stop` calls; deleting scope directories after ambiguous `systemd-run` failures.
 - **Evidence:** [scope.go](../../internal/scope/scope.go), [supervisor.go](../../internal/scope/supervisor.go), [systemd.go](../../internal/scope/systemd.go), `WHY-009`, PRs #33, #37; issue #4.
 - **Revisit when:** A target platform needs an equivalent cgroup or job-object supervisor backend.
+
+## WHY-016: Human maintainer merges code, policy and decision ledgers (ExactMerge)
+
+- **Status:** active, 2027-01-01
+- **Decision:** Keep the rule of `WHY-014` under the new tool name: merge-guard is now ExactMerge, and the policy file is `.github/exactmerge.toml`. Auto-merge stays limited to `README.md`, `CHANGELOG.md`, `docs/*.md`, `examples/*.yaml` and `skills/deploy-guard/SKILL.md`. Code, build/release files, workflows, security docs, release/fork PRs, and `docs/decisions/` require a human maintainer merge after exact-head app approval and green checks. In force.
+- **Why:** The tool changed its name; the reason of `WHY-014` did not change.
+- **Rejected:** The policy file under the earlier name, because ExactMerge does not read it.
+- **Evidence:** [exactmerge.toml](../../.github/exactmerge.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md), PR #45.
+- **Revisit when:** The maintainer explicitly changes the merge allowlist.
