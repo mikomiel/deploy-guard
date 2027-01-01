@@ -718,7 +718,12 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 			return err
 		}
 		if s.wal != nil {
-			if err := checkHoldMatchesWAL(s.wal.Events(), targetKey, ref, cur, exists); err != nil {
+			events := s.wal.Events()
+			pending, err := s.pendingHoldTerminalIDsTx(ctx, tx, events, targetKey, ref)
+			if err != nil {
+				return err
+			}
+			if err := checkHoldMatchesWAL(events, targetKey, ref, pending, cur, exists); err != nil {
 				return err
 			}
 		}
@@ -827,14 +832,27 @@ func (s *Store) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (b
 			return err
 		}
 		if s.wal != nil {
-			if err := checkHoldMatchesWAL(s.wal.Events(), targetKey, ref, cur, exists); err != nil {
+			events := s.wal.Events()
+			pending, err := s.pendingHoldTerminalIDsTx(ctx, tx, events, targetKey, ref)
+			if err != nil {
+				return err
+			}
+			if err := checkHoldMatchesWAL(events, targetKey, ref, pending, cur, exists); err != nil {
 				return err
 			}
 		}
 		if !exists {
 			return nil
 		}
-		if s.wal != nil {
+		if s.wal == nil {
+			hasHist, err := s.hasTerminalDeployHistoryTx(ctx, tx, targetKey, ref, cur.RequestID)
+			if err != nil {
+				return err
+			}
+			if hasHist {
+				return fmt.Errorf("%w: clear failed deploy (%s, %s) with terminal deploy history requires wal", ErrWALRequired, targetKey, ref)
+			}
+		} else {
 			if _, err := s.wal.Append(ctx, wal.Event{
 				Time:      time.Now().UTC(),
 				Kind:      wal.EventClearHold,
@@ -889,8 +907,55 @@ func (s *Store) getHoldTx(ctx context.Context, tx *sql.Tx, targetKey, ref string
 	return h, true, nil
 }
 
-func checkHoldMatchesWAL(events []wal.Event, targetKey, ref string, cur wal.DBHold, exists bool) error {
-	want, seen := wal.FoldHoldState(events, targetKey, ref)
+func (s *Store) pendingHoldTerminalIDsTx(ctx context.Context, tx *sql.Tx, events []wal.Event, targetKey, ref string) (map[string]bool, error) {
+	var pending map[string]bool
+	checked := map[string]bool{}
+	for _, ev := range events {
+		if ev.Kind != wal.EventTerminal || !ev.LatchFailedDeploy || ev.TargetKey != targetKey || ev.DeployRef != ref {
+			continue
+		}
+		if checked[ev.RequestID] {
+			continue
+		}
+		checked[ev.RequestID] = true
+		var st string
+		err := tx.QueryRowContext(ctx, s.rebind("SELECT state FROM requests WHERE id = ?"), ev.RequestID).Scan(&st)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !contract.RequestState(st).IsTerminal()) {
+			if pending == nil {
+				pending = make(map[string]bool)
+			}
+			pending[ev.RequestID] = true
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("check terminal latch request %s: %w", ev.RequestID, err)
+		}
+	}
+	return pending, nil
+}
+
+func (s *Store) hasTerminalDeployHistoryTx(ctx context.Context, tx *sql.Tx, targetKey, ref, requestID string) (bool, error) {
+	var found int
+	err := tx.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT 1 FROM requests
+			WHERE class = 'deploy'
+			  AND state IN ('failed', 'partial')
+			  AND ((target_key = ? AND deploy_ref = ?) OR (? != '' AND id = ?))
+			LIMIT 1`),
+		targetKey, ref, requestID, requestID,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check terminal deploy history for (%s, %s): %w", targetKey, ref, err)
+	}
+	return true, nil
+}
+
+func checkHoldMatchesWAL(events []wal.Event, targetKey, ref string, pendingTerminalIDs map[string]bool, cur wal.DBHold, exists bool) error {
+	want, seen := wal.FoldHoldState(events, targetKey, ref, pendingTerminalIDs)
 	if !seen {
 		return nil
 	}

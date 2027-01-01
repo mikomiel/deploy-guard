@@ -134,3 +134,94 @@ func TestHoldReconciliationFailover(t *testing.T) {
 		t.Fatalf("db2 svc-b holds = (%+v, %v)", fdsB, err)
 	}
 }
+
+func TestLegacyClearedHoldNotResurrectedAndNilWALClearRefused(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "legacy.sqlite")
+
+	w, err := wal.Open(filepath.Join(dir, "legacy.wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	db, err := store.OpenSQLite(ctx, dbPath, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	// Commit a failed deploy with LatchFailedDeploy (request row is terminal in DB).
+	enq, err := db.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k1", Operation: "deploy", TargetKey: "svc-legacy",
+		DeployRef: "ref-legacy", Class: contract.ClassDeploy,
+		Resources: []string{"host:legacy.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ClaimNext(ctx, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.MarkStarted(ctx, enq.Request.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Complete(ctx, store.CompleteInput{
+		RequestID: enq.Request.ID, State: contract.StateFailed, Outcome: contract.OutcomeOK,
+		Reason: "legacy boom", RecordFailedDeploy: true, Now: t0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clearing via a nil-WAL store must fail closed when terminal deploy history exists.
+	dbNoWAL, err := store.OpenSQLite(ctx, dbPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dbNoWAL.Close() })
+	if _, err := dbNoWAL.ClearFailedDeploy(ctx, "svc-legacy", "ref-legacy"); !errors.Is(err, store.ErrWALRequired) {
+		t.Fatalf("nil-WAL ClearFailedDeploy err = %v, want ErrWALRequired", err)
+	}
+	if held, err := db.IsFailedDeployHeld(ctx, "svc-legacy", "ref-legacy"); err != nil || !held {
+		t.Fatalf("hold after refused nil-WAL clear = (%t, %v), want (true, nil)", held, err)
+	}
+
+	// Simulate a pre-upgrade clear directly in failed_deploys (no EventClearHold in WAL).
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawDB.Close() }()
+	if _, err := rawDB.ExecContext(ctx, "DELETE FROM failed_deploys WHERE target_key = ? AND ref = ?", "svc-legacy", "ref-legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reconcile must not resurrect the cleared historical terminal latch.
+	if _, err := db.Reconcile(ctx, nil, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if held, err := db.IsFailedDeployHeld(ctx, "svc-legacy", "ref-legacy"); err != nil || held {
+		t.Fatalf("hold after Reconcile = (%t, %v), want (false, nil)", held, err)
+	}
+
+	// Re-recording a manual hold after a pre-upgrade clear must succeed (not blocked by historical latch).
+	if err := db.RecordFailedDeploy(ctx, "svc-legacy", "ref-legacy", "manual relatch", "", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RecordFailedDeploy after pre-upgrade clear: %v", err)
+	}
+	if held, err := db.IsFailedDeployHeld(ctx, "svc-legacy", "ref-legacy"); err != nil || !held {
+		t.Fatalf("hold after manual relatch = (%t, %v), want (true, nil)", held, err)
+	}
+
+	// Clearing with WAL attached emits EventClearHold, so a subsequent Reconcile keeps it cleared.
+	if cleared, err := db.ClearFailedDeploy(ctx, "svc-legacy", "ref-legacy"); err != nil || !cleared {
+		t.Fatalf("ClearFailedDeploy with WAL = (%t, %v), want (true, nil)", cleared, err)
+	}
+	if _, err := db.Reconcile(ctx, nil, t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("Reconcile after WAL clear: %v", err)
+	}
+	if held, err := db.IsFailedDeployHeld(ctx, "svc-legacy", "ref-legacy"); err != nil || held {
+		t.Fatalf("hold after WAL clear + Reconcile = (%t, %v), want (false, nil)", held, err)
+	}
+}

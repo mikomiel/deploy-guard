@@ -857,12 +857,12 @@ type holdKey struct {
 	ref    string
 }
 
-func foldHolds(events []Event) map[holdKey]HoldState {
+func foldHolds(events []Event, pendingTerminalIDs map[string]bool) map[holdKey]HoldState {
 	out := make(map[holdKey]HoldState)
 	for _, ev := range events {
 		switch ev.Kind {
 		case EventTerminal:
-			if !ev.LatchFailedDeploy || ev.TargetKey == "" || ev.DeployRef == "" {
+			if !ev.LatchFailedDeploy || ev.TargetKey == "" || ev.DeployRef == "" || !pendingTerminalIDs[ev.RequestID] {
 				continue
 			}
 			k := holdKey{target: ev.TargetKey, ref: ev.DeployRef}
@@ -897,17 +897,22 @@ func foldHolds(events []Event) map[holdKey]HoldState {
 }
 
 // FoldHoldState returns the latest WAL hold state for (targetKey, ref) and
-// whether any WAL event touched that pair.
-func FoldHoldState(events []Event, targetKey, ref string) (state HoldState, seen bool) {
-	h, ok := foldHolds(events)[holdKey{target: targetKey, ref: ref}]
+// whether any authoritative hold event or pending terminal latch touched that
+// pair. Terminal latches whose RequestID is not in pendingTerminalIDs are
+// treated as historical (already committed or pre-upgrade) and ignored.
+func FoldHoldState(events []Event, targetKey, ref string, pendingTerminalIDs map[string]bool) (state HoldState, seen bool) {
+	h, ok := foldHolds(events, pendingTerminalIDs)[holdKey{target: targetKey, ref: ref}]
 	return h, ok
 }
 
 // PlanHoldReconciliation compares WAL-folded rollback-refusal holds (from
-// EventTerminal with LatchFailedDeploy, EventRecordHold, and EventClearHold)
-// against current DB rows, repairing both presence and metadata divergence.
-// Pairs with no WAL events are left untouched.
-func PlanHoldReconciliation(events []Event, dbHolds []DBHold) ([]HoldAction, error) {
+// EventRecordHold, EventClearHold, and pending EventTerminal latches whose
+// RequestID is in pendingTerminalIDs) against current DB rows, repairing both
+// presence and metadata divergence. Historical terminal latches already
+// committed before reconciliation (or cleared before hold-event tracking
+// existed) are ignored so cleared holds are never resurrected. Pairs with no
+// applicable WAL events are left untouched.
+func PlanHoldReconciliation(events []Event, dbHolds []DBHold, pendingTerminalIDs map[string]bool) ([]HoldAction, error) {
 	var prevSeq uint64
 	for _, ev := range events {
 		if err := validateEvent(ev, true); err != nil {
@@ -926,7 +931,7 @@ func PlanHoldReconciliation(events []Event, dbHolds []DBHold) ([]HoldAction, err
 		dbMap[holdKey{target: h.TargetKey, ref: h.Ref}] = h
 	}
 
-	folded := foldHolds(events)
+	folded := foldHolds(events, pendingTerminalIDs)
 	actions := make([]HoldAction, 0)
 	for k, want := range folded {
 		cur, have := dbMap[k]

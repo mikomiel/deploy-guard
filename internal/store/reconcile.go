@@ -283,7 +283,16 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 		}
 
 		// Pass 4: reconcile complete rollback-refusal hold rows (including
-		// terminal-latch holds and metadata repair) from the WAL.
+		// pending terminal-latch holds and metadata repair) from the WAL.
+		// Terminal latches for requests already terminal in the DB are treated
+		// as historical so holds cleared before EventClearHold existed are not
+		// resurrected.
+		pendingTerminalIDs := make(map[string]bool)
+		for _, act := range planned {
+			if act.Kind == wal.ActionAdoptTerminal && (!existing[act.RequestID] || !stateByID[act.RequestID].IsTerminal()) {
+				pendingTerminalIDs[act.RequestID] = true
+			}
+		}
 		var dbHolds []wal.DBHold
 		if err := s.queryTx(ctx, tx, "SELECT target_key, ref, reason, request_id, recorded_at FROM failed_deploys ORDER BY target_key ASC, ref ASC", nil, func(r *sql.Rows) error {
 			var h wal.DBHold
@@ -301,7 +310,7 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 		}); err != nil {
 			return fmt.Errorf("load failed_deploys for reconcile: %w", err)
 		}
-		holdActions, err := wal.PlanHoldReconciliation(events, dbHolds)
+		holdActions, err := wal.PlanHoldReconciliation(events, dbHolds, pendingTerminalIDs)
 		if err != nil {
 			return err
 		}
