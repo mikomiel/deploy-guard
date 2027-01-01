@@ -294,7 +294,10 @@ func TestDriverHelperProcess(t *testing.T) {
 		return
 	}
 	if os.Getenv("DEPLOY_GUARD_HELPER_MODE") == "hold-pipe" {
-		time.Sleep(600 * time.Millisecond)
+		// Hold stdout much longer than any late exit of the parent on a slow
+		// runner, or the pipe closes before WaitDelay ends and Run returns nil.
+		// go test does not wait for this process, so it can end by itself.
+		time.Sleep(10 * time.Second)
 		os.Exit(0)
 	}
 	verb := Verb(os.Args[len(os.Args)-1])
