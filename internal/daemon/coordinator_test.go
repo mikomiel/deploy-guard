@@ -419,31 +419,102 @@ func TestCoordinatorFailedDeployLatchAndForeignMarker(t *testing.T) {
 	h := newHarness(t, false)
 	ctx := context.Background()
 
-	// 1. Failed deploy with ref records latch.
-	r1 := h.enqueue("dep-fail", contract.ClassDeploy, "svc-latch", "host:l1.example.test")
-	h.resolver.specs[r1.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-v1"}
-	ch1, u1 := h.coord.Subscribe(r1.ID)
-	defer u1()
-	h.backend.put(r1.ID, newFakeScope(r1.ID, false, func(context.Context) (scope.RunResult, error) {
-		resp := runResp(r1.ID, contract.OutcomeRefused, contract.StateRefused)
-		resp.Contention = contract.ContentionForeignMarkerHeld
-		resp.ContentionOwner = "external-run"
-		resp.Summary = "marker held"
-		return scope.RunResult{RequestID: r1.ID, ExitState: scope.ExitProven, Response: resp}, nil
+	// 1. Refusal before change (FOREIGN_MARKER_HELD, BUSY_RETRYABLE, invalid_request)
+	// must NOT latch the ref; the ref stays retryable once contention clears.
+	for _, tc := range []struct {
+		name       string
+		key        string
+		target     string
+		ref        string
+		outcome    contract.Outcome
+		state      contract.RequestState
+		contention contract.ContentionCode
+		owner      string
+		summary    string
+	}{
+		{
+			name: "foreign_marker", key: "dep-foreign", target: "svc-foreign", ref: "ref-v1",
+			outcome: contract.OutcomeRefused, state: contract.StateRefused,
+			contention: contract.ContentionForeignMarkerHeld, owner: "external-run", summary: "marker held",
+		},
+		{
+			name: "busy_retryable", key: "dep-busy", target: "svc-busy-ref", ref: "ref-v2",
+			outcome: contract.OutcomeRefused, state: contract.StateRefused,
+			contention: contract.ContentionBusyRetryable, summary: "lock busy",
+		},
+		{
+			name: "invalid_request", key: "dep-invalid", target: "svc-invalid", ref: "ref-v3",
+			outcome: contract.OutcomeInvalidRequest, state: contract.StateRefused,
+			summary: "bad request",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r1 := h.enqueue(tc.key, contract.ClassDeploy, tc.target, "host:"+tc.target+".example.test")
+			h.resolver.specs[r1.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: tc.ref}
+			ch1, u1 := h.coord.Subscribe(r1.ID)
+			defer u1()
+			h.backend.put(r1.ID, newFakeScope(r1.ID, false, func(context.Context) (scope.RunResult, error) {
+				resp := runResp(r1.ID, tc.outcome, tc.state)
+				resp.Contention = tc.contention
+				resp.ContentionOwner = tc.owner
+				resp.Summary = tc.summary
+				return scope.RunResult{RequestID: r1.ID, ExitState: scope.ExitProven, Response: resp}, nil
+			}))
+			if _, err := h.coord.Step(ctx); err != nil {
+				t.Fatalf("Step(%s): %v", tc.key, err)
+			}
+			wantKind := daemon.EventCompleted
+			if tc.outcome == contract.OutcomeRefused {
+				wantKind = daemon.EventRefused
+			}
+			ev := waitEvent(t, ch1, func(ev daemon.Event) bool { return ev.Kind == wantKind })
+			if ev.Contention != tc.contention || ev.State != contract.StateFailed || ev.Outcome != tc.outcome {
+				t.Fatalf("unexpected refusal event: %+v", ev)
+			}
+			held, err := h.st.IsFailedDeployHeld(ctx, tc.target, tc.ref)
+			if err != nil || held {
+				t.Fatalf("IsFailedDeployHeld(%s, %s) = (%t, %v), want (false, nil)", tc.target, tc.ref, held, err)
+			}
+
+			rRetry := h.enqueue(tc.key+"-retry", contract.ClassDeploy, tc.target, "host:"+tc.target+".example.test")
+			h.resolver.specs[rRetry.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: tc.ref}
+			h.backend.put(rRetry.ID, newFakeScope(rRetry.ID, false, func(context.Context) (scope.RunResult, error) {
+				return scope.RunResult{RequestID: rRetry.ID, ExitState: scope.ExitProven, Response: runResp(rRetry.ID, contract.OutcomeOK, contract.StateSucceeded)}, nil
+			}))
+			startsBefore, _ := h.backend.counts()
+			if claimed, err := h.coord.Step(ctx); err != nil || !claimed {
+				t.Fatalf("Step(%s-retry) = (%t, %v)", tc.key, claimed, err)
+			}
+			startsAfter, _ := h.backend.counts()
+			if startsAfter != startsBefore+1 {
+				t.Fatalf("refused deploy retry must launch scope: starts %d -> %d", startsBefore, startsAfter)
+			}
+		})
+	}
+
+	// 2. Deploy that fails after starting (OutcomeOK + StateFailed) records the latch.
+	rFail := h.enqueue("dep-fail", contract.ClassDeploy, "svc-latch", "host:l1.example.test")
+	h.resolver.specs[rFail.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-v1"}
+	chFail, uFail := h.coord.Subscribe(rFail.ID)
+	defer uFail()
+	h.backend.put(rFail.ID, newFakeScope(rFail.ID, false, func(context.Context) (scope.RunResult, error) {
+		resp := runResp(rFail.ID, contract.OutcomeOK, contract.StateFailed)
+		resp.Summary = "apply failed"
+		return scope.RunResult{RequestID: rFail.ID, ExitState: scope.ExitProven, Response: resp}, nil
 	}))
 	if _, err := h.coord.Step(ctx); err != nil {
 		t.Fatalf("Step(dep-fail): %v", err)
 	}
-	ev := waitEvent(t, ch1, func(ev daemon.Event) bool { return ev.Kind == daemon.EventRefused })
-	if ev.Contention != contract.ContentionForeignMarkerHeld || ev.State != contract.StateFailed || ev.Outcome != contract.OutcomeRefused {
-		t.Fatalf("unexpected foreign marker event: %+v", ev)
+	ev := waitEvent(t, chFail, func(ev daemon.Event) bool { return ev.Kind == daemon.EventCompleted })
+	if ev.State != contract.StateFailed || ev.Outcome != contract.OutcomeOK {
+		t.Fatalf("unexpected failed deploy event: %+v", ev)
 	}
 	held, err := h.st.IsFailedDeployHeld(ctx, "svc-latch", "ref-v1")
 	if err != nil || !held {
 		t.Fatalf("IsFailedDeployHeld = (%t, %v), want (true, nil)", held, err)
 	}
 
-	// 2. Subsequent deploy of the same ref is refused without starting a scope.
+	// 3. Subsequent deploy of the latched ref is refused without starting a scope.
 	r2 := h.enqueue("dep-held", contract.ClassDeploy, "svc-latch", "host:l1.example.test")
 	h.resolver.specs[r2.ID] = daemon.TargetSpec{Exec: scope.ExecSpec{Command: "/usr/bin/true"}, Ref: "ref-v1"}
 	startsBefore, _ := h.backend.counts()
