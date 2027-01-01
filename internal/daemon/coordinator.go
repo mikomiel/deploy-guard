@@ -1340,7 +1340,8 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 		}
 		return outReq, err
 	}
-	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, true)
+	recordFailedDeploy := mapped.outcome != contract.OutcomeRefused && mapped.outcome != contract.OutcomeInvalidRequest
+	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, recordFailedDeploy)
 }
 
 func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request, hEpoch, stEpoch uint64) error {
@@ -1503,7 +1504,9 @@ func (c *Coordinator) completeOrWAL(
 	latch := recordFailedDeploy &&
 		req.Class == contract.ClassDeploy &&
 		req.DeployRef != "" &&
-		state == contract.StateFailed
+		state == contract.StateFailed &&
+		outcome != contract.OutcomeRefused &&
+		outcome != contract.OutcomeInvalidRequest
 
 	var (
 		done     store.Request
