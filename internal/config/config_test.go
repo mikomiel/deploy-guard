@@ -412,3 +412,40 @@ resources = ["host:b.example.test"]
 		t.Fatalf("explicit execute mode = %q, want execute", cfg.Targets[1].Mode)
 	}
 }
+
+func TestAPIConfigValidation(t *testing.T) {
+	dir := t.TempDir()
+	base := fmt.Sprintf(`
+version = 1
+state_dir = %q
+wal_path = %q
+[store]
+driver = "sqlite"
+sqlite_path = %q
+[api]
+listen = "127.0.0.1:8443"
+cert_file = %q
+key_file = %q
+ca_file = %q
+[api.allowed_clients]
+"agent-01" = "agent"
+"op-01" = "operator"
+[[targets]]
+name = "svc-a"
+driver_command = %q
+resources = ["host:a.example.test"]
+`, filepath.Join(dir, "state"), filepath.Join(dir, "wal.jsonl"), filepath.Join(dir, "state.db"),
+		filepath.Join(dir, "srv.crt"), filepath.Join(dir, "srv.key"), filepath.Join(dir, "ca.crt"),
+		filepath.Join(dir, "drv-a"))
+	cfg, err := config.Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.API == nil || cfg.API.AllowedClients["agent-01"] != config.ClientRoleAgent {
+		t.Fatalf("unexpected API config: %+v", cfg.API)
+	}
+	bad := strings.Replace(base, `"agent"`, `"admin"`, 1)
+	if _, err := config.Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "allowed_clients") {
+		t.Fatalf("expected invalid role error, got %v", err)
+	}
+}

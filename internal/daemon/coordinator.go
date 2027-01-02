@@ -1527,10 +1527,16 @@ func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) e
 // bounded decision journal and decision_records table, marking the coordinator
 // unhealthy on any non-stale error so a journal/DB divergence reconciles cleanly.
 func (c *Coordinator) RecordDecision(ctx context.Context, rec store.DecisionRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	err := c.withWALWrite(func(s *store.Store) error {
 		return s.RecordDecision(ctx, rec)
 	})
-	if err != nil && !errors.Is(err, errReconcileStale) {
+	if err != nil &&
+		!errors.Is(err, errReconcileStale) &&
+		!errors.Is(err, store.ErrInvalidRequest) &&
+		!errors.Is(err, store.ErrWALRequired) {
 		c.markUnhealthy()
 	}
 	return err
