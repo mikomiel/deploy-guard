@@ -327,6 +327,17 @@ func TestCLIProcessBoundary(t *testing.T) {
 	}
 }
 
+func TestFormatOptionalCount(t *testing.T) {
+	t.Parallel()
+	if got := formatOptionalCount(nil); got != "redacted" {
+		t.Fatalf("nil count = %q, want redacted", got)
+	}
+	n := 3
+	if got := formatOptionalCount(&n); got != "3" {
+		t.Fatalf("non-nil count = %q, want 3", got)
+	}
+}
+
 func TestQuerySubcommandsRequireTLSFlagsAndCerts(t *testing.T) {
 	t.Parallel()
 	for _, cmd := range []string{"status", "queue", "delivery"} {
