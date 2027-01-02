@@ -41,14 +41,20 @@ func (r *stubReader) ListQueue(context.Context) ([]store.Request, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	return []store.Request{{ID: "req-q", TargetKey: "svc-a"}}, nil
+	return []store.Request{
+		{ID: "req-agent", CallerID: "agent-caller", TargetKey: "svc-a"},
+		{ID: "req-other", CallerID: "other-caller", TargetKey: "svc-b"},
+	}, nil
 }
 
 func (r *stubReader) ListActive(context.Context) ([]store.Request, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	return []store.Request{{ID: "req-1", TargetKey: "svc-a"}}, nil
+	return []store.Request{
+		{ID: "req-agent", CallerID: "agent-caller", TargetKey: "svc-a"},
+		{ID: "req-other", CallerID: "other-caller", TargetKey: "svc-b"},
+	}, nil
 }
 
 func (r *stubReader) ListDecisions(context.Context, string, int) ([]store.DecisionRecord, error) {
@@ -62,10 +68,17 @@ func (r *stubReader) DeliveryStatus(context.Context) (delivery.Document, error) 
 	if r.err != nil {
 		return delivery.Document{}, r.err
 	}
+	off := false
 	return delivery.Document{
 		Schema: delivery.SchemaVersion, GeneratedAt: time.Now().UTC().Format(time.RFC3339), OK: true,
 		Targets: map[string]delivery.TargetStatus{
-			"svc-a": {ReadState: delivery.ReadStateOK, Releases: map[string]delivery.ReleaseStatus{}, Automation: delivery.AutomationState{Mode: delivery.AutomationManual}},
+			"svc-a": {
+				ReadState: delivery.ReadStateOK,
+				Releases:  map[string]delivery.ReleaseStatus{},
+				Automation: delivery.AutomationState{
+					Mode: delivery.AutomationManual, TimerEnabled: &off, TimerActive: &off,
+				},
+			},
 		},
 	}, nil
 }
@@ -148,6 +161,7 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	otherCA, otherCAKey, _ := makeCA(t, dir, "other-ca")
 	srvPair := issueCert(t, dir, "daemon", "daemon", ca, caKey, true)
 	agentPair := issueCert(t, dir, "agent-caller", "agent-caller", ca, caKey, false)
+	opPair := issueCert(t, dir, "op-caller", "op-caller", ca, caKey, false)
 	unknownPair := issueCert(t, dir, "unlisted-caller", "unlisted-caller", ca, caKey, false)
 	untrustedPair := issueCert(t, dir, "untrusted-caller", "agent-caller", otherCA, otherCAKey, false)
 
@@ -160,6 +174,7 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	reader := &stubReader{}
 	srv, err := api.NewServer(reloader, reader, map[string]string{
 		"agent-caller": config.ClientRoleAgent,
+		"op-caller":    config.ClientRoleOperator,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -214,34 +229,50 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 		t.Fatalf("unlisted client err = %v, want HTTP 403", err)
 	}
 
-	// 4. Authorized client reads all 4 endpoints.
+	// 4. WHY-010 role/ownership enforcement: agent sees only own queue entries,
+	//    redacted IDs/reservations on status, and 403 on decisions; operator sees all.
 	agentClient, err := api.NewClient(api.ClientConfig{
 		Addr: addr, ServerName: "localhost", CertFile: agentPair.certFile, KeyFile: agentPair.keyFile, CAFile: caFile,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent {
-		t.Fatalf("Status = (%+v, %v)", st, err)
-	}
-	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || len(q.Active) != 1 {
-		t.Fatalf("Queue = (%+v, %v)", q, err)
-	}
-	if d, err := agentClient.Decisions(ctx, "svc-a", 10); err != nil || len(d.Decisions) != 1 {
-		t.Fatalf("Decisions = (%+v, %v)", d, err)
-	}
-	if doc, err := agentClient.Delivery(ctx); err != nil || doc.Schema != delivery.SchemaVersion {
-		t.Fatalf("Delivery = (%+v, %v)", doc, err)
-	}
-
-	// 5. Non-GET method is refused with 405 Method Not Allowed.
-	cr, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{CertFile: agentPair.certFile, KeyFile: agentPair.keyFile, CAFile: caFile})
+	opClient, err := api.NewClient(api.ClientConfig{
+		Addr: addr, ServerName: "localhost", CertFile: opPair.certFile, KeyFile: opPair.keyFile, CAFile: caFile,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawAgent := &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: cr.ClientTLSConfig("localhost")}}
+	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent || len(st.ActiveRequestIDs) != 0 {
+		t.Fatalf("agent Status = (%+v, %v), want redacted active IDs", st, err)
+	}
+	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].CallerID != "agent-caller" || len(q.Active) != 1 || q.Active[0].CallerID != "agent-caller" {
+		t.Fatalf("agent Queue = (%+v, %v), want only own requests", q, err)
+	}
+	if _, err := agentClient.Decisions(ctx, "svc-a", 10); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("agent Decisions err = %v, want HTTP 403", err)
+	}
+	if doc, err := agentClient.Delivery(ctx); err != nil || doc.Schema != delivery.SchemaVersion {
+		t.Fatalf("agent Delivery = (%+v, %v)", doc, err)
+	}
+	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator || len(st.ActiveRequestIDs) != 1 {
+		t.Fatalf("operator Status = (%+v, %v), want full active IDs", st, err)
+	}
+	if q, err := opClient.Queue(ctx); err != nil || len(q.Queue) != 2 || len(q.Active) != 2 {
+		t.Fatalf("operator Queue = (%+v, %v), want all requests", q, err)
+	}
+	if d, err := opClient.Decisions(ctx, "svc-a", 10); err != nil || len(d.Decisions) != 1 {
+		t.Fatalf("operator Decisions = (%+v, %v)", d, err)
+	}
+
+	// 5. Non-GET method is refused with 405 Method Not Allowed.
+	cr, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{CertFile: opPair.certFile, KeyFile: opPair.keyFile, CAFile: caFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOp := &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: cr.ClientTLSConfig("localhost")}}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+api.PathQueue, nil)
-	if resp, err := rawAgent.Do(req); err != nil {
+	if resp, err := rawOp.Do(req); err != nil {
 		t.Fatal(err)
 	} else {
 		_ = resp.Body.Close()
@@ -252,16 +283,16 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 
 	// 6. State read failure returns 503 unavailable, never an empty result.
 	reader.err = errors.New("database unreachable")
-	if _, err := agentClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "503") {
+	if _, err := opClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("failed Status err = %v, want HTTP 503", err)
 	}
-	if _, err := agentClient.Queue(ctx); err == nil || !strings.Contains(err.Error(), "503") {
+	if _, err := opClient.Queue(ctx); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("failed Queue err = %v, want HTTP 503", err)
 	}
-	if _, err := agentClient.Decisions(ctx, "", 10); err == nil || !strings.Contains(err.Error(), "503") {
+	if _, err := opClient.Decisions(ctx, "", 10); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("failed Decisions err = %v, want HTTP 503", err)
 	}
-	if _, err := agentClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "503") {
+	if _, err := opClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("failed Delivery err = %v, want HTTP 503", err)
 	}
 }

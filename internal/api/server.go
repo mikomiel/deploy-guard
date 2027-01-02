@@ -223,16 +223,19 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "state unavailable: "+err.Error())
 		return
 	}
-	activeIDs := st.ActiveRequestIDs
-	if activeIDs == nil {
-		activeIDs = []string{}
-	}
-	res := st.Reservations
-	if res == nil {
-		res = []store.Reservation{}
+	caller := callerFrom(r.Context())
+	activeIDs := []string{}
+	res := []store.Reservation{}
+	if caller.Role == config.ClientRoleOperator {
+		if st.ActiveRequestIDs != nil {
+			activeIDs = st.ActiveRequestIDs
+		}
+		if st.Reservations != nil {
+			res = st.Reservations
+		}
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		Caller:           callerFrom(r.Context()),
+		Caller:           caller,
 		Healthy:          st.Healthy,
 		NeedsReconcile:   st.NeedsReconcile,
 		QueueDepth:       st.QueueDepth,
@@ -254,16 +257,27 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "active requests unavailable: "+err.Error())
 		return
 	}
-	if queue == nil {
-		queue = []store.Request{}
+	caller := callerFrom(r.Context())
+	outQ := make([]store.Request, 0, len(queue))
+	outA := make([]store.Request, 0, len(active))
+	for _, req := range queue {
+		if caller.Role == config.ClientRoleOperator || req.CallerID == caller.Identity {
+			outQ = append(outQ, req)
+		}
 	}
-	if active == nil {
-		active = []store.Request{}
+	for _, req := range active {
+		if caller.Role == config.ClientRoleOperator || req.CallerID == caller.Identity {
+			outA = append(outA, req)
+		}
 	}
-	writeJSON(w, http.StatusOK, QueueResponse{Queue: queue, Active: active})
+	writeJSON(w, http.StatusOK, QueueResponse{Queue: outQ, Active: outA})
 }
 
 func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
+	if callerFrom(r.Context()).Role != config.ClientRoleOperator {
+		writeJSONError(w, http.StatusForbidden, "decisions endpoint requires operator role")
+		return
+	}
 	q := r.URL.Query()
 	target := strings.TrimSpace(q.Get("target"))
 	limit := defaultDecisionLimit
@@ -290,6 +304,10 @@ func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request) {
 	doc, err := s.reader.DeliveryStatus(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "delivery status unavailable: "+err.Error())
+		return
+	}
+	if err := delivery.ValidateDocument(doc, time.Now().UTC()); err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "delivery status invalid: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, doc)

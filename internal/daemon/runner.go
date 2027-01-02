@@ -317,25 +317,39 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 			return delivery.Document{}, err
 		}
 		autoMode := delivery.AutomationManual
+		timerOn := false
 		if t.Trigger != nil && t.EffectiveMode() == config.TargetModeExecute {
 			autoMode = delivery.AutomationAutomatic
+			timerOn = true
 		}
 		releases := make(map[string]delivery.ReleaseStatus)
-		if lastRef != "" {
+		if lastRef != "" && isGitSHA(lastRef) {
 			ref := lastRef
 			releases["default"] = delivery.ReleaseStatus{Ref: &ref}
 		}
+		activeRef := activeByTarget[t.Name]
+		if !isGitSHA(activeRef) {
+			activeRef = ""
+		}
 		targets[t.Name] = delivery.TargetStatus{
-			ReadState:  delivery.ReadStateOK,
-			Releases:   releases,
-			ActiveRef:  activeByTarget[t.Name],
-			Automation: delivery.AutomationState{Mode: autoMode},
+			ReadState: delivery.ReadStateOK,
+			Releases:  releases,
+			ActiveRef: activeRef,
+			Automation: delivery.AutomationState{
+				Mode:         autoMode,
+				TimerEnabled: &timerOn,
+				TimerActive:  &timerOn,
+			},
 		}
 	}
-	return delivery.Document{
+	doc := delivery.Document{
 		Schema:      delivery.SchemaVersion,
 		GeneratedAt: r.coord.now().UTC().Format(time.RFC3339),
 		OK:          true,
 		Targets:     targets,
-	}, nil
+	}
+	if err := delivery.ValidateDocument(doc, r.coord.now().UTC()); err != nil {
+		return delivery.Document{}, err
+	}
+	return doc, nil
 }

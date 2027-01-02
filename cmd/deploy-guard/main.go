@@ -250,8 +250,11 @@ func querySubcommand(ctx context.Context, kind string, args []string, stdout, st
 			return 1
 		}
 		if !*asJSON {
-			fmt.Fprintf(stdout, "healthy=%t needs_reconcile=%t queue=%d running=%d uncertain=%d caller=%s(%s)\n",
-				st.Healthy, st.NeedsReconcile, st.QueueDepth, st.RunningCount, st.UncertainCount, st.Caller.Identity, st.Caller.Role)
+			if _, err := fmt.Fprintf(stdout, "healthy=%t needs_reconcile=%t queue=%d running=%d uncertain=%d caller=%s(%s)\n",
+				st.Healthy, st.NeedsReconcile, st.QueueDepth, st.RunningCount, st.UncertainCount, st.Caller.Identity, st.Caller.Role); err != nil {
+				fmt.Fprintf(stderr, "%s status: write output: %v\n", binaryName, err)
+				return 1
+			}
 			return 0
 		}
 		payload = st
@@ -262,9 +265,15 @@ func querySubcommand(ctx context.Context, kind string, args []string, stdout, st
 			return 1
 		}
 		if !*asJSON {
-			fmt.Fprintf(stdout, "queued=%d active=%d\n", len(q.Queue), len(q.Active))
+			if _, err := fmt.Fprintf(stdout, "queued=%d active=%d\n", len(q.Queue), len(q.Active)); err != nil {
+				fmt.Fprintf(stderr, "%s queue: write output: %v\n", binaryName, err)
+				return 1
+			}
 			for _, req := range q.Active {
-				fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", req.ID, req.TargetKey, req.State, req.DeployRef)
+				if _, err := fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", req.ID, req.TargetKey, req.State, req.DeployRef); err != nil {
+					fmt.Fprintf(stderr, "%s queue: write output: %v\n", binaryName, err)
+					return 1
+				}
 			}
 			return 0
 		}
@@ -276,9 +285,15 @@ func querySubcommand(ctx context.Context, kind string, args []string, stdout, st
 			return 1
 		}
 		if !*asJSON {
-			fmt.Fprintf(stdout, "schema=%s ok=%t targets=%d\n", doc.Schema, doc.OK, len(doc.Targets))
+			if _, err := fmt.Fprintf(stdout, "schema=%s ok=%t targets=%d\n", doc.Schema, doc.OK, len(doc.Targets)); err != nil {
+				fmt.Fprintf(stderr, "%s delivery: write output: %v\n", binaryName, err)
+				return 1
+			}
 			for name, t := range doc.Targets {
-				fmt.Fprintf(stdout, "%s\t%s\tmode=%s\tactive=%s\n", name, t.ReadState, t.Automation.Mode, t.ActiveRef)
+				if _, err := fmt.Fprintf(stdout, "%s\t%s\tmode=%s\tactive=%s\n", name, t.ReadState, t.Automation.Mode, t.ActiveRef); err != nil {
+					fmt.Fprintf(stderr, "%s delivery: write output: %v\n", binaryName, err)
+					return 1
+				}
 			}
 			return 0
 		}
