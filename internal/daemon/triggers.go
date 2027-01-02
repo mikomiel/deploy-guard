@@ -450,18 +450,28 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 		tr.record(rec)
 		return rec, err
 	}
-	digest, err := planContentDigest(resp.Pins, resp.Stages, planResources)
+	orderedStages, err := driver.OrderStages(resp.Stages)
+	if err != nil {
+		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan stages invalid: " + err.Error()}
+		tr.record(rec)
+		return rec, err
+	}
+	digest, err := planContentDigest(resp.Pins, orderedStages, planResources)
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan digest failed: " + err.Error()}
 		tr.record(rec)
 		return rec, err
 	}
 	if tr.planStore != nil {
+		normPins := resp.Pins
+		if normPins == nil {
+			normPins = map[string]string{}
+		}
 		if err := tr.planStore.SavePlan(ctx, store.SavedPlan{
 			TargetKey:  target.Name,
 			Ref:        digest,
-			Pins:       resp.Pins,
-			Stages:     resp.Stages,
+			Pins:       normPins,
+			Stages:     orderedStages,
 			Resources:  planResources,
 			RecordedAt: now,
 		}); err != nil {
@@ -688,17 +698,38 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 	return newest, oldest, false, nil
 }
 
-// planContentDigest hashes pins, stages, and the full canonical resource union
-// (never time or request_id).
+// planContentDigest hashes the normalized canonical payload (matching SavePlan:
+// empty-map pins, topologically ordered stages with normalized empty slices,
+// and canonical resource union) so wire-equivalent forms deduplicate identically.
 func planContentDigest(pins map[string]string, stages []driver.StageSpec, resources []string) (string, error) {
+	normPins := pins
+	if normPins == nil {
+		normPins = map[string]string{}
+	}
+	ordered, err := driver.OrderStages(stages)
+	if err != nil {
+		return "", err
+	}
+	for i := range ordered {
+		if len(ordered[i].DependsOn) == 0 {
+			ordered[i].DependsOn = nil
+		}
+		if len(ordered[i].Resources) == 0 {
+			ordered[i].Resources = nil
+		}
+	}
+	canonRes, err := contract.CanonicalResources(resources...)
+	if err != nil {
+		return "", err
+	}
 	payload := struct {
-		Pins      map[string]string  `json:"pins,omitzero"`
+		Pins      map[string]string  `json:"pins"`
 		Stages    []driver.StageSpec `json:"stages"`
 		Resources []string           `json:"resources"`
 	}{
-		Pins:      pins,
-		Stages:    stages,
-		Resources: resources,
+		Pins:      normPins,
+		Stages:    ordered,
+		Resources: canonRes,
 	}
 	raw, err := jsonv2.Marshal(payload, jsonv2.Deterministic(true))
 	if err != nil {

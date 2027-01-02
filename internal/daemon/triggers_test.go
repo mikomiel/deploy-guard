@@ -861,4 +861,35 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if recNM, err := trNM.PollOnce(ctx, nmTarget); err != nil || recNM.Decision != daemon.DecisionDefer {
 		t.Fatalf("non-monotonic settle = (%+v, %v), want defer", recNM, err)
 	}
+
+	// 6. Wire-equivalent periodic plan payloads (nil vs empty pins/resources/depends_on) produce identical digest.
+	eqTarget := config.TargetConfig{
+		Name: "svc-eq", DriverCommand: "/usr/libexec/deploy-guard/drivers/eq",
+		Resources: []string{"host:e.example.test"},
+		Trigger:   &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"},
+	}
+	eqDrv := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: "plan-svc-eq",
+		Outcome: contract.OutcomeOK,
+		Pins:    nil,
+		Stages:  []driver.StageSpec{{ID: "apply"}},
+	}}
+	trEq, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{eqTarget}, Enqueuer: db2, StateStore: db2, PlanStore: db2,
+		PlanDriverFor: func(string) (driver.Driver, error) { return eqDrv, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq1, err := trEq.PollOnce(ctx, eqTarget)
+	if err != nil || eq1.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("first eq plan = (%+v, %v), want enqueue", eq1, err)
+	}
+	eqDrv.resp.Pins = map[string]string{}
+	eqDrv.resp.Stages = []driver.StageSpec{{ID: "apply", DependsOn: []string{}, Resources: []string{}}}
+	eq2, err := trEq.PollOnce(ctx, eqTarget)
+	if err != nil || eq2.Decision != daemon.DecisionSkip || eq2.Ref != eq1.Ref {
+		t.Fatalf("wire-equivalent eq plan = (%+v, %v), want skip with ref %s", eq2, err, eq1.Ref)
+	}
 }
