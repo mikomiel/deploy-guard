@@ -59,9 +59,11 @@ func (r *stubReader) ReadQueueForCaller(_ context.Context, callerID string) (api
 		return api.QueueResponse{}, r.err
 	}
 	if callerID == "agent-caller" {
+		ts := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 		joined := []store.Request{{
 			ID: "req-joined", CallerID: "original-caller", IdempotencyKey: "secret-idem-key",
-			TargetKey: "svc-a", Reason: "driver stderr secret detail",
+			TargetKey: "svc-a", DeployRef: "abcdef1234567890", Reason: "driver stderr secret detail",
+			CreatedAt: ts, UpdatedAt: ts.Add(time.Minute),
 		}}
 		return api.QueueResponse{Queue: joined, Active: joined}, nil
 	}
@@ -292,8 +294,12 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 			t.Fatalf("agent /v1/queue leaked %q in body: %s", forbidden, bodyStr)
 		}
 	}
-	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" || len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
-		t.Fatalf("agent Queue = (%+v, %v), want joined request via request_callers", q, err)
+	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" ||
+		q.Queue[0].TargetKey != "svc-a" || q.Queue[0].DeployRef != "abcdef1234567890" ||
+		q.Queue[0].CreatedAt.IsZero() || q.Queue[0].UpdatedAt.IsZero() ||
+		q.Queue[0].CallerID != "" || q.Queue[0].IdempotencyKey != "" || q.Queue[0].Reason != "" ||
+		len(q.Active) != 1 || q.Active[0].TargetKey != "svc-a" || q.Active[0].DeployRef != "abcdef1234567890" {
+		t.Fatalf("agent Queue = (%+v, %v), want projected joined request with target/ref/timestamps preserved", q, err)
 	}
 	if _, err := agentClient.Decisions(ctx, "svc-a", 10); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("agent Decisions err = %v, want HTTP 403", err)

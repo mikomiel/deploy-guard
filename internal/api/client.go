@@ -13,6 +13,7 @@ import (
 
 	"github.com/mikomiel/deploy-guard/internal/delivery"
 	"github.com/mikomiel/deploy-guard/internal/secrets"
+	"github.com/mikomiel/deploy-guard/internal/store"
 )
 
 // ClientConfig configures the read-only mTLS CLI client.
@@ -91,16 +92,72 @@ func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	return out, nil
 }
 
-// Queue calls GET /v1/queue and verifies both slices are present.
-func (c *Client) Queue(ctx context.Context) (QueueResponse, error) {
-	var out QueueResponse
-	if err := c.getJSON(ctx, PathQueue, &out); err != nil {
-		return out, err
+func decodeQueueEntry(raw json.RawMessage) (store.Request, error) {
+	var probe struct {
+		TargetKey *string `json:"target_key"`
 	}
-	if out.Queue == nil || out.Active == nil {
-		return out, fmt.Errorf("%s returned incomplete queue payload", PathQueue)
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return store.Request{}, err
+	}
+	if probe.TargetKey != nil {
+		var view AgentRequestView
+		if err := json.Unmarshal(raw, &view); err != nil {
+			return store.Request{}, err
+		}
+		return store.Request{
+			ID:        view.ID,
+			Operation: view.Operation,
+			TargetKey: view.TargetKey,
+			DeployRef: view.DeployRef,
+			Class:     view.Class,
+			Resources: view.Resources,
+			State:     view.State,
+			Outcome:   view.Outcome,
+			CreatedAt: view.CreatedAt,
+			UpdatedAt: view.UpdatedAt,
+		}, nil
+	}
+	var req store.Request
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return store.Request{}, err
+	}
+	return req, nil
+}
+
+func decodeQueueSlice(raws []json.RawMessage) ([]store.Request, error) {
+	out := make([]store.Request, 0, len(raws))
+	for _, raw := range raws {
+		req, err := decodeQueueEntry(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, req)
 	}
 	return out, nil
+}
+
+// Queue calls GET /v1/queue, decodes either operator store.Request rows or
+// projected snake_case AgentRequestView rows, and verifies both slices exist.
+func (c *Client) Queue(ctx context.Context) (QueueResponse, error) {
+	var wire struct {
+		Queue  []json.RawMessage `json:"queue"`
+		Active []json.RawMessage `json:"active"`
+	}
+	if err := c.getJSON(ctx, PathQueue, &wire); err != nil {
+		return QueueResponse{}, err
+	}
+	if wire.Queue == nil || wire.Active == nil {
+		return QueueResponse{}, fmt.Errorf("%s returned incomplete queue payload", PathQueue)
+	}
+	q, err := decodeQueueSlice(wire.Queue)
+	if err != nil {
+		return QueueResponse{}, fmt.Errorf("%s invalid queue entry: %w", PathQueue, err)
+	}
+	active, err := decodeQueueSlice(wire.Active)
+	if err != nil {
+		return QueueResponse{}, fmt.Errorf("%s invalid active entry: %w", PathQueue, err)
+	}
+	return QueueResponse{Queue: q, Active: active}, nil
 }
 
 // Decisions calls GET /v1/decisions and verifies the decisions slice is present.
