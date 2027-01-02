@@ -211,7 +211,7 @@ interval = "200ms"
 			<-done
 			t.Fatal("expected shadow enqueue decision via mTLS /v1/decisions")
 		}
-		if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.QueueDepth != 0 {
+		if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.QueueDepth == nil || *st.QueueDepth != 0 {
 			t.Fatalf("status = (%+v, %v), want healthy empty queue", st, err)
 		}
 		if doc, err := opClient.Delivery(ctx); err != nil || doc.OK || doc.Targets["svc-shadow-e2e"].Automation.Mode != delivery.AutomationUnknown {

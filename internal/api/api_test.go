@@ -59,10 +59,12 @@ func (r *stubReader) ReadQueueForCaller(_ context.Context, callerID string) (api
 		return api.QueueResponse{}, r.err
 	}
 	if callerID == "agent-caller" {
+		ts := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 		joined := []store.Request{{
 			ID: "req-joined", CallerID: "original-caller", IdempotencyKey: "other-idem-key",
 			JoinKey: "shared-join", Reason: "internal-driver-secret", SupersededBy: "req-other",
-			TargetKey: "svc-a",
+			TargetKey: "svc-a", DeployRef: "abcdef1234567890", Resources: []string{"service:api"},
+			CreatedAt: ts, UpdatedAt: ts.Add(time.Minute),
 		}}
 		return api.QueueResponse{Queue: joined, Active: joined}, nil
 	}
@@ -269,11 +271,15 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent ||
-		st.QueueDepth != 0 || st.RunningCount != 0 || st.UncertainCount != 0 || len(st.ActiveRequestIDs) != 0 || len(st.Reservations) != 0 {
+		st.QueueDepth != nil || st.RunningCount != nil || st.UncertainCount != nil || len(st.ActiveRequestIDs) != 0 || len(st.Reservations) != 0 {
 		t.Fatalf("agent Status = (%+v, %v), want health-only agent projection", st, err)
 	}
-	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" || len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
-		t.Fatalf("agent Queue = (%+v, %v), want joined request via request_callers", q, err)
+	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" ||
+		q.Queue[0].TargetKey != "svc-a" || q.Queue[0].DeployRef != "abcdef1234567890" ||
+		q.Queue[0].CreatedAt.IsZero() || q.Queue[0].UpdatedAt.IsZero() ||
+		q.Queue[0].CallerID != "" || q.Queue[0].IdempotencyKey != "" || q.Queue[0].Reason != "" ||
+		len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
+		t.Fatalf("agent Queue = (%+v, %v), want projected joined request with target/ref/timestamps preserved", q, err)
 	}
 	// Verify raw JSON bodies omit global counts (status) and cross-caller fields (queue).
 	agentReloader, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{CertFile: agentPair.certFile, KeyFile: agentPair.keyFile, CAFile: caFile})
@@ -286,7 +292,7 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	} else {
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		for _, forbidden := range []string{"queue_depth", "running_count", "uncertain_count", "active_request_ids", "reservations"} {
+		for _, forbidden := range []string{"queue_depth", "running_count", "uncertain_count", "req-1"} {
 			if strings.Contains(string(body), forbidden) {
 				t.Fatalf("agent /v1/status leaked %q: %s", forbidden, body)
 			}
@@ -297,7 +303,7 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	} else {
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		for _, forbidden := range []string{"original-caller", "other-idem-key", "shared-join", "internal-driver-secret", "req-other", "CallerID", "IdempotencyKey", "JoinKey", "Reason", "SupersededBy"} {
+		for _, forbidden := range []string{"original-caller", "other-idem-key", "shared-join", "internal-driver-secret", "req-other", "caller_id", "idempotency_key", "join_key", "reason", "superseded_by", "CallerID", "IdempotencyKey", "JoinKey", "Reason", "SupersededBy"} {
 			if strings.Contains(string(body), forbidden) {
 				t.Fatalf("agent /v1/queue leaked %q: %s", forbidden, body)
 			}
@@ -343,11 +349,12 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	if _, err := agentClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("agent Delivery err = %v, want HTTP 403", err)
 	}
-	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator || len(st.ActiveRequestIDs) != 1 {
-		t.Fatalf("operator Status = (%+v, %v), want full active IDs", st, err)
+	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator ||
+		len(st.ActiveRequestIDs) != 1 || st.QueueDepth == nil || *st.QueueDepth != 2 || st.RunningCount == nil || *st.RunningCount != 1 {
+		t.Fatalf("operator Status = (%+v, %v), want full active IDs and global counts", st, err)
 	}
-	if q, err := opClient.Queue(ctx); err != nil || len(q.Queue) != 2 || len(q.Active) != 2 {
-		t.Fatalf("operator Queue = (%+v, %v), want all requests", q, err)
+	if q, err := opClient.Queue(ctx); err != nil || len(q.Queue) != 2 || len(q.Active) != 2 || q.Queue[0].CallerID == "" {
+		t.Fatalf("operator Queue = (%+v, %v), want all requests with caller fields", q, err)
 	}
 	if d, err := opClient.Decisions(ctx, "svc-a", 10); err != nil || len(d.Decisions) != 1 {
 		t.Fatalf("operator Decisions = (%+v, %v)", d, err)

@@ -12,7 +12,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,70 +41,37 @@ type Caller struct {
 }
 
 // StatusResponse wraps daemon status with the authenticated caller identity.
+// Global queue counts are omitted for agent callers per WHY-010.
 type StatusResponse struct {
 	Caller           Caller              `json:"caller"`
 	Healthy          bool                `json:"healthy"`
 	NeedsReconcile   bool                `json:"needs_reconcile"`
-	QueueDepth       int                 `json:"queue_depth"`
-	RunningCount     int                 `json:"running_count"`
-	UncertainCount   int                 `json:"uncertain_count"`
+	QueueDepth       *int                `json:"queue_depth,omitzero"`
+	RunningCount     *int                `json:"running_count,omitzero"`
+	UncertainCount   *int                `json:"uncertain_count,omitzero"`
 	ActiveRequestIDs []string            `json:"active_request_ids"`
 	Reservations     []store.Reservation `json:"reservations"`
 }
 
-// AgentStatusResponse is the agent-role status projection (WHY-010), omitting
-// global queue counts, active request IDs, and resource reservations.
-type AgentStatusResponse struct {
-	Caller         Caller `json:"caller"`
-	Healthy        bool   `json:"healthy"`
-	NeedsReconcile bool   `json:"needs_reconcile"`
+// AgentRequestView exposes only non-sensitive fields of a caller's own
+// request, omitting other callers' CallerID, IdempotencyKey, and raw Reason.
+type AgentRequestView struct {
+	ID        string                `json:"id"`
+	Operation string                `json:"operation"`
+	TargetKey string                `json:"target_key"`
+	DeployRef string                `json:"deploy_ref,omitzero"`
+	Class     contract.RequestClass `json:"class"`
+	Resources []string              `json:"resources"`
+	State     contract.RequestState `json:"state"`
+	Outcome   contract.Outcome      `json:"outcome,omitzero"`
+	CreatedAt time.Time             `json:"created_at"`
+	UpdatedAt time.Time             `json:"updated_at"`
 }
 
-// AgentRequest is the agent-role projection of a queued or active request
-// (WHY-010). It is built field-by-field and omits other callers' identities,
-// idempotency keys, join keys, superseding IDs, and raw failure reasons.
-type AgentRequest struct {
-	ID              string
-	Class           contract.RequestClass
-	Operation       string
-	TargetKey       string
-	CallerDeployRef string
-	DeployRef       string
-	Resources       []string
-	State           contract.RequestState
-	Outcome         contract.Outcome
-	NotBefore       time.Time
-	UnresolvedPlans []string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
-}
-
-// AgentQueueResponse returns agent-scoped queued and active request projections.
+// AgentQueueResponse returns an agent's own projected queued and active entries.
 type AgentQueueResponse struct {
-	Queue  []AgentRequest `json:"queue"`
-	Active []AgentRequest `json:"active"`
-}
-
-func projectAgentRequests(in []store.Request) []AgentRequest {
-	out := make([]AgentRequest, 0, len(in))
-	for _, r := range in {
-		out = append(out, AgentRequest{
-			ID:              r.ID,
-			Class:           r.Class,
-			Operation:       r.Operation,
-			TargetKey:       r.TargetKey,
-			CallerDeployRef: r.CallerDeployRef,
-			DeployRef:       r.DeployRef,
-			Resources:       slices.Clone(r.Resources),
-			State:           r.State,
-			Outcome:         r.Outcome,
-			NotBefore:       r.NotBefore,
-			UnresolvedPlans: slices.Clone(r.UnresolvedPlans),
-			CreatedAt:       r.CreatedAt,
-			UpdatedAt:       r.UpdatedAt,
-		})
-	}
-	return out
+	Queue  []AgentRequestView `json:"queue"`
+	Active []AgentRequestView `json:"active"`
 }
 
 // QueueResponse returns queued and active requests.
@@ -282,62 +248,82 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller := callerFrom(r.Context())
-	if caller.Role != config.ClientRoleOperator {
-		writeJSON(w, http.StatusOK, AgentStatusResponse{
-			Caller:         caller,
-			Healthy:        st.Healthy,
-			NeedsReconcile: st.NeedsReconcile,
-		})
-		return
-	}
 	activeIDs := []string{}
 	res := []store.Reservation{}
-	if st.ActiveRequestIDs != nil {
-		activeIDs = st.ActiveRequestIDs
-	}
-	if st.Reservations != nil {
-		res = st.Reservations
+	var qDepth, runCnt, uncCnt *int
+	if caller.Role == config.ClientRoleOperator {
+		qd, rc, uc := st.QueueDepth, st.RunningCount, st.UncertainCount
+		qDepth, runCnt, uncCnt = &qd, &rc, &uc
+		if st.ActiveRequestIDs != nil {
+			activeIDs = st.ActiveRequestIDs
+		}
+		if st.Reservations != nil {
+			res = st.Reservations
+		}
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
 		Caller:           caller,
 		Healthy:          st.Healthy,
 		NeedsReconcile:   st.NeedsReconcile,
-		QueueDepth:       st.QueueDepth,
-		RunningCount:     st.RunningCount,
-		UncertainCount:   st.UncertainCount,
+		QueueDepth:       qDepth,
+		RunningCount:     runCnt,
+		UncertainCount:   uncCnt,
 		ActiveRequestIDs: activeIDs,
 		Reservations:     res,
 	})
 }
 
+func toAgentViews(reqs []store.Request) []AgentRequestView {
+	out := make([]AgentRequestView, 0, len(reqs))
+	for _, r := range reqs {
+		res := r.Resources
+		if res == nil {
+			res = []string{}
+		}
+		out = append(out, AgentRequestView{
+			ID:        r.ID,
+			Operation: r.Operation,
+			TargetKey: r.TargetKey,
+			DeployRef: r.DeployRef,
+			Class:     r.Class,
+			Resources: res,
+			State:     r.State,
+			Outcome:   r.Outcome,
+			CreatedAt: r.CreatedAt,
+			UpdatedAt: r.UpdatedAt,
+		})
+	}
+	return out
+}
+
 func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 	caller := callerFrom(r.Context())
-	if caller.Role != config.ClientRoleOperator {
-		// Enforce WHY-010 ownership via non-canceled request_callers rows inside
-		// one consistent healthy-store snapshot, projected without cross-caller fields.
-		q, err := s.reader.ReadQueueForCaller(r.Context(), caller.Identity)
+	if caller.Role == config.ClientRoleOperator {
+		q, err := s.reader.ReadQueue(r.Context())
 		if err != nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable")
 			return
 		}
-		writeJSON(w, http.StatusOK, AgentQueueResponse{
-			Queue:  projectAgentRequests(q.Queue),
-			Active: projectAgentRequests(q.Active),
-		})
+		if q.Queue == nil {
+			q.Queue = []store.Request{}
+		}
+		if q.Active == nil {
+			q.Active = []store.Request{}
+		}
+		writeJSON(w, http.StatusOK, q)
 		return
 	}
-	q, err := s.reader.ReadQueue(r.Context())
+	// Enforce WHY-010 ownership via non-canceled request_callers rows inside
+	// one consistent healthy-store snapshot, projected without cross-caller fields.
+	q, err := s.reader.ReadQueueForCaller(r.Context(), caller.Identity)
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable")
 		return
 	}
-	if q.Queue == nil {
-		q.Queue = []store.Request{}
-	}
-	if q.Active == nil {
-		q.Active = []store.Request{}
-	}
-	writeJSON(w, http.StatusOK, q)
+	writeJSON(w, http.StatusOK, AgentQueueResponse{
+		Queue:  toAgentViews(q.Queue),
+		Active: toAgentViews(q.Active),
+	})
 }
 
 func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
