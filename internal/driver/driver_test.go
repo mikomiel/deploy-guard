@@ -224,6 +224,8 @@ func TestCodec(t *testing.T) {
 func TestValidateFor(t *testing.T) {
 	p := bResp(vP)
 	p.Stages, p.Resources = []S{{ID: "a"}, {ID: "b", DependsOn: []string{"a"}}}, []string{"a", "b"}
+	pEmpty := bResp(vP)
+	pEmpty.Stages = []S{}
 	rn := bResp(vR)
 	rn.State, rn.UnresolvedPlans = stPart, []string{"p2"}
 	rn.Steps = []StepResult{{StageID: "a", Verdict: contract.VerdictPass}}
@@ -231,9 +233,27 @@ func TestValidateFor(t *testing.T) {
 	ob.State, ob.Observed = stOK, &ObserveStatus{ChildrenExited: true, State: stOK}
 	st := bResp(vS)
 	st.State = stCan
-	for _, r := range []R{p, rn, ob, st} {
+	for _, r := range []R{p, pEmpty, rn, ob, st} {
 		if err := r.ValidateFor(bReq(r.Verb)); err != nil {
 			t.Errorf("valid %s: %v", r.Verb, err)
+		}
+	}
+	// JSON wire round-trip distinguishes explicit stages: [] from absent/null.
+	if b, err := MarshalResponse(pEmpty); err != nil {
+		t.Fatal(err)
+	} else if dec, err := DecodeResponse(b); err != nil || dec.Stages == nil || len(dec.Stages) != 0 {
+		t.Fatalf("empty stages round-trip = (%#v, %v), want non-nil empty slice", dec.Stages, err)
+	}
+	for _, raw := range []string{
+		`{"protocol":"deploy-guard-driver.v1","verb":"plan","request_id":"req-1","outcome":"ok"}`,
+		`{"protocol":"deploy-guard-driver.v1","verb":"plan","request_id":"req-1","outcome":"ok","stages":null}`,
+	} {
+		dec, err := DecodeResponse([]byte(raw))
+		if err != nil {
+			t.Fatalf("decode %s: %v", raw, err)
+		}
+		if err := dec.ValidateFor(bReq(vP)); !errors.Is(err, eR) {
+			t.Errorf("ValidateFor(%s) = %v, want ErrInvalidResponse", raw, err)
 		}
 	}
 	if err := bResp(vP).ValidateFor(Q{}); !errors.Is(err, eP) {
@@ -263,6 +283,7 @@ func TestValidateFor(t *testing.T) {
 		{"uncertain", vO, func(r *R) { r.Outcome, r.State = contract.OutcomeUncertain, stFail }, eC},
 		{"plan-obs", vP, func(r *R) { r.Observed = mkO(false, false, "") }, eC},
 		{"plan-state", vP, func(r *R) { r.State = stOK }, eC},
+		{"plan-nil-stages", vP, func(*R) {}, eR},
 		{"plan-order", vP, func(r *R) { r.Stages = []S{{ID: "b", DependsOn: []string{"a"}}, {ID: "a"}} }, eR},
 		{"plan-res-sort", vP, func(r *R) { r.Stages = []S{{ID: "a", Resources: []string{"b", "a"}}} }, eR},
 		{"plan-res-dup", vP, func(r *R) { r.Stages = []S{{ID: "a", Resources: []string{"a", "a"}}} }, eR},

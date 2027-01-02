@@ -185,3 +185,12 @@ Never rewrite an entry: supersede it with a new one.
 - **Rejected:** Retaining the unimplemented YAML example; permitting unknown keys; inline DSNs or tokens in configuration.
 - **Evidence:** [config.go](../../internal/config/config.go), [config_test.go](../../internal/config/config_test.go), [deploy-guard.example.toml](../../examples/deploy-guard.example.toml), issue #57.
 - **Revisit when:** A new configuration schema version requires breaking changes (`version` > 1).
+
+## WHY-021: Explicit empty stages array signals no work on plan
+
+- **Status:** active, 2027-01-02
+- **Decision:** Enforce in `deploy-guard-driver.v1` `VerbPlan` validation (`internal/driver/protocol.go`) that `outcome: "ok"` requires an explicit JSON `stages` array. `stages: []` means no work to enqueue (skip with a decision record; never mark anything delivered). An absent or `null` `stages` member on `outcome: "ok"` is rejected as an invalid response. Keep the protocol name at `deploy-guard-driver.v1` without bumping to `v2`.
+- **Why:** Treating omitted `stages` as "no work" lets a buggy driver silently skip deployments forever without failing. Keeping validation in `internal/driver/protocol.go` gives every caller one owner, and no `v2` bump is needed because tag `v0.1.0` had no `internal/driver` package (`cmd/deploy-guard` imported only `internal/buildinfo`) and documented `deploy-guard-driver.v1` as planned, so no released binary ever accepted absent or `null` `stages`.
+- **Rejected:** Treating absent or `null` `stages` as no work; bumping the unreleased protocol to `v2`; enforcing the rule only in trigger callers; adding a separate `no_work` field to `driver.Response`.
+- **Evidence:** [protocol.go](../../internal/driver/protocol.go), [driver_test.go](../../internal/driver/driver_test.go), [triggers.go](../../internal/daemon/triggers.go), issue #60.
+- **Revisit when:** A future protocol version introduces explicit structured plan dispositions.
