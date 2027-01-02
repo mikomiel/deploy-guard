@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/pelletier/go-toml/v2"
@@ -45,13 +46,41 @@ type StoreConfig struct {
 	PostgresDSNFile string `toml:"postgres_dsn_file"`
 }
 
+const (
+	TriggerKindForgePoll    = "forge_poll"
+	TriggerKindPeriodicPlan = "periodic_plan"
+	ForgeProviderGitHub     = "github"
+	ForgeProviderForgejo    = "forgejo"
+)
+
 // TargetConfig configures one managed deployment target.
 type TargetConfig struct {
-	Name          string   `toml:"name"`
-	DriverCommand string   `toml:"driver_command"`
-	DriverArgs    []string `toml:"driver_args"`
-	AllowedEnv    []string `toml:"allowed_env"`
-	Resources     []string `toml:"resources"`
+	Name          string         `toml:"name"`
+	DriverCommand string         `toml:"driver_command"`
+	DriverArgs    []string       `toml:"driver_args"`
+	AllowedEnv    []string       `toml:"allowed_env"`
+	Resources     []string       `toml:"resources"`
+	Trigger       *TriggerConfig `toml:"trigger"`
+}
+
+// TriggerConfig configures automatic admission polling for one target.
+type TriggerConfig struct {
+	Kind     string       `toml:"kind"`
+	Interval string       `toml:"interval"`
+	Forge    *ForgeConfig `toml:"forge"`
+}
+
+// ForgeConfig configures read-only forge polling for a forge_poll target.
+// Tokens are referenced only as file paths, never inline values.
+type ForgeConfig struct {
+	Provider        string `toml:"provider"`
+	BaseURL         string `toml:"base_url"`
+	Owner           string `toml:"owner"`
+	Repo            string `toml:"repo"`
+	Branch          string `toml:"branch"`
+	TokenFile       string `toml:"token_file"`
+	SettleSeconds   int    `toml:"settle_seconds"`
+	MaxDelaySeconds int    `toml:"max_delay_seconds"`
 }
 
 // Load reads, strictly decodes, and validates a TOML configuration file.
@@ -189,6 +218,59 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: targets[%d].resources: %w", i, err)
 		}
 		t.Resources = canon
+		if t.Trigger != nil {
+			if err := validateTrigger(i, t.Trigger); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateTrigger(i int, tr *TriggerConfig) error {
+	prefix := fmt.Sprintf("config: targets[%d].trigger", i)
+	if tr.Interval == "" {
+		return fmt.Errorf("%s.interval is required", prefix)
+	}
+	dur, err := time.ParseDuration(tr.Interval)
+	if err != nil || dur <= 0 {
+		return fmt.Errorf("%s.interval must be a positive duration", prefix)
+	}
+	switch tr.Kind {
+	case TriggerKindForgePoll:
+		if tr.Forge == nil {
+			return fmt.Errorf("%s.forge is required when kind is %q", prefix, TriggerKindForgePoll)
+		}
+		f := tr.Forge
+		switch f.Provider {
+		case ForgeProviderGitHub:
+		case ForgeProviderForgejo:
+			if strings.TrimSpace(f.BaseURL) == "" {
+				return fmt.Errorf("%s.forge.base_url is required for %q", prefix, ForgeProviderForgejo)
+			}
+		default:
+			return fmt.Errorf("%s.forge.provider must be %q or %q", prefix, ForgeProviderGitHub, ForgeProviderForgejo)
+		}
+		if !validName(f.Owner) || !validName(f.Repo) || !validName(f.Branch) {
+			return fmt.Errorf("%s.forge owner, repo, and branch must be non-empty without whitespace", prefix)
+		}
+		if f.TokenFile != "" {
+			if err := requireAbsPath(fmt.Sprintf("targets[%d].trigger.forge.token_file", i), f.TokenFile); err != nil {
+				return err
+			}
+		}
+		if f.SettleSeconds < 0 || f.MaxDelaySeconds < 0 {
+			return fmt.Errorf("%s.forge settle_seconds and max_delay_seconds must be >= 0", prefix)
+		}
+		if f.MaxDelaySeconds > 0 && f.MaxDelaySeconds < f.SettleSeconds {
+			return fmt.Errorf("%s.forge max_delay_seconds must be >= settle_seconds", prefix)
+		}
+	case TriggerKindPeriodicPlan:
+		if tr.Forge != nil {
+			return fmt.Errorf("%s.forge must be omitted when kind is %q", prefix, TriggerKindPeriodicPlan)
+		}
+	default:
+		return fmt.Errorf("%s.kind must be %q or %q", prefix, TriggerKindForgePoll, TriggerKindPeriodicPlan)
 	}
 	return nil
 }

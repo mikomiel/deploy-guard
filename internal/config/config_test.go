@@ -276,6 +276,49 @@ resources = ["host:a.example.test"]
 			want: "allowed_env[0] must be a valid variable name",
 		},
 		{
+			name: "forge_poll missing forge table",
+			raw: fmt.Sprintf(`
+version = 1
+state_dir = %s
+wal_path = %s
+[store]
+driver = "sqlite"
+sqlite_path = %s
+[[targets]]
+name = "svc-a"
+driver_command = %s
+resources = ["host:a.example.test"]
+[targets.trigger]
+kind = "forge_poll"
+interval = "30s"
+`, stateDir, walPath, sqlitePath, drvA),
+			want: "trigger.forge is required",
+		},
+		{
+			name: "periodic_plan forbids forge table",
+			raw: fmt.Sprintf(`
+version = 1
+state_dir = %s
+wal_path = %s
+[store]
+driver = "sqlite"
+sqlite_path = %s
+[[targets]]
+name = "svc-a"
+driver_command = %s
+resources = ["host:a.example.test"]
+[targets.trigger]
+kind = "periodic_plan"
+interval = "5m"
+[targets.trigger.forge]
+provider = "github"
+owner = "org"
+repo = "app"
+branch = "main"
+`, stateDir, walPath, sqlitePath, drvA),
+			want: "trigger.forge must be omitted",
+		},
+		{
 			name: "unknown nested key",
 			raw: fmt.Sprintf(`
 version = 1

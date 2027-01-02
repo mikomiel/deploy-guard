@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,6 +67,92 @@ resources = ["host:app-01.example.test"]
 	}
 	_ = exe
 	return cfgPath
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRunDaemonStartsConfiguredPeriodicPlanTrigger(t *testing.T) {
+	t.Setenv("DEPLOY_GUARD_SUP_HELPER", "1")
+	t.Setenv("DEPLOY_GUARD_SYNTH_HELPER", "1")
+	t.Setenv("SYNTH_MODE", "ok")
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "calls.jsonl")
+	t.Setenv("SYNTH_LOG_FILE", logFile)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "deploy-guard.toml")
+	stateDir := filepath.Join(dir, "state")
+	raw := fmt.Sprintf(`
+version = 1
+state_dir = %q
+wal_path = %q
+
+[store]
+driver = "sqlite"
+sqlite_path = %q
+
+[[targets]]
+name = "svc-trig"
+driver_command = %q
+driver_args = ["-test.run=^TestSyntheticDriverHelper$"]
+allowed_env = ["DEPLOY_GUARD_SYNTH_HELPER", "SYNTH_MODE", "SYNTH_LOG_FILE"]
+resources = ["host:app-01.example.test"]
+
+[targets.trigger]
+kind = "periodic_plan"
+interval = "50ms"
+`, stateDir, filepath.Join(stateDir, "wal", "events.jsonl"), filepath.Join(stateDir, "state.db"), exe)
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- daemon.RunDaemon(ctx, daemon.RunOptions{
+			ConfigPath:        cfgPath,
+			SupervisorCommand: exe,
+			SupervisorArgs:    []string{"-test.run=^TestDaemonSupervisorHelper$"},
+			SupervisorEnv:     []string{"DEPLOY_GUARD_SUP_HELPER=1"},
+			Backend:           scope.BackendProcessGroup,
+			PollInterval:      25 * time.Millisecond,
+			Logger:            logger,
+		})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logBuf.String(), `"decision":"enqueue"`) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("RunDaemon err = %v", err)
+	}
+	if !strings.Contains(logBuf.String(), `"decision":"enqueue"`) {
+		t.Fatalf("expected trigger enqueue log, got:\n%s", logBuf.String())
+	}
 }
 
 func TestRunDaemonInvalidConfigCreatesNoState(t *testing.T) {

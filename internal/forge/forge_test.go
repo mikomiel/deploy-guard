@@ -443,3 +443,114 @@ func TestTransportErrorScrubsProxyUserinfoAndUsesTokenFunc(t *testing.T) {
 		t.Fatalf("tokenFunc error not scrubbed cleanly: %v", err)
 	}
 }
+
+func TestCompareCommits(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/compare/"+shaA+"..."+shaB) {
+			http.NotFound(w, r)
+			return
+		}
+		wri(w, 200, body)
+	}))
+	defer srv.Close()
+
+	c, err := NewGitHubClient(Config{BaseURL: srv.URL, Owner: "org", Repo: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = fmt.Sprintf(`{"total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[{"sha":"%s"}]}]}`, shaB, shaA)
+	got, err := c.CompareCommits(context.Background(), shaA, shaB)
+	if err != nil || len(got) != 1 || got[0].SHA != shaB {
+		t.Fatalf("CompareCommits = (%+v, %v), want [%s]", got, err, shaB)
+	}
+	// Truncated total_commits must fail closed.
+	body = fmt.Sprintf(`{"total_commits":2,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB)
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("truncated CompareCommits err = %v, want ErrUnavailable", err)
+	}
+	// Missing commits array, missing total_commits, or missing requested head fails closed.
+	body = `{"total_commits":0}`
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("missing commits err = %v, want ErrBadSchema", err)
+	}
+	body = fmt.Sprintf(`{"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB)
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("missing total_commits err = %v, want ErrBadSchema", err)
+	}
+	body = fmt.Sprintf(`{"status":"ahead","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaC)
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("missing head err = %v, want ErrBadSchema", err)
+	}
+	// Contradictory status/count responses fail closed.
+	for _, bad := range []string{
+		fmt.Sprintf(`{"status":"identical","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB),
+		fmt.Sprintf(`{"status":"behind","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB),
+		`{"status":"ahead","total_commits":0,"commits":[]}`,
+		fmt.Sprintf(`{"status":"ahead","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":null}]}`, shaB),
+	} {
+		body = bad
+		if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+			t.Fatalf("bad compare %s err = %v, want ErrBadSchema", bad, err)
+		}
+	}
+	body = `{"status":"ahead"}`
+	if st, err := c.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "ahead" {
+		t.Fatalf("CompareStatus = (%q, %v), want ahead", st, err)
+	}
+	body = `{"status":"bogus"}`
+	if _, err := c.CompareStatus(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("bad CompareStatus err = %v, want ErrBadSchema", err)
+	}
+	// Status-less Forgejo response using merge_base_commit.
+	body = fmt.Sprintf(`{"total_commits":1,"merge_base_commit":{"sha":"%s"}}`, shaA)
+	if st, err := c.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "ahead" {
+		t.Fatalf("merge_base CompareStatus = (%q, %v), want ahead", st, err)
+	}
+	// Status-less Forgejo response without merge_base_commit uses symmetric total_commits.
+	var symFwd, symRev string
+	symSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/compare/"+shaA+"..."+shaB):
+			wri(w, 200, symFwd)
+		case strings.HasSuffix(r.URL.Path, "/compare/"+shaB+"..."+shaA):
+			wri(w, 200, symRev)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer symSrv.Close()
+	fc, err := NewForgejoClient(Config{BaseURL: symSrv.URL, Owner: "org", Repo: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symFwd, symRev = `{"total_commits":3}`, `{"total_commits":0}`
+	if st, err := fc.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "ahead" {
+		t.Fatalf("forgejo ahead = (%q, %v), want ahead", st, err)
+	}
+	symFwd, symRev = `{"total_commits":2}`, `{"total_commits":1}`
+	if st, err := fc.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "diverged" {
+		t.Fatalf("forgejo diverged = (%q, %v), want diverged", st, err)
+	}
+}
+
+func TestCommitsRequiresExplicitParents(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		wri(w, 200, body)
+	}))
+	defer srv.Close()
+	c, err := NewGitHubClient(Config{BaseURL: srv.URL, Owner: "org", Repo: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		fmt.Sprintf(`[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}}}]`, shaA),
+		fmt.Sprintf(`[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":null}]`, shaA),
+	} {
+		body = bad
+		if _, err := c.Commits(context.Background(), shaA, 1); !errors.Is(err, ErrBadSchema) {
+			t.Fatalf("Commits %s err = %v, want ErrBadSchema", bad, err)
+		}
+	}
+}

@@ -353,7 +353,7 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 					Date string `json:"date"`
 				} `json:"committer"`
 			} `json:"commit"`
-			Parents []struct {
+			Parents *[]struct {
 				SHA string `json:"sha"`
 			} `json:"parents"`
 		}
@@ -365,12 +365,12 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 		}
 		for _, it := range raw {
 			ts, err := time.Parse(time.RFC3339Nano, it.Commit.Committer.Date)
-			if !validSHA(it.SHA) || err != nil || seen[it.SHA] {
+			if !validSHA(it.SHA) || err != nil || seen[it.SHA] || it.Parents == nil {
 				return nil, ErrBadSchema
 			}
 			seen[it.SHA] = true
-			ps := make([]string, len(it.Parents))
-			for i, p := range it.Parents {
+			ps := make([]string, len(*it.Parents))
+			for i, p := range *it.Parents {
 				if !validSHA(p.SHA) {
 					return nil, ErrBadSchema
 				}
@@ -388,6 +388,144 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 			return out, nil
 		}
 	}
+}
+
+// CompareStatus returns the forge compare relationship ("ahead", "behind",
+// "identical", or "diverged") from base to head. It accepts GitHub's explicit
+// status field and also derives the relationship for status-less Forgejo/Gitea
+// responses via merge_base_commit or symmetric total_commits.
+func (c *httpClient) CompareStatus(ctx context.Context, base, head string) (string, error) {
+	if !validSHA(base) || !validSHA(head) {
+		return "", ErrInvalidRef
+	}
+	var raw struct {
+		Status          string `json:"status"`
+		TotalCommits    *int   `json:"total_commits"`
+		MergeBaseCommit *struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	if err := c.getJSON(ctx, c.repoBase+"/compare/"+base+"..."+head, &raw); err != nil {
+		return "", err
+	}
+	switch raw.Status {
+	case "ahead", "behind", "identical", "diverged":
+		return raw.Status, nil
+	case "":
+		if raw.MergeBaseCommit != nil {
+			mb := raw.MergeBaseCommit.SHA
+			if !validSHA(mb) {
+				return "", ErrBadSchema
+			}
+			switch {
+			case mb == base && mb == head:
+				return "identical", nil
+			case mb == base:
+				return "ahead", nil
+			case mb == head:
+				return "behind", nil
+			default:
+				return "diverged", nil
+			}
+		}
+		if raw.TotalCommits == nil || *raw.TotalCommits < 0 {
+			return "", ErrBadSchema
+		}
+		var rev struct {
+			TotalCommits *int `json:"total_commits"`
+		}
+		if err := c.getJSON(ctx, c.repoBase+"/compare/"+head+"..."+base, &rev); err != nil {
+			return "", err
+		}
+		if rev.TotalCommits == nil || *rev.TotalCommits < 0 {
+			return "", ErrBadSchema
+		}
+		fwd, bwd := *raw.TotalCommits, *rev.TotalCommits
+		switch {
+		case fwd == 0 && bwd == 0:
+			return "identical", nil
+		case fwd > 0 && bwd == 0:
+			return "ahead", nil
+		case fwd == 0 && bwd > 0:
+			return "behind", nil
+		default:
+			return "diverged", nil
+		}
+	default:
+		return "", ErrBadSchema
+	}
+}
+
+// CompareCommits returns the commits reachable from head that are not
+// reachable from base (Ancestors(head) \ Ancestors(base)) via the forge
+// compare endpoint. It fails closed if the response omits commits or truncates
+// total_commits.
+func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]CommitInfo, error) {
+	if !validSHA(base) || !validSHA(head) {
+		return nil, ErrInvalidRef
+	}
+	var raw struct {
+		Status       string `json:"status"`
+		TotalCommits *int   `json:"total_commits"`
+		Commits      []struct {
+			SHA    string `json:"sha"`
+			Commit struct {
+				Committer struct {
+					Date string `json:"date"`
+				} `json:"committer"`
+			} `json:"commit"`
+			Parents *[]struct {
+				SHA string `json:"sha"`
+			} `json:"parents"`
+		} `json:"commits"`
+	}
+	if err := c.getJSON(ctx, c.repoBase+"/compare/"+base+"..."+head, &raw); err != nil {
+		return nil, err
+	}
+	if raw.Commits == nil || raw.TotalCommits == nil || *raw.TotalCommits < 0 {
+		return nil, ErrBadSchema
+	}
+	if *raw.TotalCommits != len(raw.Commits) {
+		return nil, fmt.Errorf("%w: compare truncated (%d of %d commits)", ErrUnavailable, len(raw.Commits), *raw.TotalCommits)
+	}
+	switch raw.Status {
+	case "identical", "behind":
+		if *raw.TotalCommits != 0 || len(raw.Commits) != 0 {
+			return nil, ErrBadSchema
+		}
+		return []CommitInfo{}, nil
+	case "ahead", "diverged":
+		if *raw.TotalCommits == 0 || len(raw.Commits) == 0 {
+			return nil, ErrBadSchema
+		}
+	case "":
+		if len(raw.Commits) == 0 {
+			return []CommitInfo{}, nil
+		}
+	default:
+		return nil, ErrBadSchema
+	}
+	seen := make(map[string]bool, len(raw.Commits))
+	out := make([]CommitInfo, 0, len(raw.Commits))
+	for _, it := range raw.Commits {
+		ts, err := time.Parse(time.RFC3339Nano, it.Commit.Committer.Date)
+		if !validSHA(it.SHA) || err != nil || seen[it.SHA] || it.Parents == nil {
+			return nil, ErrBadSchema
+		}
+		seen[it.SHA] = true
+		ps := make([]string, len(*it.Parents))
+		for i, p := range *it.Parents {
+			if !validSHA(p.SHA) {
+				return nil, ErrBadSchema
+			}
+			ps[i] = p.SHA
+		}
+		out = append(out, CommitInfo{it.SHA, ts.UTC(), ps})
+	}
+	if !seen[head] {
+		return nil, ErrBadSchema
+	}
+	return out, nil
 }
 
 func (c *httpClient) paginate(chkState bool, step func(page int) (int, string, int, error)) error {
