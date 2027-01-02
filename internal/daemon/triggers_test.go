@@ -97,7 +97,7 @@ func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 		head:    forge.BranchHead{Branch: "main", SHA: sha, RequiredChecks: []string{"build"}},
 		summary: forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass, Checks: []forge.CheckContext{{Name: "lint", Verdict: contract.VerdictPass}}},
 		commits: []forge.CommitInfo{
-			{SHA: sha, CommittedAt: now.Add(-10 * time.Second)},
+			{SHA: sha, CommittedAt: now.Add(-10 * time.Second), ParentSHAs: []string{oldSHA}},
 			{SHA: oldSHA, CommittedAt: now.Add(-700 * time.Second)},
 		},
 	}
@@ -432,11 +432,14 @@ func (f *pagingFakeForge) BranchHead(context.Context, string) (forge.BranchHead,
 func (f *pagingFakeForge) CheckVerdict(context.Context, string) (forge.CheckSummary, error) {
 	return f.summary, nil
 }
-func (f *pagingFakeForge) Commits(_ context.Context, _ string, limit int) ([]forge.CommitInfo, error) {
+func (f *pagingFakeForge) Commits(_ context.Context, start string, limit int) ([]forge.CommitInfo, error) {
 	out := make([]forge.CommitInfo, 0, limit)
-	for range limit {
+	for i := range limit {
 		f.seq++
 		sha := fmt.Sprintf("%040x", f.seq)
+		if i == 0 && f.seq == 1 && start != "" {
+			sha = start
+		}
 		parent := fmt.Sprintf("%040x", f.seq+1)
 		out = append(out, forge.CommitInfo{
 			SHA:         sha,
@@ -1006,5 +1009,57 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	eqDrv.resp.Pins = map[string]string{"plan_digest": "driver-collision", "src": "abc"}
 	if colRec, colErr := trEq.PollOnce(ctx, eqTarget); colErr == nil || colRec.Decision != daemon.DecisionDefer {
 		t.Fatalf("reserved plan_digest pin = (%+v, %v), want defer+err", colRec, colErr)
+	}
+
+	// 10. Merge-boundary ordering [merge M, lastDeployed L, secondParent U (newer)] still inspects U.
+	const mergeM = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const deployedL = "cccccccccccccccccccccccccccccccccccccccc"
+	const secondU = "dddddddddddddddddddddddddddddddddddddddd"
+	mbDir := t.TempDir()
+	mbSt, _ := openTestStoreAndWAL(t, mbDir)
+	seedMB, err := mbSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed-mb", IdempotencyKey: "seed-mb", Operation: "deploy", TargetKey: "svc-mb",
+		DeployRef: deployedL, Class: contract.ClassDeploy, Resources: []string{"host:mb.example.test"}, Now: now.Add(-10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mbSt.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mbSt.MarkStarted(ctx, seedMB.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mbSt.Complete(ctx, store.CompleteInput{
+		RequestID: seedMB.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(-9 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mbTarget := config.TargetConfig{
+		Name: "svc-mb", DriverCommand: "/usr/libexec/deploy-guard/drivers/mb", Resources: []string{"host:mb.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 100},
+		},
+	}
+	mbFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: mergeM},
+		summary: forge.CheckSummary{Ref: mergeM, Verdict: contract.VerdictPass},
+		commits: []forge.CommitInfo{
+			{SHA: mergeM, CommittedAt: now.Add(-101 * time.Second), ParentSHAs: []string{deployedL, secondU}},
+			{SHA: deployedL, CommittedAt: now.Add(-500 * time.Second)},
+			{SHA: secondU, CommittedAt: now.Add(-1 * time.Second)},
+		},
+	}
+	trMB, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{mbTarget}, Enqueuer: mbSt, StateStore: mbSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return mbFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mbRec, mbErr := trMB.PollOnce(ctx, mbTarget); mbErr != nil || mbRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("merge-boundary second-parent newer = (%+v, %v), want defer", mbRec, mbErr)
 	}
 }

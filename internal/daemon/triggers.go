@@ -621,67 +621,82 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 }
 
 func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string) (newest, oldest time.Time, truncated bool, err error) {
-	cursor := headSHA
-	visited := map[string]bool{}
-	foundBoundary := false
-	for page := range maxSettlePages {
-		commits, cerr := fc.Commits(ctx, cursor, settleCommitPageLen)
+	bySHA := make(map[string]forge.CommitInfo)
+	pagesUsed := 0
+	fetch := func(start string) error {
+		if pagesUsed >= maxSettlePages {
+			return errSettleLimit
+		}
+		pagesUsed++
+		commits, cerr := fc.Commits(ctx, start, settleCommitPageLen)
 		if cerr != nil {
-			return time.Time{}, time.Time{}, false, fmt.Errorf("commits unavailable: %w", cerr)
+			return fmt.Errorf("commits unavailable: %w", cerr)
 		}
-		if len(commits) == 0 {
-			if page == 0 {
-				return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
-			}
-			break
-		}
-		progressed := false
 		for _, c := range commits {
-			if visited[c.SHA] {
+			if _, ok := bySHA[c.SHA]; !ok {
+				bySHA[c.SHA] = c
+			}
+		}
+		return nil
+	}
+
+	if err := fetch(headSHA); err != nil {
+		return time.Time{}, time.Time{}, false, err
+	}
+	if _, ok := bySHA[headSHA]; !ok {
+		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+	}
+
+	queue := []string{headSHA}
+	queued := map[string]bool{headSHA: true}
+	foundBoundary := lastDeployed == ""
+
+	for len(queue) > 0 {
+		sha := queue[0]
+		queue = queue[1:]
+		if lastDeployed != "" && sha == lastDeployed {
+			foundBoundary = true
+			continue
+		}
+		c, ok := bySHA[sha]
+		if !ok {
+			if ferr := fetch(sha); ferr != nil {
+				if errors.Is(ferr, errSettleLimit) && lastDeployed == "" && !newest.IsZero() {
+					return newest, oldest, true, nil
+				}
+				return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached): %w", headSHA, lastDeployed, ferr)
+			}
+			c, ok = bySHA[sha]
+			if !ok {
+				return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete: commit %s unavailable", sha)
+			}
+		}
+		if c.CommittedAt.IsZero() {
+			return time.Time{}, time.Time{}, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
+		}
+		ts := c.CommittedAt.UTC()
+		if newest.IsZero() {
+			newest = ts
+			oldest = ts
+		} else {
+			if ts.After(newest) {
+				newest = ts
+			}
+			if ts.Before(oldest) {
+				oldest = ts
+			}
+		}
+		for _, parent := range c.ParentSHAs {
+			if parent == "" || queued[parent] {
 				continue
 			}
-			visited[c.SHA] = true
-			progressed = true
-			if lastDeployed != "" && c.SHA == lastDeployed {
+			if lastDeployed != "" && parent == lastDeployed {
 				foundBoundary = true
-				break
+				continue
 			}
-			if c.CommittedAt.IsZero() {
-				return time.Time{}, time.Time{}, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
-			}
-			ts := c.CommittedAt.UTC()
-			if newest.IsZero() {
-				newest = ts
-				oldest = ts
-			} else {
-				if ts.After(newest) {
-					newest = ts
-				}
-				if ts.Before(oldest) {
-					oldest = ts
-				}
-			}
+			queued[parent] = true
+			queue = append(queue, parent)
 		}
-		if foundBoundary {
-			break
-		}
-		last := commits[len(commits)-1]
-		if len(commits) < settleCommitPageLen || len(last.ParentSHAs) == 0 {
-			if lastDeployed == "" {
-				foundBoundary = true
-			}
-			break
-		}
-		if !progressed || visited[last.ParentSHAs[0]] {
-			break
-		}
-		if page == maxSettlePages-1 {
-			if lastDeployed == "" {
-				return newest, oldest, true, nil
-			}
-			return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached within %d pages)", headSHA, lastDeployed, maxSettlePages)
-		}
-		cursor = last.ParentSHAs[0]
 	}
 	if newest.IsZero() {
 		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
@@ -691,3 +706,5 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 	}
 	return newest, oldest, false, nil
 }
+
+var errSettleLimit = errors.New("settle walk page limit reached")
