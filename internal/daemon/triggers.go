@@ -569,8 +569,22 @@ func (tr *TriggerRunner) runPlan(
 
 		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
 	}
-	if resp.Outcome != contract.OutcomeOK || resp.Stages == nil {
-		reason := fmt.Sprintf("plan outcome %q without explicit stages", resp.Outcome)
+	if resp.Outcome != contract.OutcomeOK {
+		kind := DecisionDefer
+		if resp.Outcome == contract.OutcomeRefused || resp.Outcome == contract.OutcomeInvalidRequest {
+			kind = DecisionRefuse
+		}
+		reason := fmt.Sprintf("plan outcome %q", resp.Outcome)
+		if resp.Summary != "" {
+			reason += ": " + resp.Summary
+		} else if resp.Code != "" {
+			reason += ": " + resp.Code
+		}
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: kind, Reason: reason}
+		return store.CanonicalPlanData{}, false, rec, errors.Join(fmt.Errorf("%s", reason), tr.recordFor(target, &rec))
+	}
+	if resp.Stages == nil {
+		reason := "plan outcome \"ok\" without explicit stages"
 		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionDefer, Reason: reason}
 		return store.CanonicalPlanData{}, false, rec, errors.Join(fmt.Errorf("%s", reason), tr.recordFor(target, &rec))
 	}
