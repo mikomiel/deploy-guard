@@ -77,10 +77,8 @@ type StatusView struct {
 // closed with 503 Service Unavailable rather than returning an empty payload.
 type StateReader interface {
 	ReadStatus(ctx context.Context) (StatusView, error)
-	ListQueue(ctx context.Context) ([]store.Request, error)
-	ListActive(ctx context.Context) ([]store.Request, error)
-	ListQueueForCaller(ctx context.Context, callerID string) ([]store.Request, error)
-	ListActiveForCaller(ctx context.Context, callerID string) ([]store.Request, error)
+	ReadQueue(ctx context.Context) (QueueResponse, error)
+	ReadQueueForCaller(ctx context.Context, callerID string) (QueueResponse, error)
 	ListDecisions(ctx context.Context, targetKey string, limit int) ([]store.DecisionRecord, error)
 	DeliveryStatus(ctx context.Context) (delivery.Document, error)
 }
@@ -207,8 +205,9 @@ func matchClientCert(leaf *x509.Certificate, allowed map[string]string) (Caller,
 		if !ok {
 			continue
 		}
-		if found && matched.Role != role {
-			// Ambiguous multi-identity cert spanning conflicting roles fails closed.
+		if found && matched.Identity != id {
+			// Ambiguous multi-identity cert matching multiple distinct allowlist entries
+			// (even with the same role) fails closed.
 			return Caller{}, false
 		}
 		if !found {
@@ -251,34 +250,27 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 	caller := callerFrom(r.Context())
 	var (
-		queue  []store.Request
-		active []store.Request
-		err    error
+		q   QueueResponse
+		err error
 	)
 	if caller.Role == config.ClientRoleOperator {
-		queue, err = s.reader.ListQueue(r.Context())
-		if err == nil {
-			active, err = s.reader.ListActive(r.Context())
-		}
+		q, err = s.reader.ReadQueue(r.Context())
 	} else {
-		// Enforce WHY-010 ownership via non-canceled request_callers rows so joined
-		// agents see their requests and canceled original callers lose access.
-		queue, err = s.reader.ListQueueForCaller(r.Context(), caller.Identity)
-		if err == nil {
-			active, err = s.reader.ListActiveForCaller(r.Context(), caller.Identity)
-		}
+		// Enforce WHY-010 ownership via non-canceled request_callers rows inside
+		// one consistent healthy-store snapshot.
+		q, err = s.reader.ReadQueueForCaller(r.Context(), caller.Identity)
 	}
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable: "+err.Error())
 		return
 	}
-	if queue == nil {
-		queue = []store.Request{}
+	if q.Queue == nil {
+		q.Queue = []store.Request{}
 	}
-	if active == nil {
-		active = []store.Request{}
+	if q.Active == nil {
+		q.Active = []store.Request{}
 	}
-	writeJSON(w, http.StatusOK, QueueResponse{Queue: queue, Active: active})
+	writeJSON(w, http.StatusOK, q)
 }
 
 func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {

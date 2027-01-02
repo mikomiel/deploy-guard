@@ -37,46 +37,31 @@ func (r *stubReader) ReadStatus(context.Context) (api.StatusView, error) {
 	return api.StatusView{Healthy: true, QueueDepth: 2, RunningCount: 1, ActiveRequestIDs: []string{"req-1"}}, nil
 }
 
-func (r *stubReader) ListQueue(context.Context) ([]store.Request, error) {
+func (r *stubReader) ReadQueue(context.Context) (api.QueueResponse, error) {
 	if r.err != nil {
-		return nil, r.err
+		return api.QueueResponse{}, r.err
 	}
-	return []store.Request{
-		{ID: "req-agent", CallerID: "agent-caller", TargetKey: "svc-a"},
-		{ID: "req-other", CallerID: "other-caller", TargetKey: "svc-b"},
+	return api.QueueResponse{
+		Queue: []store.Request{
+			{ID: "req-agent", CallerID: "agent-caller", TargetKey: "svc-a"},
+			{ID: "req-other", CallerID: "other-caller", TargetKey: "svc-b"},
+		},
+		Active: []store.Request{
+			{ID: "req-agent", CallerID: "agent-caller", TargetKey: "svc-a"},
+			{ID: "req-other", CallerID: "other-caller", TargetKey: "svc-b"},
+		},
 	}, nil
 }
 
-func (r *stubReader) ListActive(context.Context) ([]store.Request, error) {
+func (r *stubReader) ReadQueueForCaller(_ context.Context, callerID string) (api.QueueResponse, error) {
 	if r.err != nil {
-		return nil, r.err
-	}
-	return []store.Request{
-		{ID: "req-agent", CallerID: "agent-caller", TargetKey: "svc-a"},
-		{ID: "req-other", CallerID: "other-caller", TargetKey: "svc-b"},
-	}, nil
-}
-
-func (r *stubReader) ListQueueForCaller(_ context.Context, callerID string) ([]store.Request, error) {
-	if r.err != nil {
-		return nil, r.err
-	}
-	// Simulate request_callers join + partial cancel: original caller canceled,
-	// joined "agent-caller" remains active.
-	if callerID == "agent-caller" {
-		return []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}, nil
-	}
-	return []store.Request{}, nil
-}
-
-func (r *stubReader) ListActiveForCaller(_ context.Context, callerID string) ([]store.Request, error) {
-	if r.err != nil {
-		return nil, r.err
+		return api.QueueResponse{}, r.err
 	}
 	if callerID == "agent-caller" {
-		return []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}, nil
+		joined := []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}
+		return api.QueueResponse{Queue: joined, Active: joined}, nil
 	}
-	return []store.Request{}, nil
+	return api.QueueResponse{}, nil
 }
 
 func (r *stubReader) ListDecisions(context.Context, string, int) ([]store.DecisionRecord, error) {
@@ -134,7 +119,7 @@ func makeCA(t *testing.T, dir, name string) (*x509.Certificate, *ecdsa.PrivateKe
 	return cert, key, caFile
 }
 
-func issueCert(t *testing.T, dir, fileStem, cn string, ca *x509.Certificate, caKey *ecdsa.PrivateKey, isServer bool) certPair {
+func issueCert(t *testing.T, dir, fileStem, cn string, dnsNames []string, ca *x509.Certificate, caKey *ecdsa.PrivateKey, isServer bool) certPair {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -144,6 +129,7 @@ func issueCert(t *testing.T, dir, fileStem, cn string, ca *x509.Certificate, caK
 		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: cn},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature,
+		DNSNames: dnsNames,
 	}
 	if isServer {
 		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
@@ -181,11 +167,12 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	dir := t.TempDir()
 	ca, caKey, caFile := makeCA(t, dir, "ca")
 	otherCA, otherCAKey, _ := makeCA(t, dir, "other-ca")
-	srvPair := issueCert(t, dir, "daemon", "daemon", ca, caKey, true)
-	agentPair := issueCert(t, dir, "agent-caller", "agent-caller", ca, caKey, false)
-	opPair := issueCert(t, dir, "op-caller", "op-caller", ca, caKey, false)
-	unknownPair := issueCert(t, dir, "unlisted-caller", "unlisted-caller", ca, caKey, false)
-	untrustedPair := issueCert(t, dir, "untrusted-caller", "agent-caller", otherCA, otherCAKey, false)
+	srvPair := issueCert(t, dir, "daemon", "daemon", nil, ca, caKey, true)
+	agentPair := issueCert(t, dir, "agent-caller", "agent-caller", nil, ca, caKey, false)
+	ambigPair := issueCert(t, dir, "ambig-caller", "agent-caller", []string{"agent-b"}, ca, caKey, false)
+	opPair := issueCert(t, dir, "op-caller", "op-caller", nil, ca, caKey, false)
+	unknownPair := issueCert(t, dir, "unlisted-caller", "unlisted-caller", nil, ca, caKey, false)
+	untrustedPair := issueCert(t, dir, "untrusted-caller", "agent-caller", nil, otherCA, otherCAKey, false)
 
 	reloader, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{
 		CertFile: srvPair.certFile, KeyFile: srvPair.keyFile, CAFile: caFile,
@@ -196,6 +183,7 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	reader := &stubReader{}
 	srv, err := api.NewServer(reloader, reader, map[string]string{
 		"agent-caller": config.ClientRoleAgent,
+		"agent-b":      config.ClientRoleAgent,
 		"op-caller":    config.ClientRoleOperator,
 	})
 	if err != nil {
@@ -249,6 +237,16 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	}
 	if _, err := unknownClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("unlisted client err = %v, want HTTP 403", err)
+	}
+	// 3b. Ambiguous cert matching two distinct same-role identities gets 403.
+	ambigClient, err := api.NewClient(api.ClientConfig{
+		Addr: addr, ServerName: "localhost", CertFile: ambigPair.certFile, KeyFile: ambigPair.keyFile, CAFile: caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ambigClient.Queue(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("ambiguous same-role client err = %v, want HTTP 403", err)
 	}
 
 	// 4. WHY-010 role/ownership enforcement: agent sees only own queue entries,

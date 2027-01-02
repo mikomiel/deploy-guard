@@ -491,6 +491,32 @@ func scanRequestRows(rows *sql.Rows) ([]Request, error) {
 	return out, nil
 }
 
+// LatestTerminalRequestForTarget returns the most recent terminal request
+// for targetKey, if any, so delivery projections preserve partial-rollout state.
+func (s *Store) LatestTerminalRequestForTarget(ctx context.Context, targetKey string) (Request, bool, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT `+requestColumns+` FROM requests
+			WHERE target_key = ? AND state IN (?, ?, ?, ?, ?, ?)
+			ORDER BY created_seq DESC LIMIT 1`),
+		targetKey,
+		string(contract.StateSucceeded),
+		string(contract.StatePartial),
+		string(contract.StateFailed),
+		string(contract.StateCanceled),
+		string(contract.StateSuperseded),
+		string(contract.StateRefused),
+	)
+	req, err := scanRequest(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Request{}, false, nil
+	}
+	if err != nil {
+		return Request{}, false, err
+	}
+	return req, true, nil
+}
+
 // ListActive returns running and uncertain requests ordered by created_seq
 // ascending.
 func (s *Store) ListActive(ctx context.Context) ([]Request, error) {

@@ -273,56 +273,72 @@ type daemonAPIReader struct {
 }
 
 func (r *daemonAPIReader) ReadStatus(ctx context.Context) (api.StatusView, error) {
-	snap, err := r.coord.Snapshot(ctx)
+	var (
+		queue          []store.Request
+		active         []store.Request
+		res            []store.Reservation
+		healthy        bool
+		needsReconcile bool
+	)
+	err := r.coord.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		if queue, qErr = s.ListQueue(ctx); qErr != nil {
+			return qErr
+		}
+		if active, qErr = s.ListActive(ctx); qErr != nil {
+			return qErr
+		}
+		if res, qErr = s.ListReservations(ctx); qErr != nil {
+			return qErr
+		}
+		r.coord.mu.Lock()
+		healthy, needsReconcile = r.coord.healthy, r.coord.needsReconcile
+		r.coord.mu.Unlock()
+		return nil
+	})
 	if err != nil {
 		return api.StatusView{}, err
 	}
-	return api.StatusView{
-		Healthy:          snap.Healthy,
-		NeedsReconcile:   snap.NeedsReconcile,
-		QueueDepth:       snap.QueueDepth,
-		RunningCount:     snap.RunningCount,
-		UncertainCount:   snap.UncertainCount,
-		ActiveRequestIDs: snap.ActiveRequestIDs,
-		Reservations:     snap.Reservations,
-	}, nil
+	view := api.StatusView{
+		Healthy:          healthy,
+		NeedsReconcile:   needsReconcile,
+		QueueDepth:       len(queue),
+		ActiveRequestIDs: make([]string, 0, len(active)),
+		Reservations:     res,
+	}
+	for _, req := range active {
+		view.ActiveRequestIDs = append(view.ActiveRequestIDs, req.ID)
+		switch req.State {
+		case contract.StateRunning:
+			view.RunningCount++
+		case contract.StateUncertain:
+			view.UncertainCount++
+		}
+	}
+	return view, nil
 }
 
-func (r *daemonAPIReader) ListQueue(ctx context.Context) ([]store.Request, error) {
-	var out []store.Request
+func (r *daemonAPIReader) ReadQueue(ctx context.Context) (api.QueueResponse, error) {
+	var out api.QueueResponse
 	err := r.coord.withHealthyStore(func(s *store.Store) error {
 		var qErr error
-		out, qErr = s.ListQueue(ctx)
+		if out.Queue, qErr = s.ListQueue(ctx); qErr != nil {
+			return qErr
+		}
+		out.Active, qErr = s.ListActive(ctx)
 		return qErr
 	})
 	return out, err
 }
 
-func (r *daemonAPIReader) ListActive(ctx context.Context) ([]store.Request, error) {
-	var out []store.Request
+func (r *daemonAPIReader) ReadQueueForCaller(ctx context.Context, callerID string) (api.QueueResponse, error) {
+	var out api.QueueResponse
 	err := r.coord.withHealthyStore(func(s *store.Store) error {
 		var qErr error
-		out, qErr = s.ListActive(ctx)
-		return qErr
-	})
-	return out, err
-}
-
-func (r *daemonAPIReader) ListQueueForCaller(ctx context.Context, callerID string) ([]store.Request, error) {
-	var out []store.Request
-	err := r.coord.withHealthyStore(func(s *store.Store) error {
-		var qErr error
-		out, qErr = s.ListQueueForCaller(ctx, callerID)
-		return qErr
-	})
-	return out, err
-}
-
-func (r *daemonAPIReader) ListActiveForCaller(ctx context.Context, callerID string) ([]store.Request, error) {
-	var out []store.Request
-	err := r.coord.withHealthyStore(func(s *store.Store) error {
-		var qErr error
-		out, qErr = s.ListActiveForCaller(ctx, callerID)
+		if out.Queue, qErr = s.ListQueueForCaller(ctx, callerID); qErr != nil {
+			return qErr
+		}
+		out.Active, qErr = s.ListActiveForCaller(ctx, callerID)
 		return qErr
 	})
 	return out, err
@@ -334,9 +350,11 @@ func (r *daemonAPIReader) ListDecisions(ctx context.Context, targetKey string, l
 
 func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document, error) {
 	var (
-		active []store.Request
-		lastBy = make(map[string]string, len(r.targets))
-		heldBy = make(map[string][]store.FailedDeploy, len(r.targets))
+		active   []store.Request
+		lastBy   = make(map[string]string, len(r.targets))
+		heldBy   = make(map[string][]store.FailedDeploy, len(r.targets))
+		latestBy = make(map[string]store.Request, len(r.targets))
+		hasLat   = make(map[string]bool, len(r.targets))
 	)
 	if err := r.coord.withHealthyStore(func(s *store.Store) error {
 		var err error
@@ -355,6 +373,14 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 				return err
 			}
 			heldBy[t.Name] = holds
+			lat, found, err := s.LatestTerminalRequestForTarget(ctx, t.Name)
+			if err != nil {
+				return err
+			}
+			if found {
+				latestBy[t.Name] = lat
+				hasLat[t.Name] = true
+			}
 		}
 		return nil
 	}); err != nil {
@@ -373,10 +399,18 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 		lastRef := lastBy[t.Name]
 		actReq, hasAct := activeByTarget[t.Name]
 		autoMode := delivery.AutomationManual
-		timerOn := false
-		if t.Trigger != nil && t.EffectiveMode() == config.TargetModeExecute {
-			autoMode = delivery.AutomationAutomatic
-			timerOn = true
+		timerEnabled := false
+		timerActive := false
+		if t.Trigger != nil {
+			timerEnabled = true
+			timerActive = true
+			if t.EffectiveMode() == config.TargetModeExecute {
+				autoMode = delivery.AutomationAutomatic
+			} else {
+				// Shadow triggers actively poll without applying changes; do not
+				// misreport them as manual/disabled.
+				autoMode = delivery.AutomationUnknown
+			}
 		}
 		readState := delivery.ReadStateOK
 		var detail *string
@@ -393,28 +427,41 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 			}
 		}
 		var (
-			activeRef     string
+			pending       *delivery.PendingAttempt
 			waitingReason *delivery.WaitingReason
+			owedEffects   []string
 		)
 		if hasAct {
 			if actReq.DeployRef != "" {
 				if isGitSHA(actReq.DeployRef) {
-					activeRef = actReq.DeployRef
+					pending = &delivery.PendingAttempt{
+						Ref:     actReq.DeployRef,
+						Phase:   delivery.PhaseDeploy,
+						Started: actReq.UpdatedAt.UTC().Format(time.RFC3339),
+					}
 				} else {
-					msg := "non-git active deploy ref cannot be represented in delivery-status.v1"
+					msg := "non-git in-flight deploy ref cannot be represented in delivery-status.v1"
 					readState = delivery.ReadStateUnknown
 					detail = &msg
 					docOK = false
 				}
 			}
+			wr := delivery.WaitingPendingAttempt
+			waitingReason = &wr
 			if actReq.State == contract.StateUncertain {
-				wr := delivery.WaitingPendingAttempt
-				waitingReason = &wr
 				msg := "active request is uncertain; observation or override required"
 				readState = delivery.ReadStateUnknown
 				detail = &msg
 				docOK = false
 			}
+		} else if hasLat[t.Name] && (latestBy[t.Name].State == contract.StatePartial || len(latestBy[t.Name].UnresolvedPlans) > 0) {
+			wr := delivery.WaitingIncompleteHosts
+			waitingReason = &wr
+			owedEffects = latestBy[t.Name].UnresolvedPlans
+			msg := "latest terminal deploy is partial or has unresolved plans"
+			readState = delivery.ReadStateUnknown
+			detail = &msg
+			docOK = false
 		}
 		if waitingReason == nil && len(heldBy[t.Name]) > 0 {
 			wr := delivery.WaitingFailedDeploy
@@ -428,12 +475,13 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 			ReadState:     readState,
 			Detail:        detail,
 			Releases:      releases,
+			Pending:       pending,
 			WaitingReason: waitingReason,
-			ActiveRef:     activeRef,
+			OwedEffects:   owedEffects,
 			Automation: delivery.AutomationState{
 				Mode:         autoMode,
-				TimerEnabled: &timerOn,
-				TimerActive:  &timerOn,
+				TimerEnabled: &timerEnabled,
+				TimerActive:  &timerActive,
 			},
 		}
 	}
