@@ -1234,6 +1234,38 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatalf("capped first-deploy before max_delay = (%+v, %v), want defer", ycRec, ycErr)
 	}
 
+	// 13b. First-deploy merge page where an earlier commit has an external parent
+	// while the last entry is a root must still be treated as truncated.
+	const extHead = "1313131313131313131313131313131313131313"
+	const extMissing = "1414141414141414141414141414141414141414"
+	const extRoot = "1515151515151515151515151515151515151515"
+	extTarget := config.TargetConfig{
+		Name: "svc-extp", DriverCommand: "/usr/libexec/deploy-guard/drivers/ep", Resources: []string{"host:ep.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
+		},
+	}
+	extFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: extHead},
+		summary: forge.CheckSummary{Ref: extHead, Verdict: contract.VerdictPass},
+		commits: []forge.CommitInfo{
+			{SHA: extHead, CommittedAt: now.Add(-400 * time.Second), ParentSHAs: []string{extMissing, extRoot}},
+			{SHA: extRoot, CommittedAt: now.Add(-500 * time.Second)},
+		},
+	}
+	trExt, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{extTarget}, Enqueuer: mbSt, StateStore: mbSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return extFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if extRec, extErr := trExt.PollOnce(ctx, extTarget); extErr == nil || extRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("merge page with earlier external parent = (%+v, %v), want defer+err", extRec, extErr)
+	}
+
 	// 14. Shared ancestor P of lastDeployed L and side-branch U must be excluded from Ancestors(head) \ Ancestors(L).
 	const shM = "1212121212121212121212121212121212121212"
 	const shL = "3434343434343434343434343434343434343434"

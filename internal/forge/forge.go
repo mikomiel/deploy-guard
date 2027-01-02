@@ -399,7 +399,8 @@ func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]C
 		return nil, ErrInvalidRef
 	}
 	var raw struct {
-		TotalCommits *int `json:"total_commits"`
+		Status       string `json:"status"`
+		TotalCommits *int   `json:"total_commits"`
 		Commits      []struct {
 			SHA    string `json:"sha"`
 			Commit struct {
@@ -415,11 +416,24 @@ func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]C
 	if err := c.getJSON(ctx, c.repoBase+"/compare/"+base+"..."+head, &raw); err != nil {
 		return nil, err
 	}
-	if raw.Commits == nil {
+	if raw.Commits == nil || raw.TotalCommits == nil || *raw.TotalCommits < 0 {
 		return nil, ErrBadSchema
 	}
-	if raw.TotalCommits != nil && *raw.TotalCommits != len(raw.Commits) {
+	if raw.Status != "" {
+		switch raw.Status {
+		case "ahead", "behind", "identical", "diverged":
+		default:
+			return nil, ErrBadSchema
+		}
+	}
+	if *raw.TotalCommits != len(raw.Commits) {
 		return nil, fmt.Errorf("%w: compare truncated (%d of %d commits)", ErrUnavailable, len(raw.Commits), *raw.TotalCommits)
+	}
+	if len(raw.Commits) == 0 {
+		if raw.Status == "ahead" || raw.Status == "diverged" {
+			return nil, ErrBadSchema
+		}
+		return []CommitInfo{}, nil
 	}
 	seen := make(map[string]bool, len(raw.Commits))
 	out := make([]CommitInfo, 0, len(raw.Commits))
@@ -437,6 +451,9 @@ func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]C
 			ps[i] = p.SHA
 		}
 		out = append(out, CommitInfo{it.SHA, ts.UTC(), ps})
+	}
+	if !seen[head] {
+		return nil, ErrBadSchema
 	}
 	return out, nil
 }

@@ -469,9 +469,17 @@ func TestCompareCommits(t *testing.T) {
 	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("truncated CompareCommits err = %v, want ErrUnavailable", err)
 	}
-	// Missing commits array fails closed.
+	// Missing commits array, missing total_commits, or missing requested head fails closed.
 	body = `{"total_commits":0}`
 	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
 		t.Fatalf("missing commits err = %v, want ErrBadSchema", err)
+	}
+	body = fmt.Sprintf(`{"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB)
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("missing total_commits err = %v, want ErrBadSchema", err)
+	}
+	body = fmt.Sprintf(`{"status":"ahead","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaC)
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("missing head err = %v, want ErrBadSchema", err)
 	}
 }

@@ -656,6 +656,16 @@ func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		if len(commits) == 0 {
 			return time.Time{}, time.Time{}, false, true, nil
 		}
+		foundHead := false
+		for _, c := range commits {
+			if c.SHA == headSHA {
+				foundHead = true
+				break
+			}
+		}
+		if !foundHead {
+			return time.Time{}, time.Time{}, false, false, fmt.Errorf("compare commits missing requested head %s", headSHA)
+		}
 	} else {
 		commits, err = fc.Commits(ctx, headSHA, settleCommitPageLen)
 		if err != nil {
@@ -664,8 +674,23 @@ func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		if len(commits) == 0 {
 			return time.Time{}, time.Time{}, false, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
 		}
-		last := commits[len(commits)-1]
-		if len(commits) == settleCommitPageLen && len(last.ParentSHAs) > 0 {
+		seenSHA := make(map[string]bool, len(commits))
+		for _, c := range commits {
+			seenSHA[c.SHA] = true
+		}
+		hasExternalParent := false
+		for _, c := range commits {
+			for _, p := range c.ParentSHAs {
+				if p != "" && !seenSHA[p] {
+					hasExternalParent = true
+					break
+				}
+			}
+			if hasExternalParent {
+				break
+			}
+		}
+		if hasExternalParent {
 			if !allowCappedBootstrap {
 				return time.Time{}, time.Time{}, false, false, fmt.Errorf("settle bootstrap incomplete for %s without max_delay_seconds", headSHA)
 			}
