@@ -166,6 +166,9 @@ func (r *ConfigResolver) Resolve(ctx context.Context, req store.Request) (Target
 		if pins == nil {
 			pins = map[string]string{}
 		}
+		if existingDigest, hasDigest := pins["plan_digest"]; hasDigest && existingDigest != req.DeployRef {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: reserved pin plan_digest collides with %q", req.ID, req.DeployRef)
+		}
 		pins["plan_digest"] = req.DeployRef
 		if _, hasRef := pins["ref"]; !hasRef {
 			pins["ref"] = req.DeployRef

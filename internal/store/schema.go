@@ -90,6 +90,11 @@ var schemaStatements = []string{
 		recorded_at TEXT NOT NULL,
 		PRIMARY KEY (target_key, ref)
 	)`,
+	`CREATE TABLE IF NOT EXISTS last_succeeded_deploys (
+		target_key TEXT PRIMARY KEY,
+		deploy_ref TEXT NOT NULL,
+		terminal_seq BIGINT NOT NULL
+	)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_state_prio ON requests(state, priority, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_join ON requests(join_key, state, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_reservations_request ON reservations(request_id)`,

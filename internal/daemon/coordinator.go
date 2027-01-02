@@ -1585,21 +1585,25 @@ func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request
 	if resp == nil {
 		return "planned stage verification failed: missing driver response", nil
 	}
-	verdictByID := make(map[string]contract.Verdict, len(resp.Steps))
+	nonPass := make(map[string]contract.Verdict, len(resp.Steps))
 	for _, step := range resp.Steps {
 		if _, ok := want[step.StageID]; !ok {
 			return fmt.Sprintf("driver executed unplanned stage %q", step.StageID), nil
 		}
 		want[step.StageID] = true
-		verdictByID[step.StageID] = step.Verdict
+		if step.Verdict != contract.VerdictPass {
+			if _, already := nonPass[step.StageID]; !already {
+				nonPass[step.StageID] = step.Verdict
+			}
+		}
 	}
 	if state == contract.StateSucceeded {
 		for id, seen := range want {
 			if !seen {
 				return fmt.Sprintf("driver succeeded without reporting planned stage %q", id), nil
 			}
-			if required[id] && verdictByID[id] != contract.VerdictPass {
-				return fmt.Sprintf("driver succeeded with non-passing required stage %q (%s)", id, verdictByID[id]), nil
+			if v, failed := nonPass[id]; failed && required[id] {
+				return fmt.Sprintf("driver succeeded with non-passing required stage %q (%s)", id, v), nil
 			}
 		}
 	}

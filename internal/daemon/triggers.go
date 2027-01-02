@@ -447,6 +447,12 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 		tr.record(rec)
 		return rec, err
 	}
+	if _, reserved := resp.Pins["plan_digest"]; reserved {
+		err := fmt.Errorf("plan pin key %q is reserved", "plan_digest")
+		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: err.Error()}
+		tr.record(rec)
+		return rec, err
+	}
 	cp, err := store.CanonicalPlan(resp.Pins, resp.Stages, planResources)
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan canonicalization failed: " + err.Error()}

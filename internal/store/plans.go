@@ -194,6 +194,51 @@ func (s *Store) reconcilePlansTx(ctx context.Context, tx *sql.Tx, events []wal.E
 			return fmt.Errorf("reconcile saved plan (%s, %s): %w", k.target, k.ref, err)
 		}
 	}
+	return s.reconcileLastSucceededTx(ctx, tx, events)
+}
+
+func (s *Store) recordLastSucceededTx(ctx context.Context, tx *sql.Tx, targetKey, deployRef string, termSeq uint64) error {
+	return s.execTx(
+		ctx, tx,
+		`INSERT INTO last_succeeded_deploys (target_key, deploy_ref, terminal_seq)
+		 VALUES (?, ?, ?)
+		 ON CONFLICT (target_key) DO UPDATE SET
+			deploy_ref = excluded.deploy_ref,
+			terminal_seq = excluded.terminal_seq
+		 WHERE excluded.terminal_seq > last_succeeded_deploys.terminal_seq`,
+		targetKey, deployRef, int64(termSeq),
+	)
+}
+
+func (s *Store) reconcileLastSucceededTx(ctx context.Context, tx *sql.Tx, events []wal.Event) error {
+	classByID := make(map[string]contract.RequestClass)
+	for _, ev := range events {
+		if ev.RequestMeta != nil && ev.RequestID != "" {
+			classByID[ev.RequestID] = ev.RequestMeta.Class
+		}
+	}
+	for _, ev := range events {
+		if ev.Kind != wal.EventTerminal || ev.TargetKey == "" || ev.State != contract.StateSucceeded || ev.DeployRef == "" {
+			continue
+		}
+		cls, ok := classByID[ev.RequestID]
+		if !ok {
+			var dbClass string
+			qErr := tx.QueryRowContext(ctx, s.rebind("SELECT class FROM requests WHERE id = ?"), ev.RequestID).Scan(&dbClass)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				continue
+			}
+			if qErr != nil {
+				return fmt.Errorf("read request class for %s: %w", ev.RequestID, qErr)
+			}
+			cls = contract.RequestClass(dbClass)
+		}
+		if cls == contract.ClassDeploy {
+			if err := s.recordLastSucceededTx(ctx, tx, ev.TargetKey, ev.DeployRef, ev.Seq); err != nil {
+				return fmt.Errorf("reconcile last succeeded (%s): %w", ev.TargetKey, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -240,52 +285,14 @@ func (s *Store) GetPlan(ctx context.Context, targetKey, ref string) (SavedPlan, 
 }
 
 // LastSucceededRef returns the most recently completed succeeded deploy_ref
-// for targetKey (class=deploy only), ordered by immutable WAL terminal
-// sequence when a WAL is attached so failover replay timestamps never invert
-// completion order.
+// for targetKey (class=deploy only) via the indexed last_succeeded_deploys
+// table ordered by immutable WAL terminal sequence.
 func (s *Store) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
-	if s.wal != nil {
-		events := s.wal.Events()
-		classByID := make(map[string]contract.RequestClass)
-		for _, ev := range events {
-			if ev.RequestMeta != nil && ev.RequestID != "" {
-				classByID[ev.RequestID] = ev.RequestMeta.Class
-			}
-		}
-		for i := len(events) - 1; i >= 0; i-- {
-			ev := events[i]
-			if ev.Kind != wal.EventTerminal || ev.TargetKey != targetKey || ev.State != contract.StateSucceeded || ev.DeployRef == "" {
-				continue
-			}
-			cls, ok := classByID[ev.RequestID]
-			if !ok {
-				var dbClass string
-				qErr := s.db.QueryRowContext(
-					ctx,
-					s.rebind("SELECT class FROM requests WHERE id = ?"),
-					ev.RequestID,
-				).Scan(&dbClass)
-				if errors.Is(qErr, sql.ErrNoRows) {
-					continue
-				}
-				if qErr != nil {
-					return "", fmt.Errorf("read request class for %s: %w", ev.RequestID, qErr)
-				}
-				cls = contract.RequestClass(dbClass)
-			}
-			if cls == contract.ClassDeploy {
-				return ev.DeployRef, nil
-			}
-		}
-		return "", nil
-	}
 	var ref string
 	err := s.db.QueryRowContext(
 		ctx,
-		s.rebind(`SELECT deploy_ref FROM requests
-			WHERE target_key = ? AND class = ? AND state = ? AND deploy_ref != ''
-			ORDER BY updated_at DESC, created_seq DESC LIMIT 1`),
-		targetKey, string(contract.ClassDeploy), string(contract.StateSucceeded),
+		s.rebind("SELECT deploy_ref FROM last_succeeded_deploys WHERE target_key = ?"),
+		targetKey,
 	).Scan(&ref)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil

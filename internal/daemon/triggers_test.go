@@ -964,7 +964,11 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		resp := &driver.Response{
 			Protocol: driver.ProtocolVersion, Verb: driver.VerbRun, RequestID: bsEnq.Request.ID,
 			Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
-			Steps: []driver.StepResult{{StageID: "apply", Verdict: contract.VerdictFail}},
+			// FAIL followed by PASS for the same required stage must still be rejected.
+			Steps: []driver.StepResult{
+				{StageID: "apply", Verdict: contract.VerdictFail},
+				{StageID: "apply", Verdict: contract.VerdictPass},
+			},
 		}
 		return scope.RunResult{RequestID: bsEnq.Request.ID, ExitState: scope.ExitProven, Response: resp}, nil
 	}))
@@ -996,5 +1000,11 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	if got, err := bsSt.Get(ctx, bsEnq.Request.ID); err != nil || got.State != contract.StateSucceeded {
 		t.Fatalf("positive observe recovery = (%+v, %v), want succeeded", got, err)
+	}
+
+	// 9. Reserved pin key plan_digest returned by a periodic plan is rejected before enqueue.
+	eqDrv.resp.Pins = map[string]string{"plan_digest": "driver-collision", "src": "abc"}
+	if colRec, colErr := trEq.PollOnce(ctx, eqTarget); colErr == nil || colRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("reserved plan_digest pin = (%+v, %v), want defer+err", colRec, colErr)
 	}
 }
