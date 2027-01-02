@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
@@ -273,6 +274,35 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, i
 		Target:    req.TargetKey,
 		Resources: req.Resources,
 		ScopeID:   req.ID,
+	}
+	if strings.HasPrefix(req.CallerID, "trigger:plan:") && req.DeployRef != "" {
+		var (
+			plan  store.SavedPlan
+			found bool
+			pErr  error
+		)
+		c.walMu.Lock()
+		c.withStore(func(s *store.Store) {
+			if !insideReconcile {
+				c.mu.Lock()
+				if c.needsReconcile || !c.healthy {
+					c.mu.Unlock()
+					pErr = errReconcileStale
+					return
+				}
+				c.mu.Unlock()
+			}
+			plan, found, pErr = s.GetPlan(ctx, req.TargetKey, req.DeployRef)
+		})
+		c.walMu.Unlock()
+		if pErr != nil {
+			return req, nil, pErr
+		}
+		if found {
+			if cp, cErr := store.CanonicalPlan(plan.Pins, plan.Stages, plan.Resources); cErr == nil {
+				obsReq.Params = map[string]jsontext.Value{"planned_stages": jsontext.Value(cp.StagesJSON)}
+			}
+		}
 	}
 	obs, err := c.observer.Observe(ctx, obsReq)
 	if err != nil {

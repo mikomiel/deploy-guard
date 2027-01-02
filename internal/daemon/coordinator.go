@@ -1577,22 +1577,29 @@ func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request
 		return "planned stage verification failed: saved plan missing", nil
 	}
 	want := make(map[string]bool, len(plan.Stages))
+	required := make(map[string]bool, len(plan.Stages))
 	for _, st := range plan.Stages {
 		want[st.ID] = false
+		required[st.ID] = !st.Optional
 	}
 	if resp == nil {
 		return "planned stage verification failed: missing driver response", nil
 	}
+	verdictByID := make(map[string]contract.Verdict, len(resp.Steps))
 	for _, step := range resp.Steps {
 		if _, ok := want[step.StageID]; !ok {
 			return fmt.Sprintf("driver executed unplanned stage %q", step.StageID), nil
 		}
 		want[step.StageID] = true
+		verdictByID[step.StageID] = step.Verdict
 	}
 	if state == contract.StateSucceeded {
 		for id, seen := range want {
 			if !seen {
 				return fmt.Sprintf("driver succeeded without reporting planned stage %q", id), nil
+			}
+			if required[id] && verdictByID[id] != contract.VerdictPass {
+				return fmt.Sprintf("driver succeeded with non-passing required stage %q (%s)", id, verdictByID[id]), nil
 			}
 		}
 	}

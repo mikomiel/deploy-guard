@@ -2,9 +2,6 @@ package daemon
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -450,37 +447,28 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 		tr.record(rec)
 		return rec, err
 	}
-	orderedStages, err := driver.OrderStages(resp.Stages)
+	cp, err := store.CanonicalPlan(resp.Pins, resp.Stages, planResources)
 	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan stages invalid: " + err.Error()}
+		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan canonicalization failed: " + err.Error()}
 		tr.record(rec)
 		return rec, err
 	}
-	digest, err := planContentDigest(resp.Pins, orderedStages, planResources)
-	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan digest failed: " + err.Error()}
-		tr.record(rec)
-		return rec, err
-	}
+	digest := cp.Digest
 	if tr.planStore != nil {
-		normPins := resp.Pins
-		if normPins == nil {
-			normPins = map[string]string{}
-		}
 		if err := tr.planStore.SavePlan(ctx, store.SavedPlan{
 			TargetKey:  target.Name,
 			Ref:        digest,
-			Pins:       normPins,
-			Stages:     orderedStages,
-			Resources:  planResources,
+			Pins:       cp.Pins,
+			Stages:     cp.Stages,
+			Resources:  cp.Resources,
 			RecordedAt: now,
 		}); err != nil {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: digest, Pins: resp.Pins, Decision: DecisionDefer, Reason: "save plan failed: " + err.Error()}
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: digest, Pins: cp.Pins, Decision: DecisionDefer, Reason: "save plan failed: " + err.Error()}
 			tr.record(rec)
 			return rec, err
 		}
 	}
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, planResources, resp.Pins, false, "", 0)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, cp.Resources, cp.Pins, false, "", 0)
 }
 
 func (tr *TriggerRunner) enqueueWithRetryCheck(
@@ -696,45 +684,4 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
 	}
 	return newest, oldest, false, nil
-}
-
-// planContentDigest hashes the normalized canonical payload (matching SavePlan:
-// empty-map pins, topologically ordered stages with normalized empty slices,
-// and canonical resource union) so wire-equivalent forms deduplicate identically.
-func planContentDigest(pins map[string]string, stages []driver.StageSpec, resources []string) (string, error) {
-	normPins := pins
-	if normPins == nil {
-		normPins = map[string]string{}
-	}
-	ordered, err := driver.OrderStages(stages)
-	if err != nil {
-		return "", err
-	}
-	for i := range ordered {
-		if len(ordered[i].DependsOn) == 0 {
-			ordered[i].DependsOn = nil
-		}
-		if len(ordered[i].Resources) == 0 {
-			ordered[i].Resources = nil
-		}
-	}
-	canonRes, err := contract.CanonicalResources(resources...)
-	if err != nil {
-		return "", err
-	}
-	payload := struct {
-		Pins      map[string]string  `json:"pins"`
-		Stages    []driver.StageSpec `json:"stages"`
-		Resources []string           `json:"resources"`
-	}{
-		Pins:      normPins,
-		Stages:    ordered,
-		Resources: canonRes,
-	}
-	raw, err := jsonv2.Marshal(payload, jsonv2.Deterministic(true))
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:]), nil
 }

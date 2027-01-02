@@ -892,4 +892,109 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if err != nil || eq2.Decision != daemon.DecisionSkip || eq2.Ref != eq1.Ref {
 		t.Fatalf("wire-equivalent eq plan = (%+v, %v), want skip with ref %s", eq2, err, eq1.Ref)
 	}
+	// Reordered depends_on produces the exact same digest and does not emit a second EventSavePlan.
+	saveCountBefore := 0
+	for _, ev := range w.Events() {
+		if ev.Kind == wal.EventSavePlan && ev.TargetKey == eqTarget.Name {
+			saveCountBefore++
+		}
+	}
+	eqDrv.resp.Stages = []driver.StageSpec{
+		{ID: "a"}, {ID: "b"}, {ID: "c", DependsOn: []string{"b", "a"}},
+	}
+	eqOrd1, err := trEq.PollOnce(ctx, eqTarget)
+	if err != nil || eqOrd1.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("ordered deps plan 1 = (%+v, %v), want enqueue", eqOrd1, err)
+	}
+	eqDrv.resp.Stages = []driver.StageSpec{
+		{ID: "a"}, {ID: "b"}, {ID: "c", DependsOn: []string{"a", "b"}},
+	}
+	eqOrd2, err := trEq.PollOnce(ctx, eqTarget)
+	if err != nil || eqOrd2.Decision != daemon.DecisionSkip || eqOrd2.Ref != eqOrd1.Ref {
+		t.Fatalf("reordered deps plan 2 = (%+v, %v), want skip with ref %s", eqOrd2, err, eqOrd1.Ref)
+	}
+	saveCountAfter := 0
+	for _, ev := range w.Events() {
+		if ev.Kind == wal.EventSavePlan && ev.TargetKey == eqTarget.Name {
+			saveCountAfter++
+		}
+	}
+	if saveCountAfter != saveCountBefore+1 {
+		t.Fatalf("EventSavePlan count grew %d -> %d, want +1", saveCountBefore, saveCountAfter)
+	}
+
+	// 7. Required planned stage with non-PASS verdict contradicts StateSucceeded -> kept uncertain.
+	bsDir := t.TempDir()
+	bsSt, bsW := openTestStoreAndWAL(t, bsDir)
+	failPlanTarget := config.TargetConfig{
+		Name: "svc-badstep", DriverCommand: "/usr/libexec/deploy-guard/drivers/b",
+		Resources: []string{"host:bs.example.test"},
+	}
+	if err := bsSt.SavePlan(ctx, store.SavedPlan{
+		TargetKey: "svc-badstep", Ref: "digest-bs",
+		Pins: map[string]string{"src": "1"}, Stages: []driver.StageSpec{{ID: "apply"}},
+		Resources: []string{"host:bs.example.test"}, RecordedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bsResolver, err := daemon.NewConfigResolver([]config.TargetConfig{failPlanTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsBE := newFakeBackend()
+	bsCoord, err := daemon.New(daemon.Config{
+		Store: bsSt, WAL: bsW, Backend: bsBE, Resolver: bsResolver, Observer: bsResolver,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsResolver.SetPlanStore(bsCoord)
+	if err := bsCoord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bsEnq, err := bsCoord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "trigger:plan:svc-badstep", IdempotencyKey: "plan:svc-badstep:digest-bs",
+		Operation: "deploy", TargetKey: "svc-badstep", DeployRef: "digest-bs",
+		Class: contract.ClassDeploy, Resources: []string{"host:bs.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bsBE.put(bsEnq.Request.ID, newFakeScope(bsEnq.Request.ID, false, func(context.Context) (scope.RunResult, error) {
+		resp := &driver.Response{
+			Protocol: driver.ProtocolVersion, Verb: driver.VerbRun, RequestID: bsEnq.Request.ID,
+			Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+			Steps: []driver.StepResult{{StageID: "apply", Verdict: contract.VerdictFail}},
+		}
+		return scope.RunResult{RequestID: bsEnq.Request.ID, ExitState: scope.ExitProven, Response: resp}, nil
+	}))
+	bsCh, bsUnsub := bsCoord.Subscribe(bsEnq.Request.ID)
+	defer bsUnsub()
+	if _, err := bsCoord.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ev := waitEvent(t, bsCh, func(ev daemon.Event) bool { return ev.Kind == daemon.EventUncertain }); ev.State != contract.StateUncertain {
+		t.Fatalf("contradictory step verdict got %+v, want uncertain", ev)
+	}
+	bsCoord.Wait()
+
+	// 8. Positive observeUncertain recovery when Observe returns matching PASS steps.
+	obsOK := staticObserver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: bsEnq.Request.ID,
+		Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+		Observed: &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StateSucceeded},
+		Steps:    []driver.StepResult{{StageID: "apply", Verdict: contract.VerdictPass}},
+	}}
+	bsCoord2, err := daemon.New(daemon.Config{
+		Store: bsSt, WAL: bsW, Backend: newFakeBackend(), Resolver: bsResolver, Observer: obsOK,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bsCoord2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := bsSt.Get(ctx, bsEnq.Request.ID); err != nil || got.State != contract.StateSucceeded {
+		t.Fatalf("positive observe recovery = (%+v, %v), want succeeded", got, err)
+	}
 }

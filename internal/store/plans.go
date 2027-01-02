@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -34,6 +36,80 @@ type walPlanPayload struct {
 	Resources []string           `json:"resources"`
 }
 
+// CanonicalPlanData holds the single canonical representation shared by
+// plan digesting, database comparison, and WAL persistence.
+type CanonicalPlanData struct {
+	Pins        map[string]string
+	Stages      []driver.StageSpec
+	Resources   []string
+	PinsJSON    string
+	StagesJSON  string
+	ResJSON     string
+	PayloadJSON string
+	Digest      string
+}
+
+// CanonicalPlan normalizes pins, topologically ordered stages (with sorted
+// DependsOn and nil empty slices), and canonical resources, and computes their
+// SHA-256 digest over the exact deterministic JSON payload persisted in WAL.
+func CanonicalPlan(pins map[string]string, stages []driver.StageSpec, resources []string) (CanonicalPlanData, error) {
+	canon, err := contract.CanonicalResources(resources...)
+	if err != nil {
+		return CanonicalPlanData{}, fmt.Errorf("%w: plan resources: %w", ErrInvalidRequest, err)
+	}
+	ordered, err := driver.OrderStages(stages)
+	if err != nil {
+		return CanonicalPlanData{}, fmt.Errorf("%w: plan stages: %w", ErrInvalidRequest, err)
+	}
+	for i := range ordered {
+		if len(ordered[i].DependsOn) == 0 {
+			ordered[i].DependsOn = nil
+		} else {
+			deps := slices.Clone(ordered[i].DependsOn)
+			slices.Sort(deps)
+			ordered[i].DependsOn = deps
+		}
+		if len(ordered[i].Resources) == 0 {
+			ordered[i].Resources = nil
+		}
+	}
+	normPins := maps.Clone(pins)
+	if normPins == nil {
+		normPins = map[string]string{}
+	}
+	pinsJSON, err := jsonv2.Marshal(normPins, jsonv2.Deterministic(true))
+	if err != nil {
+		return CanonicalPlanData{}, fmt.Errorf("marshal plan pins: %w", err)
+	}
+	stagesJSON, err := jsonv2.Marshal(ordered, jsonv2.Deterministic(true))
+	if err != nil {
+		return CanonicalPlanData{}, fmt.Errorf("marshal plan stages: %w", err)
+	}
+	resJSON, err := marshalStringSlice(canon)
+	if err != nil {
+		return CanonicalPlanData{}, fmt.Errorf("marshal plan resources: %w", err)
+	}
+	payload, err := jsonv2.Marshal(walPlanPayload{
+		Pins:      normPins,
+		Stages:    ordered,
+		Resources: canon,
+	}, jsonv2.Deterministic(true))
+	if err != nil {
+		return CanonicalPlanData{}, fmt.Errorf("marshal wal plan payload: %w", err)
+	}
+	sum := sha256.Sum256(payload)
+	return CanonicalPlanData{
+		Pins:        normPins,
+		Stages:      ordered,
+		Resources:   canon,
+		PinsJSON:    string(pinsJSON),
+		StagesJSON:  string(stagesJSON),
+		ResJSON:     resJSON,
+		PayloadJSON: string(payload),
+		Digest:      hex.EncodeToString(sum[:]),
+	}, nil
+}
+
 // SavePlan persists the canonical plan to the WAL before upserting saved_plans
 // so failover onto an empty or lagging standby recovers the exact plan.
 func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
@@ -46,39 +122,11 @@ func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
 	if err := requireNonEmptyTrimmed("ref", p.Ref); err != nil {
 		return err
 	}
-	canon, err := contract.CanonicalResources(p.Resources...)
+	cp, err := CanonicalPlan(p.Pins, p.Stages, p.Resources)
 	if err != nil {
-		return fmt.Errorf("%w: plan resources: %w", ErrInvalidRequest, err)
+		return err
 	}
-	ordered, err := driver.OrderStages(p.Stages)
-	if err != nil {
-		return fmt.Errorf("%w: plan stages: %w", ErrInvalidRequest, err)
-	}
-	pins := p.Pins
-	if pins == nil {
-		pins = map[string]string{}
-	}
-	pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
-	if err != nil {
-		return fmt.Errorf("marshal plan pins: %w", err)
-	}
-	stagesJSON, err := jsonv2.Marshal(ordered, jsonv2.Deterministic(true))
-	if err != nil {
-		return fmt.Errorf("marshal plan stages: %w", err)
-	}
-	resJSON, err := marshalStringSlice(canon)
-	if err != nil {
-		return fmt.Errorf("marshal plan resources: %w", err)
-	}
-	planPayload, err := jsonv2.Marshal(walPlanPayload{
-		Pins:      pins,
-		Stages:    ordered,
-		Resources: canon,
-	}, jsonv2.Deterministic(true))
-	if err != nil {
-		return fmt.Errorf("marshal wal plan payload: %w", err)
-	}
-	if len(planPayload) > maxPlanWALBytes {
+	if len(cp.PayloadJSON) > maxPlanWALBytes {
 		return fmt.Errorf("%w: plan exceeds %d bytes", ErrInvalidRequest, maxPlanWALBytes)
 	}
 	now := normalizeNow(p.RecordedAt)
@@ -90,7 +138,7 @@ func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
 			s.rebind("SELECT pins_json, stages_json, resources_json FROM saved_plans WHERE target_key = ? AND ref = ?"),
 			p.TargetKey, p.Ref,
 		).Scan(&curPins, &curStages, &curRes)
-		if qErr == nil && curPins == string(pinsJSON) && curStages == string(stagesJSON) && curRes == resJSON {
+		if qErr == nil && curPins == cp.PinsJSON && curStages == cp.StagesJSON && curRes == cp.ResJSON {
 			return nil
 		}
 		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
@@ -101,11 +149,11 @@ func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
 			Kind:      wal.EventSavePlan,
 			TargetKey: p.TargetKey,
 			DeployRef: p.Ref,
-			PlanJSON:  string(planPayload),
+			PlanJSON:  cp.PayloadJSON,
 		}); err != nil {
 			return err
 		}
-		return s.upsertPlanTx(ctx, tx, p.TargetKey, p.Ref, string(pinsJSON), string(stagesJSON), resJSON, ts)
+		return s.upsertPlanTx(ctx, tx, p.TargetKey, p.Ref, cp.PinsJSON, cp.StagesJSON, cp.ResJSON, ts)
 	})
 }
 
@@ -137,32 +185,12 @@ func (s *Store) reconcilePlansTx(ctx context.Context, tx *sql.Tx, events []wal.E
 		if err := jsonv2.Unmarshal([]byte(ev.PlanJSON), &payload, jsonv2.RejectUnknownMembers(true)); err != nil {
 			return fmt.Errorf("decode wal plan (%s, %s): %w", k.target, k.ref, err)
 		}
-		canon, err := contract.CanonicalResources(payload.Resources...)
+		cp, err := CanonicalPlan(payload.Pins, payload.Stages, payload.Resources)
 		if err != nil {
-			return fmt.Errorf("validate wal plan resources (%s, %s): %w", k.target, k.ref, err)
-		}
-		ordered, err := driver.OrderStages(payload.Stages)
-		if err != nil {
-			return fmt.Errorf("validate wal plan stages (%s, %s): %w", k.target, k.ref, err)
-		}
-		pins := payload.Pins
-		if pins == nil {
-			pins = map[string]string{}
-		}
-		pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
-		if err != nil {
-			return fmt.Errorf("marshal reconciled plan pins: %w", err)
-		}
-		stagesJSON, err := jsonv2.Marshal(ordered, jsonv2.Deterministic(true))
-		if err != nil {
-			return fmt.Errorf("marshal reconciled plan stages: %w", err)
-		}
-		resJSON, err := marshalStringSlice(canon)
-		if err != nil {
-			return fmt.Errorf("marshal reconciled plan resources: %w", err)
+			return fmt.Errorf("validate wal plan (%s, %s): %w", k.target, k.ref, err)
 		}
 		ts := normalizeNow(ev.Time).Format(fixedTimeLayout)
-		if err := s.upsertPlanTx(ctx, tx, k.target, k.ref, string(pinsJSON), string(stagesJSON), resJSON, ts); err != nil {
+		if err := s.upsertPlanTx(ctx, tx, k.target, k.ref, cp.PinsJSON, cp.StagesJSON, cp.ResJSON, ts); err != nil {
 			return fmt.Errorf("reconcile saved plan (%s, %s): %w", k.target, k.ref, err)
 		}
 	}
