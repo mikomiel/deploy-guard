@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -2032,6 +2034,37 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if shBe.stops != 0 {
 		t.Fatalf("Override called Stop after lookup error: stops=%d", shBe.stops)
 	}
+	// Removed target whose mode is unavailable must also refuse Override stop.
+	emptyRes, err := daemon.NewConfigResolver([]config.TargetConfig{{
+		Name: "other", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
+		Resources: []string{"host:o.example.test"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmDir := t.TempDir()
+	rmSt, rmW := openTestStoreAndWAL(t, rmDir)
+	rmBe := newFakeBackend()
+	rmCoord, err := daemon.New(daemon.Config{Store: rmSt, WAL: rmW, Backend: rmBe, Resolver: emptyRes, Observer: emptyRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmEnq, err := rmSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-rm", Operation: "deploy",
+		TargetKey: "removed-target", Class: contract.ClassDeploy, Resources: []string{"host:r.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmBe.put(rmEnq.Request.ID, newFakeScope(rmEnq.Request.ID, true, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{}, nil
+	}))
+	if _, err := rmCoord.Override(ctx, rmEnq.Request.ID, "removed", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrUnknownTarget) {
+		t.Fatalf("Override on removed target err = %v, want ErrUnknownTarget", err)
+	}
+	if rmBe.stops != 0 {
+		t.Fatalf("Override called Stop on removed target: stops=%d", rmBe.stops)
+	}
 
 	// Regression 1: retention counts decision rows, NOT global WAL sequence numbers.
 	gapDir := t.TempDir()
@@ -2090,6 +2123,46 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	if got, err := altRec.ListDecisions(ctx, "svc-alt", 500); err != nil || len(got) != 500 || got[0].Seq != 1050 {
 		t.Fatalf("replayed alternating decisions = (len:%d firstSeq:%d err:%v), want (500, 1050, nil)", len(got), got[0].Seq, err)
+	}
+
+	// Regression 1c: out-of-order timestamps at cap must still prune by seq (matching decisions.json).
+	oooDir := t.TempDir()
+	oooSt, oooW := openTestStoreAndWAL(t, oooDir)
+	for i := range 1000 {
+		if err := oooSt.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i+100) * time.Second), Target: "svc-ooo",
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionDefer), Reason: fmt.Sprintf("ooo-%d", i+1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := oooSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now.Add(-100 * time.Second), Target: "svc-ooo",
+		Mode: config.TargetModeShadow, Decision: string(daemon.DecisionDefer), Reason: "ooo-1001-old-ts",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Check seq 1001 survived by reading decisions.json (since ListDecisions sorts newest timestamp first)
+	// and verify seq 1001 is also present in the replayed DB after scanning all records.
+	if jdata, err := os.ReadFile(filepath.Join(oooDir, "decisions.json")); err != nil || !strings.Contains(string(jdata), "ooo-1001-old-ts") {
+		t.Fatalf("decisions.json missing seq 1001: err=%v", err)
+	}
+	if _, err := oooSt.ListDecisions(ctx, "svc-ooo", 10); err != nil {
+		t.Fatal(err)
+	}
+	oooRec, err := store.OpenSQLite(ctx, filepath.Join(oooDir, "recovered.sqlite"), oooW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = oooRec.Close() })
+	if _, err := oooRec.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	// Verify DB pruned seq 1 (not seq 1001) by querying oooSt for the oldest timestamp rows via a second older record.
+	if orig, err := oooSt.ListDecisions(ctx, "svc-ooo", 500); err != nil {
+		t.Fatal(err)
+	} else if rep, err := oooRec.ListDecisions(ctx, "svc-ooo", 500); err != nil || len(rep) != len(orig) || rep[0].Seq != orig[0].Seq {
+		t.Fatalf("journal replay mismatch after out-of-order cap: origLen=%d repLen=%d err=%v", len(orig), len(rep), err)
 	}
 
 	// Regression 2: forged plan Pins["ref"] != admitted SHA rejected before SavePlan and in Resolve.

@@ -1196,8 +1196,17 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		if targetKey == "" {
 			return store.Request{}, fmt.Errorf("lookup target before override stop %s: %w", id, lookupErr)
 		}
-		if c.targetIsShadow(targetKey) {
-			return store.Request{}, fmt.Errorf("%w: %q override stop blocked", ErrShadowTarget, targetKey)
+		if mc, ok := c.resolver.(interface{ TargetMode(string) (string, bool) }); ok {
+			mode, found := mc.TargetMode(targetKey)
+			if !found {
+				return store.Request{}, fmt.Errorf("%w: %q mode unavailable; override stop blocked", ErrUnknownTarget, targetKey)
+			}
+			if mode == config.TargetModeShadow {
+				return store.Request{}, fmt.Errorf("%w: %q override stop blocked", ErrShadowTarget, targetKey)
+			}
+			if mode != config.TargetModeExecute {
+				return store.Request{}, fmt.Errorf("override stop blocked for %q: mode %q is not execute", targetKey, mode)
+			}
 		}
 		c.mu.Lock()
 		ov.guardRisk = true

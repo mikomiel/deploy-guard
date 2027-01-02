@@ -202,15 +202,19 @@ func (s *Store) upsertDecisionTx(ctx context.Context, tx *sql.Tx, entryID string
 	); err != nil {
 		return err
 	}
-	// Prune strictly by decision row count, ordered by timestamp and entry_id.
-	if err := s.execTx(
-		ctx, tx,
-		s.rebind(`DELETE FROM decision_records WHERE entry_id NOT IN (
-			SELECT entry_id FROM decision_records ORDER BY recorded_at DESC, entry_id DESC LIMIT ?
-		)`),
-		maxRetainedDecisions,
-	); err != nil {
-		return fmt.Errorf("prune decision records: %w", err)
+	// Prune standalone (dec-*) and WAL-embedded (wal-*) decisions strictly by
+	// insertion sequence (seq DESC), matching decisions.json and WAL order even
+	// when concurrent polls persist out-of-timestamp order.
+	for _, prefix := range []string{"dec-%", "wal-%"} {
+		if err := s.execTx(
+			ctx, tx,
+			s.rebind(`DELETE FROM decision_records WHERE entry_id LIKE ? AND entry_id NOT IN (
+				SELECT entry_id FROM decision_records WHERE entry_id LIKE ? ORDER BY seq DESC LIMIT ?
+			)`),
+			prefix, prefix, maxRetainedDecisions,
+		); err != nil {
+			return fmt.Errorf("prune decision records (%s): %w", prefix, err)
+		}
 	}
 	return nil
 }

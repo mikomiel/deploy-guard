@@ -499,6 +499,26 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 		return eRec, eErr
 	}
 	if mode == config.TargetModeShadow {
+		if hasBoundary {
+			if ep, ok := tr.enqueuer.(interface{ StoreEpoch() uint64 }); ok && ep.StoreEpoch() != epochBefore {
+				rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins, Decision: DecisionDefer, Reason: "store epoch changed during admission; retrying"}
+				rErr := tr.recordFor(target, &rec)
+				return rec, rErr
+			}
+			if tr.stateStore != nil {
+				curBoundary, bErr := tr.stateStore.LastSucceededRef(ctx, target.Name)
+				if bErr != nil {
+					rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins, Decision: DecisionDefer, Reason: "boundary recheck failed: " + bErr.Error()}
+					rErr := tr.recordFor(target, &rec)
+					return rec, errors.Join(bErr, rErr)
+				}
+				if curBoundary != rawLastDeployed {
+					rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins, Decision: DecisionDefer, Reason: "settle boundary changed during admission; retrying"}
+					rErr := tr.recordFor(target, &rec)
+					return rec, rErr
+				}
+			}
+		}
 		rec := DecisionRecord{
 			Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins,
 			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + adm.SelectedSHA,
