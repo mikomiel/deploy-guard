@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -350,11 +351,10 @@ func (r *daemonAPIReader) ListDecisions(ctx context.Context, targetKey string, l
 
 func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document, error) {
 	var (
-		active   []store.Request
-		lastBy   = make(map[string]string, len(r.targets))
-		heldBy   = make(map[string][]store.FailedDeploy, len(r.targets))
-		latestBy = make(map[string]store.Request, len(r.targets))
-		hasLat   = make(map[string]bool, len(r.targets))
+		active     []store.Request
+		lastBy     = make(map[string]string, len(r.targets))
+		heldBy     = make(map[string][]store.FailedDeploy, len(r.targets))
+		partialsBy = make(map[string][]store.Request, len(r.targets))
 	)
 	if err := r.coord.withHealthyStore(func(s *store.Store) error {
 		var err error
@@ -373,31 +373,27 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 				return err
 			}
 			heldBy[t.Name] = holds
-			lat, found, err := s.LatestTerminalRequestForTarget(ctx, t.Name)
+			partials, err := s.ListUnresolvedPartialsSinceLastSuccess(ctx, t.Name)
 			if err != nil {
 				return err
 			}
-			if found {
-				latestBy[t.Name] = lat
-				hasLat[t.Name] = true
-			}
+			partialsBy[t.Name] = partials
 		}
 		return nil
 	}); err != nil {
 		return delivery.Document{}, err
 	}
 
-	activeByTarget := make(map[string]store.Request, len(active))
+	activeByTarget := make(map[string][]store.Request, len(active))
 	for _, req := range active {
-		if _, exists := activeByTarget[req.TargetKey]; !exists {
-			activeByTarget[req.TargetKey] = req
-		}
+		activeByTarget[req.TargetKey] = append(activeByTarget[req.TargetKey], req)
 	}
 	docOK := true
 	targets := make(map[string]delivery.TargetStatus, len(r.targets))
 	for _, t := range r.targets {
 		lastRef := lastBy[t.Name]
-		actReq, hasAct := activeByTarget[t.Name]
+		actReqs := activeByTarget[t.Name]
+		partials := partialsBy[t.Name]
 		autoMode := delivery.AutomationManual
 		timerEnabled := false
 		timerActive := false
@@ -407,9 +403,10 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 			if t.EffectiveMode() == config.TargetModeExecute {
 				autoMode = delivery.AutomationAutomatic
 			} else {
-				// Shadow triggers actively poll without applying changes; do not
-				// misreport them as manual/disabled.
+				// Shadow triggers actively poll without applying changes; mark
+				// automation unknown and clear docOK so ValidateDocument accepts it.
 				autoMode = delivery.AutomationUnknown
+				docOK = false
 			}
 		}
 		readState := delivery.ReadStateOK
@@ -427,11 +424,50 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 			}
 		}
 		var (
-			pending       *delivery.PendingAttempt
-			waitingReason *delivery.WaitingReason
-			owedEffects   []string
+			pending         *delivery.PendingAttempt
+			activeRef       string
+			waitingReason   *delivery.WaitingReason
+			owedEffects     []string
+			incompleteHosts []string
 		)
-		if hasAct {
+		if len(partials) > 0 {
+			owedSet := make(map[string]bool)
+			hostSet := make(map[string]bool)
+			for _, pr := range partials {
+				if activeRef == "" && pr.DeployRef != "" && isGitSHA(pr.DeployRef) {
+					activeRef = pr.DeployRef
+				}
+				for _, u := range pr.UnresolvedPlans {
+					owedSet[u] = true
+				}
+				for _, res := range pr.Resources {
+					hostSet[res] = true
+				}
+			}
+			for u := range owedSet {
+				owedEffects = append(owedEffects, u)
+			}
+			for h := range hostSet {
+				incompleteHosts = append(incompleteHosts, h)
+			}
+			slices.Sort(owedEffects)
+			slices.Sort(incompleteHosts)
+			wr := delivery.WaitingIncompleteHosts
+			waitingReason = &wr
+			msg := fmt.Sprintf("%d partial/unresolved deploy(s) since last success", len(partials))
+			readState = delivery.ReadStateUnknown
+			detail = &msg
+			docOK = false
+		}
+		if len(actReqs) > 1 {
+			msg := fmt.Sprintf("%d concurrent active requests cannot be represented in a single pending slot", len(actReqs))
+			readState = delivery.ReadStateUnknown
+			detail = &msg
+			docOK = false
+			wr := delivery.WaitingPendingAttempt
+			waitingReason = &wr
+		} else if len(actReqs) == 1 {
+			actReq := actReqs[0]
 			if actReq.DeployRef != "" {
 				if isGitSHA(actReq.DeployRef) {
 					pending = &delivery.PendingAttempt{
@@ -446,22 +482,16 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 					docOK = false
 				}
 			}
-			wr := delivery.WaitingPendingAttempt
-			waitingReason = &wr
+			if waitingReason == nil {
+				wr := delivery.WaitingPendingAttempt
+				waitingReason = &wr
+			}
 			if actReq.State == contract.StateUncertain {
 				msg := "active request is uncertain; observation or override required"
 				readState = delivery.ReadStateUnknown
 				detail = &msg
 				docOK = false
 			}
-		} else if hasLat[t.Name] && (latestBy[t.Name].State == contract.StatePartial || len(latestBy[t.Name].UnresolvedPlans) > 0) {
-			wr := delivery.WaitingIncompleteHosts
-			waitingReason = &wr
-			owedEffects = latestBy[t.Name].UnresolvedPlans
-			msg := "latest terminal deploy is partial or has unresolved plans"
-			readState = delivery.ReadStateUnknown
-			detail = &msg
-			docOK = false
 		}
 		if waitingReason == nil && len(heldBy[t.Name]) > 0 {
 			wr := delivery.WaitingFailedDeploy
@@ -472,12 +502,14 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 			}
 		}
 		targets[t.Name] = delivery.TargetStatus{
-			ReadState:     readState,
-			Detail:        detail,
-			Releases:      releases,
-			Pending:       pending,
-			WaitingReason: waitingReason,
-			OwedEffects:   owedEffects,
+			ReadState:       readState,
+			Detail:          detail,
+			Releases:        releases,
+			Pending:         pending,
+			ActiveRef:       activeRef,
+			WaitingReason:   waitingReason,
+			IncompleteHosts: incompleteHosts,
+			OwedEffects:     owedEffects,
 			Automation: delivery.AutomationState{
 				Mode:         autoMode,
 				TimerEnabled: &timerEnabled,
