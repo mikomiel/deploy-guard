@@ -353,7 +353,7 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 					Date string `json:"date"`
 				} `json:"committer"`
 			} `json:"commit"`
-			Parents []struct {
+			Parents *[]struct {
 				SHA string `json:"sha"`
 			} `json:"parents"`
 		}
@@ -365,12 +365,12 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 		}
 		for _, it := range raw {
 			ts, err := time.Parse(time.RFC3339Nano, it.Commit.Committer.Date)
-			if !validSHA(it.SHA) || err != nil || seen[it.SHA] {
+			if !validSHA(it.SHA) || err != nil || seen[it.SHA] || it.Parents == nil {
 				return nil, ErrBadSchema
 			}
 			seen[it.SHA] = true
-			ps := make([]string, len(it.Parents))
-			for i, p := range it.Parents {
+			ps := make([]string, len(*it.Parents))
+			for i, p := range *it.Parents {
 				if !validSHA(p.SHA) {
 					return nil, ErrBadSchema
 				}
@@ -408,7 +408,7 @@ func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]C
 					Date string `json:"date"`
 				} `json:"committer"`
 			} `json:"commit"`
-			Parents []struct {
+			Parents *[]struct {
 				SHA string `json:"sha"`
 			} `json:"parents"`
 		} `json:"commits"`
@@ -419,32 +419,36 @@ func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]C
 	if raw.Commits == nil || raw.TotalCommits == nil || *raw.TotalCommits < 0 {
 		return nil, ErrBadSchema
 	}
-	if raw.Status != "" {
-		switch raw.Status {
-		case "ahead", "behind", "identical", "diverged":
-		default:
-			return nil, ErrBadSchema
-		}
-	}
 	if *raw.TotalCommits != len(raw.Commits) {
 		return nil, fmt.Errorf("%w: compare truncated (%d of %d commits)", ErrUnavailable, len(raw.Commits), *raw.TotalCommits)
 	}
-	if len(raw.Commits) == 0 {
-		if raw.Status == "ahead" || raw.Status == "diverged" {
+	switch raw.Status {
+	case "identical", "behind":
+		if *raw.TotalCommits != 0 || len(raw.Commits) != 0 {
 			return nil, ErrBadSchema
 		}
 		return []CommitInfo{}, nil
+	case "ahead", "diverged":
+		if *raw.TotalCommits == 0 || len(raw.Commits) == 0 {
+			return nil, ErrBadSchema
+		}
+	case "":
+		if len(raw.Commits) == 0 {
+			return []CommitInfo{}, nil
+		}
+	default:
+		return nil, ErrBadSchema
 	}
 	seen := make(map[string]bool, len(raw.Commits))
 	out := make([]CommitInfo, 0, len(raw.Commits))
 	for _, it := range raw.Commits {
 		ts, err := time.Parse(time.RFC3339Nano, it.Commit.Committer.Date)
-		if !validSHA(it.SHA) || err != nil || seen[it.SHA] {
+		if !validSHA(it.SHA) || err != nil || seen[it.SHA] || it.Parents == nil {
 			return nil, ErrBadSchema
 		}
 		seen[it.SHA] = true
-		ps := make([]string, len(it.Parents))
-		for i, p := range it.Parents {
+		ps := make([]string, len(*it.Parents))
+		for i, p := range *it.Parents {
 			if !validSHA(p.SHA) {
 				return nil, ErrBadSchema
 			}

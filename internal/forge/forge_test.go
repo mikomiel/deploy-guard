@@ -482,4 +482,37 @@ func TestCompareCommits(t *testing.T) {
 	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
 		t.Fatalf("missing head err = %v, want ErrBadSchema", err)
 	}
+	// Contradictory status/count responses fail closed.
+	for _, bad := range []string{
+		fmt.Sprintf(`{"status":"identical","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB),
+		fmt.Sprintf(`{"status":"behind","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB),
+		`{"status":"ahead","total_commits":0,"commits":[]}`,
+		fmt.Sprintf(`{"status":"ahead","total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":null}]}`, shaB),
+	} {
+		body = bad
+		if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+			t.Fatalf("bad compare %s err = %v, want ErrBadSchema", bad, err)
+		}
+	}
+}
+
+func TestCommitsRequiresExplicitParents(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		wri(w, 200, body)
+	}))
+	defer srv.Close()
+	c, err := NewGitHubClient(Config{BaseURL: srv.URL, Owner: "org", Repo: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		fmt.Sprintf(`[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}}}]`, shaA),
+		fmt.Sprintf(`[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":null}]`, shaA),
+	} {
+		body = bad
+		if _, err := c.Commits(context.Background(), shaA, 1); !errors.Is(err, ErrBadSchema) {
+			t.Fatalf("Commits %s err = %v, want ErrBadSchema", bad, err)
+		}
+	}
 }

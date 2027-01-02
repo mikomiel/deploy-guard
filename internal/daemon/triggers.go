@@ -78,6 +78,12 @@ type TriggerConfig struct {
 
 // TriggerRunner polls forge_poll and periodic_plan targets and enqueues work
 // deterministically without stopping the daemon on transient target errors.
+type firstSeenEntry struct {
+	repo string
+	head string
+	at   time.Time
+}
+
 type TriggerRunner struct {
 	targets         []config.TargetConfig
 	enqueuer        Enqueuer
@@ -90,7 +96,7 @@ type TriggerRunner struct {
 	nowFn           func() time.Time
 	mu              sync.Mutex
 	forgeClients    map[string]forge.Client
-	firstUndeployed map[string]time.Time
+	firstUndeployed map[string]firstSeenEntry
 }
 
 // NewTriggerRunner constructs a TriggerRunner for targets declaring a trigger.
@@ -147,7 +153,7 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 		logger:          logger,
 		nowFn:           nowFn,
 		forgeClients:    make(map[string]forge.Client),
-		firstUndeployed: make(map[string]time.Time),
+		firstUndeployed: make(map[string]firstSeenEntry),
 	}, nil
 }
 
@@ -345,7 +351,7 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			tr.record(rec)
 			return rec, nil
 		}
-		newest, oldest, truncated, empty, err := readSettleSpan(ctx, fc, head.SHA, lastDeployed, fcfg.MaxDelaySeconds > 0)
+		newest, oldest, truncated, empty, seenSHAs, err := readSettleSpan(ctx, fc, head.SHA, lastDeployed, fcfg.MaxDelaySeconds > 0)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
 			tr.record(rec)
@@ -359,16 +365,17 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			tr.record(rec)
 			return rec, nil
 		}
+		repoKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch
 		tr.mu.Lock()
 		if truncated {
-			// Retain earliest observed timestamp when history exceeds the walk cap
-			// so continuous merges cannot move the cap forward, and set newest = now
-			// so ordinary settle readiness cannot fire while parents remain unfetched.
-			if prev, ok := tr.firstUndeployed[target.Name]; ok && prev.Before(oldest) {
-				oldest = prev
-			} else {
-				tr.firstUndeployed[target.Name] = oldest
+			// Retain earliest observed timestamp only when repo/branch match and
+			// continuity from the prior head is proven in the returned commit page,
+			// so a force-push before first deploy cannot carry over a stale timestamp.
+			prev, ok := tr.firstUndeployed[target.Name]
+			if ok && prev.repo == repoKey && (prev.head == head.SHA || seenSHAs[prev.head]) && prev.at.Before(oldest) {
+				oldest = prev.at
 			}
+			tr.firstUndeployed[target.Name] = firstSeenEntry{repo: repoKey, head: head.SHA, at: oldest}
 			newest = now
 		} else {
 			delete(tr.firstUndeployed, target.Name)
@@ -642,19 +649,19 @@ type commitComparer interface {
 // When lastDeployed is non-empty, it delegates exact set difference to the forge
 // compare endpoint (no bounded client-side DAG walk). When lastDeployed is empty
 // (first deploy), it inspects one page and flags truncation for capped bootstrap.
-func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string, allowCappedBootstrap bool) (newest, oldest time.Time, truncated, empty bool, err error) {
+func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string, allowCappedBootstrap bool) (newest, oldest time.Time, truncated, empty bool, seenSHAs map[string]bool, err error) {
 	var commits []forge.CommitInfo
 	if lastDeployed != "" {
 		cmp, ok := fc.(commitComparer)
 		if !ok {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("forge client lacks CompareCommits for settle boundary %s", lastDeployed)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("forge client lacks CompareCommits for settle boundary %s", lastDeployed)
 		}
 		commits, err = cmp.CompareCommits(ctx, lastDeployed, headSHA)
 		if err != nil {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("compare commits unavailable: %w", err)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("compare commits unavailable: %w", err)
 		}
 		if len(commits) == 0 {
-			return time.Time{}, time.Time{}, false, true, nil
+			return time.Time{}, time.Time{}, false, true, nil, nil
 		}
 		foundHead := false
 		for _, c := range commits {
@@ -664,24 +671,24 @@ func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			}
 		}
 		if !foundHead {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("compare commits missing requested head %s", headSHA)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("compare commits missing requested head %s", headSHA)
 		}
 	} else {
 		commits, err = fc.Commits(ctx, headSHA, settleCommitPageLen)
 		if err != nil {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("commits unavailable: %w", err)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("commits unavailable: %w", err)
 		}
 		if len(commits) == 0 {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
 		}
-		seenSHA := make(map[string]bool, len(commits))
+		seenSHAs = make(map[string]bool, len(commits))
 		for _, c := range commits {
-			seenSHA[c.SHA] = true
+			seenSHAs[c.SHA] = true
 		}
 		hasExternalParent := false
 		for _, c := range commits {
 			for _, p := range c.ParentSHAs {
-				if p != "" && !seenSHA[p] {
+				if p != "" && !seenSHAs[p] {
 					hasExternalParent = true
 					break
 				}
@@ -692,14 +699,14 @@ func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		}
 		if hasExternalParent {
 			if !allowCappedBootstrap {
-				return time.Time{}, time.Time{}, false, false, fmt.Errorf("settle bootstrap incomplete for %s without max_delay_seconds", headSHA)
+				return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("settle bootstrap incomplete for %s without max_delay_seconds", headSHA)
 			}
 			truncated = true
 		}
 	}
 	for _, c := range commits {
 		if c.CommittedAt.IsZero() {
-			return time.Time{}, time.Time{}, false, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
+			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
 		}
 		ts := c.CommittedAt.UTC()
 		if newest.IsZero() {
@@ -714,5 +721,5 @@ func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			}
 		}
 	}
-	return newest, oldest, truncated, false, nil
+	return newest, oldest, truncated, false, seenSHAs, nil
 }
