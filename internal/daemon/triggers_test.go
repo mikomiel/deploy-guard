@@ -1176,4 +1176,58 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if ycRec, ycErr := trYC.PollOnce(ctx, youngCapTarget); ycErr != nil || ycRec.Decision != daemon.DecisionDefer {
 		t.Fatalf("capped first-deploy before max_delay = (%+v, %v), want defer", ycRec, ycErr)
 	}
+
+	// 14. Shared ancestor P of lastDeployed L and side-branch U must be excluded from Ancestors(head) \ Ancestors(L).
+	const shM = "1212121212121212121212121212121212121212"
+	const shL = "3434343434343434343434343434343434343434"
+	const shU = "5656565656565656565656565656565656565656"
+	const shP = "7878787878787878787878787878787878787878"
+	shDir := t.TempDir()
+	shSt, _ := openTestStoreAndWAL(t, shDir)
+	seedSH, err := shSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed-sh", IdempotencyKey: "seed-sh", Operation: "deploy", TargetKey: "svc-sh",
+		DeployRef: shL, Class: contract.ClassDeploy, Resources: []string{"host:sh.example.test"}, Now: now.Add(-10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shSt.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shSt.MarkStarted(ctx, seedSH.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shSt.Complete(ctx, store.CompleteInput{
+		RequestID: seedSH.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(-9 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	shTarget := config.TargetConfig{
+		Name: "svc-sh", DriverCommand: "/usr/libexec/deploy-guard/drivers/sh", Resources: []string{"host:sh.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
+		},
+	}
+	shFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: shM},
+		summary: forge.CheckSummary{Ref: shM, Verdict: contract.VerdictPass},
+		commits: []forge.CommitInfo{
+			{SHA: shM, CommittedAt: now.Add(-10 * time.Second), ParentSHAs: []string{shL, shU}},
+			{SHA: shU, CommittedAt: now.Add(-20 * time.Second), ParentSHAs: []string{shP}},
+			{SHA: shL, CommittedAt: now.Add(-500 * time.Second), ParentSHAs: []string{shP}},
+			{SHA: shP, CommittedAt: now.Add(-2000 * time.Second)},
+		},
+	}
+	trSH, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{shTarget}, Enqueuer: shSt, StateStore: shSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return shFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shRec, shErr := trSH.PollOnce(ctx, shTarget); shErr != nil || shRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("shared ancient deployed ancestor triggered cap early = (%+v, %v), want defer", shRec, shErr)
+	}
 }

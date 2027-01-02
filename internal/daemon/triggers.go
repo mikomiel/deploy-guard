@@ -650,6 +650,7 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 
 	queue := []string{headSHA}
 	queued := map[string]bool{headSHA: true}
+	cand := make(map[string]forge.CommitInfo)
 	foundBoundary := lastDeployed == ""
 	limitHit := false
 
@@ -663,12 +664,10 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		c, ok := bySHA[sha]
 		if !ok {
 			if limitHit {
-				// Already hit page cap during bootstrap; continue draining
-				// every fetched node in queue so newer queued parents still update newest.
 				continue
 			}
 			if ferr := fetch(sha); ferr != nil {
-				if errors.Is(ferr, errSettleLimit) && lastDeployed == "" && allowCappedBootstrap && !newest.IsZero() {
+				if errors.Is(ferr, errSettleLimit) && lastDeployed == "" && allowCappedBootstrap && len(cand) > 0 {
 					limitHit = true
 					continue
 				}
@@ -678,6 +677,55 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			if !ok {
 				return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete: commit %s unavailable", sha)
 			}
+		}
+		cand[sha] = c
+		for _, parent := range c.ParentSHAs {
+			if parent == "" || queued[parent] {
+				continue
+			}
+			if lastDeployed != "" && parent == lastDeployed {
+				foundBoundary = true
+				continue
+			}
+			queued[parent] = true
+			queue = append(queue, parent)
+		}
+	}
+	if !limitHit && !foundBoundary {
+		return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
+	}
+
+	// Exclude Ancestors(lastDeployed) so shared ancestors reached via a side
+	// branch cannot distort oldest (premature max_delay cap) or newest.
+	deployed := make(map[string]bool)
+	if lastDeployed != "" {
+		if _, haveL := bySHA[lastDeployed]; !haveL && pagesUsed < maxSettlePages {
+			if ferr := fetch(lastDeployed); ferr != nil && !errors.Is(ferr, errSettleLimit) {
+				return time.Time{}, time.Time{}, false, fmt.Errorf("deployed boundary %s unavailable: %w", lastDeployed, ferr)
+			}
+		}
+		depQ := []string{lastDeployed}
+		deployed[lastDeployed] = true
+		for len(depQ) > 0 {
+			sha := depQ[0]
+			depQ = depQ[1:]
+			c, ok := bySHA[sha]
+			if !ok {
+				continue
+			}
+			for _, parent := range c.ParentSHAs {
+				if parent == "" || deployed[parent] {
+					continue
+				}
+				deployed[parent] = true
+				depQ = append(depQ, parent)
+			}
+		}
+	}
+
+	for sha, c := range cand {
+		if deployed[sha] {
+			continue
 		}
 		if c.CommittedAt.IsZero() {
 			return time.Time{}, time.Time{}, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
@@ -694,26 +742,12 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 				oldest = ts
 			}
 		}
-		for _, parent := range c.ParentSHAs {
-			if parent == "" || queued[parent] {
-				continue
-			}
-			if lastDeployed != "" && parent == lastDeployed {
-				foundBoundary = true
-				continue
-			}
-			queued[parent] = true
-			queue = append(queue, parent)
-		}
 	}
 	if newest.IsZero() {
 		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
 	}
 	if limitHit {
 		return newest, oldest, true, nil
-	}
-	if !foundBoundary {
-		return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
 	}
 	return newest, oldest, false, nil
 }
