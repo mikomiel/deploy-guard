@@ -36,7 +36,22 @@ type Config struct {
 	StateDir string         `toml:"state_dir"`
 	WALPath  string         `toml:"wal_path"`
 	Store    StoreConfig    `toml:"store"`
+	API      *APIConfig     `toml:"api"`
 	Targets  []TargetConfig `toml:"targets"`
+}
+
+const (
+	ClientRoleAgent    = "agent"
+	ClientRoleOperator = "operator"
+)
+
+// APIConfig configures the optional read-only mutual-TLS daemon API.
+type APIConfig struct {
+	Listen         string            `toml:"listen"`
+	CertFile       string            `toml:"cert_file"`
+	KeyFile        string            `toml:"key_file"`
+	CAFile         string            `toml:"ca_file"`
+	AllowedClients map[string]string `toml:"allowed_clients"`
 }
 
 // StoreConfig selects the durable queue store backend.
@@ -195,6 +210,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: unsupported store.driver %q (want %q or %q)", c.Store.Driver, StoreDriverSQLite, StoreDriverPostgres)
 	}
+	if c.API != nil {
+		if err := validateAPI(c.API); err != nil {
+			return err
+		}
+	}
 	if len(c.Targets) == 0 {
 		return fmt.Errorf("config: at least one target is required")
 	}
@@ -240,6 +260,33 @@ func (c *Config) Validate() error {
 			if err := validateTrigger(i, t.Trigger); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func validateAPI(a *APIConfig) error {
+	if !validPathText(a.Listen) || !strings.Contains(a.Listen, ":") {
+		return fmt.Errorf("config: api.listen must be a valid host:port address")
+	}
+	if err := requireAbsPath("api.cert_file", a.CertFile); err != nil {
+		return err
+	}
+	if err := requireAbsPath("api.key_file", a.KeyFile); err != nil {
+		return err
+	}
+	if err := requireAbsPath("api.ca_file", a.CAFile); err != nil {
+		return err
+	}
+	if len(a.AllowedClients) == 0 {
+		return fmt.Errorf("config: api.allowed_clients must declare at least one client identity")
+	}
+	for id, role := range a.AllowedClients {
+		if !validName(id) {
+			return fmt.Errorf("config: api.allowed_clients contains invalid identity %q", id)
+		}
+		if role != ClientRoleAgent && role != ClientRoleOperator {
+			return fmt.Errorf("config: api.allowed_clients[%q] must be %q or %q, got %q", id, ClientRoleAgent, ClientRoleOperator, role)
 		}
 	}
 	return nil

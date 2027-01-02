@@ -2342,3 +2342,136 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionSeqFloorHealthAndPlanOutcomes(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	// H1: Removing decisions.json while decision_records holds dec-* rows must
+	// advance from DB max(seq)+1 without overwriting or silently dropping records.
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+	for i := range 2 {
+		if err := st.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i) * time.Second), Target: "svc-h1",
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: fmt.Sprintf("before-%d", i+1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "decisions.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordDecision(ctx, store.DecisionRecord{
+		Time: now.Add(2 * time.Second), Target: "svc-h1",
+		Mode: config.TargetModeShadow, Decision: string(daemon.DecisionEnqueue), Reason: "after-reset",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.ListDecisions(ctx, "svc-h1", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Seq != 3 || got[0].Reason != "after-reset" || got[2].Seq != 1 || got[2].Reason != "before-1" {
+		t.Fatalf("decisions after journal removal = %+v, want seqs [3,2,1] preserving before-1 and adding after-reset", got)
+	}
+
+	// M5: Validation errors and pre-canceled contexts in Coordinator.RecordDecision
+	// must not mark the coordinator unhealthy.
+	target := config.TargetConfig{
+		Name: "svc-m5", Mode: config.TargetModeShadow,
+		DriverCommand: "/usr/libexec/deploy-guard/drivers/m5",
+		Resources:     []string{"host:m5.example.test"},
+	}
+	res, err := daemon.NewConfigResolver([]config.TargetConfig{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := daemon.New(daemon.Config{
+		Store: st, WAL: w, Backend: &fakeBackend{}, Resolver: res,
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.RecordDecision(ctx, store.DecisionRecord{Target: "", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip)}); !errors.Is(err, store.ErrInvalidRequest) {
+		t.Fatalf("invalid RecordDecision err = %v, want ErrInvalidRequest", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := coord.RecordDecision(canceledCtx, store.DecisionRecord{Target: "svc-m5", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled RecordDecision err = %v, want context.Canceled", err)
+	}
+	if snap, err := coord.Snapshot(ctx); err != nil || !snap.Healthy || snap.NeedsReconcile {
+		t.Fatalf("coordinator after validation/cancel RecordDecision = (%+v, %v), want healthy", snap, err)
+	}
+
+	// M1: Non-ok plan outcomes must map refused/invalid_request to refuse and
+	// report accurate reasons instead of "without explicit stages".
+	planTarget := config.TargetConfig{
+		Name: "svc-m1", Mode: config.TargetModeShadow,
+		DriverCommand: "/usr/libexec/deploy-guard/drivers/m1",
+		Resources:     []string{"host:m1.example.test"},
+		Trigger:       &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"},
+	}
+	cases := []struct {
+		name       string
+		resp       driver.Response
+		wantDec    daemon.DecisionKind
+		wantReason string
+	}{
+		{
+			name: "refused",
+			resp: driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan,
+				Outcome: contract.OutcomeRefused, Summary: "target locked",
+				Stages: []driver.StageSpec{},
+			},
+			wantDec: daemon.DecisionRefuse, wantReason: `plan outcome "refused": target locked`,
+		},
+		{
+			name: "invalid_request",
+			resp: driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan,
+				Outcome: contract.OutcomeInvalidRequest, Code: "bad_pin",
+			},
+			wantDec: daemon.DecisionRefuse, wantReason: `plan outcome "invalid_request": bad_pin`,
+		},
+		{
+			name: "uncertain",
+			resp: driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan,
+				Outcome: contract.OutcomeUncertain,
+			},
+			wantDec: daemon.DecisionDefer, wantReason: `plan outcome "uncertain"`,
+		},
+		{
+			name: "ok_nil_stages",
+			resp: driver.Response{
+				Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan,
+				Outcome: contract.OutcomeOK,
+			},
+			wantDec: daemon.DecisionDefer, wantReason: `plan outcome "ok" without explicit stages`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			drv := &fakePlanDriver{resp: tc.resp}
+			tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+				Targets: []config.TargetConfig{planTarget}, Enqueuer: st, StateStore: st,
+				PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
+				Now:           func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := tr.PollOnce(ctx, planTarget)
+			if err == nil || rec.Decision != tc.wantDec || rec.Reason != tc.wantReason {
+				t.Fatalf("PollOnce(%s) = (dec:%s reason:%q err:%v), want (%s, %q, non-nil err)", tc.name, rec.Decision, rec.Reason, err, tc.wantDec, tc.wantReason)
+			}
+		})
+	}
+}
