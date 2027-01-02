@@ -2,7 +2,10 @@ package daemon
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,14 +21,27 @@ import (
 // ConfigResolver implements TargetResolver and Observer from validated TOML
 // target configuration without shell interpolation or PATH lookup.
 type ConfigResolver struct {
-	targets map[string]config.TargetConfig
-	baseEnv func() []string
+	targets   map[string]config.TargetConfig
+	baseEnv   func() []string
+	planStore interface {
+		GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error)
+	}
 }
 
 var (
 	_ TargetResolver = (*ConfigResolver)(nil)
 	_ Observer       = (*ConfigResolver)(nil)
 )
+
+// SetPlanStore attaches a persisted plan store so Resolve verifies and binds
+// the exact pins, stages, and resources evaluated during periodic_plan triggering.
+func (r *ConfigResolver) SetPlanStore(ps interface {
+	GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error)
+}) {
+	if r != nil {
+		r.planStore = ps
+	}
+}
 
 // NewConfigResolver validates targets and constructs a ConfigResolver.
 func NewConfigResolver(targets []config.TargetConfig) (*ConfigResolver, error) {
@@ -102,8 +118,9 @@ func (r *ConfigResolver) ExecDriverFor(targetKey string) (*driver.ExecDriver, er
 	}, nil
 }
 
-// Resolve maps req to an absolute-path ExecSpec and driver.Request.
-func (r *ConfigResolver) Resolve(_ context.Context, req store.Request) (TargetSpec, error) {
+// Resolve maps req to an absolute-path ExecSpec and driver.Request using the
+// immutable reserved req.Resources and fail-closed plan binding.
+func (r *ConfigResolver) Resolve(ctx context.Context, req store.Request) (TargetSpec, error) {
 	t, ok := r.Target(req.TargetKey)
 	if !ok {
 		return TargetSpec{}, fmt.Errorf("%w: %q", ErrUnknownTarget, req.TargetKey)
@@ -116,9 +133,47 @@ func (r *ConfigResolver) Resolve(_ context.Context, req store.Request) (TargetSp
 		}
 		resources = canon
 	}
-	var pins map[string]string
+	var (
+		pins   map[string]string
+		params map[string]jsontext.Value
+	)
 	if req.DeployRef != "" {
 		pins = map[string]string{"ref": req.DeployRef}
+	}
+	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
+		if r.planStore == nil || req.DeployRef == "" {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: saved plan store or ref missing", req.ID)
+		}
+		plan, found, err := r.planStore.GetPlan(ctx, req.TargetKey, req.DeployRef)
+		if err != nil {
+			return TargetSpec{}, fmt.Errorf("load saved plan for %q (%s): %w", req.TargetKey, req.DeployRef, err)
+		}
+		if !found {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: saved plan (%s, %s) missing", req.ID, req.TargetKey, req.DeployRef)
+		}
+		if !slices.Equal(plan.Resources, resources) {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: saved plan resources %v != reserved %v", req.ID, plan.Resources, resources)
+		}
+		ordered, err := driver.OrderStages(plan.Stages)
+		if err != nil {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: invalid saved stages: %w", req.ID, err)
+		}
+		stagesJSON, err := jsonv2.Marshal(ordered, jsonv2.Deterministic(true))
+		if err != nil {
+			return TargetSpec{}, fmt.Errorf("marshal planned stages for %q: %w", req.ID, err)
+		}
+		pins = maps.Clone(plan.Pins)
+		if pins == nil {
+			pins = map[string]string{}
+		}
+		if existingDigest, hasDigest := pins["plan_digest"]; hasDigest && existingDigest != req.DeployRef {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: reserved pin plan_digest collides with %q", req.ID, req.DeployRef)
+		}
+		pins["plan_digest"] = req.DeployRef
+		if _, hasRef := pins["ref"]; !hasRef {
+			pins["ref"] = req.DeployRef
+		}
+		params = map[string]jsontext.Value{"planned_stages": jsontext.Value(stagesJSON)}
 	}
 	return TargetSpec{
 		Exec: scope.ExecSpec{
@@ -134,6 +189,7 @@ func (r *ConfigResolver) Resolve(_ context.Context, req store.Request) (TargetSp
 			Target:    req.TargetKey,
 			Resources: resources,
 			Pins:      pins,
+			Params:    params,
 		},
 		Ref: req.DeployRef,
 	}, nil

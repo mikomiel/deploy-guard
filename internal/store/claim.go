@@ -459,6 +459,7 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 			req.Class == contract.ClassDeploy &&
 			req.DeployRef != "" &&
 			(t.state == contract.StateFailed || t.state == contract.StatePartial)
+		var termSeq uint64
 		if t.kind != "" && s.wal != nil {
 			ev := wal.Event{Time: now, Kind: t.kind, RequestID: t.id, State: t.state, Outcome: t.outcome, Reason: t.reason, UnresolvedPlans: t.plans}
 			if t.kind == wal.EventTerminal && t.sup != "" {
@@ -488,9 +489,11 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 			} else if t.kind == wal.EventOverride {
 				ev.UnresolvedPlans = req.UnresolvedPlans
 			}
-			if _, err := s.wal.Append(ctx, ev); err != nil {
+			appended, err := s.wal.Append(ctx, ev)
+			if err != nil {
 				return err
 			}
+			termSeq = appended.Seq
 		}
 		q, a := "UPDATE requests SET state=?, outcome=?, reason=?, superseded_by=?, updated_at=? WHERE id=?", []any{string(t.state), string(t.outcome), t.reason, req.SupersededBy, ts, t.id}
 		if t.sup != "" {
@@ -523,6 +526,11 @@ func (s *Store) apply(ctx context.Context, t trans) (Request, error) {
 				req.TargetKey, req.DeployRef, fdReason, t.id, ts,
 			); err != nil {
 				return fmt.Errorf("record failed deploy: %w", err)
+			}
+		}
+		if t.kind == wal.EventTerminal && t.state == contract.StateSucceeded && req.Class == contract.ClassDeploy && req.DeployRef != "" {
+			if err := s.recordLastSucceededTx(ctx, tx, req.TargetKey, req.DeployRef, termSeq); err != nil {
+				return err
 			}
 		}
 		req.State, req.Outcome, req.Reason, req.UpdatedAt = t.state, t.outcome, t.reason, now

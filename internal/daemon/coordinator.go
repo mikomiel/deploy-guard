@@ -1014,7 +1014,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		RequestID: req.ID,
 		State:     contract.StateRunning,
 	})
-	c.startWatcher(c.runCtxOr(ctx), req, handle, false)
+	c.startWatcher(c.runCtxOr(ctx), req, handle, false, nil)
 	return true, nil
 }
 
@@ -1040,7 +1040,7 @@ func prepareDriverRequest(dreq driver.Request, req store.Request) driver.Request
 	return dreq
 }
 
-func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, handle ScopeHandle, viaReconcile bool) {
+func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, handle ScopeHandle, viaReconcile bool, reconcileDone <-chan struct{}) {
 	c.mu.Lock()
 	if _, exists := c.watchers[req.ID]; exists {
 		c.mu.Unlock()
@@ -1066,6 +1066,13 @@ func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, 
 			// Leave detached scope alive for the next daemon restart.
 			return
 		}
+		if reconcileDone != nil {
+			select {
+			case <-reconcileDone:
+			case <-watchCtx.Done():
+				return
+			}
+		}
 		c.mu.Lock()
 		ov := c.overriding[req.ID]
 		if ov != nil {
@@ -1075,7 +1082,7 @@ func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, 
 		if ov != nil {
 			return
 		}
-		if _, err := c.finalizeRunResult(watchCtx, req, res, waitErr, viaReconcile); err != nil {
+		if _, err := c.finalizeRunResult(watchCtx, req, res, waitErr, viaReconcile, false); err != nil {
 			c.markUnhealthy()
 		}
 	}()
@@ -1362,8 +1369,213 @@ func mapRunResult(req store.Request, res scope.RunResult, waitErr error) mappedR
 	}
 }
 
-func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
+// withWALWrite executes a WAL-first Store write under walMu -> storeMu.RLock -> mu,
+// marking the coordinator unhealthy if the WAL advances or ErrReconcileRequired
+// is returned so subsequent reads never observe a stale database snapshot.
+func (c *Coordinator) withWALWrite(fn func(*store.Store) error) error {
+	var err error
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
+		err = fn(s)
+	})
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
+	return err
+}
+
+// SavePlan persists a canonical plan through the active Store under
+// walMu -> storeMu.RLock -> mu, failing closed until reconciled.
+func (c *Coordinator) SavePlan(ctx context.Context, p store.SavedPlan) error {
+	return c.withWALWrite(func(s *store.Store) error {
+		return s.SavePlan(ctx, p)
+	})
+}
+
+// StoreEpoch returns the monotonically increasing store-swap generation.
+func (c *Coordinator) StoreEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.storeEpoch
+}
+
+func (c *Coordinator) withHealthyStore(fn func(*store.Store) error) error {
+	var err error
+	c.walMu.Lock()
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
+		err = fn(s)
+	})
+	c.walMu.Unlock()
+	return err
+}
+
+// GetPlan reads a saved plan from the active reconciled Store.
+func (c *Coordinator) GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error) {
+	var (
+		p     store.SavedPlan
+		found bool
+	)
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		p, found, qErr = s.GetPlan(ctx, targetKey, ref)
+		return qErr
+	})
+	return p, found, err
+}
+
+// GetSettleOrigin reads the durable truncated-bootstrap settle origin for targetKey.
+func (c *Coordinator) GetSettleOrigin(ctx context.Context, targetKey string) (store.SettleOrigin, bool, error) {
+	var (
+		o     store.SettleOrigin
+		found bool
+	)
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		o, found, qErr = s.GetSettleOrigin(ctx, targetKey)
+		return qErr
+	})
+	return o, found, err
+}
+
+// SaveSettleOrigin persists a daemon-observed settle origin through the WAL-first
+// write path, marking the coordinator unhealthy if WAL and database diverge.
+func (c *Coordinator) SaveSettleOrigin(ctx context.Context, o store.SettleOrigin) error {
+	return c.withWALWrite(func(s *store.Store) error {
+		return s.SaveSettleOrigin(ctx, o)
+	})
+}
+
+// ClearSettleOrigin clears any persisted settle origin through the WAL-first
+// write path, marking the coordinator unhealthy if WAL and database diverge.
+func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) error {
+	return c.withWALWrite(func(s *store.Store) error {
+		return s.ClearSettleOrigin(ctx, targetKey)
+	})
+}
+
+// GetByCallerKey reads a caller-keyed request from the active reconciled Store.
+func (c *Coordinator) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error) {
+	var (
+		req   store.Request
+		found bool
+	)
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		req, found, qErr = s.GetByCallerKey(ctx, callerID, idempotencyKey)
+		return qErr
+	})
+	return req, found, err
+}
+
+// IsFailedDeployHeld checks rollback-refusal holds on the active reconciled Store.
+func (c *Coordinator) IsFailedDeployHeld(ctx context.Context, targetKey, ref string) (bool, error) {
+	var held bool
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		held, qErr = s.IsFailedDeployHeld(ctx, targetKey, ref)
+		return qErr
+	})
+	return held, err
+}
+
+// ErrBoundaryChanged reports that the settle boundary or store epoch changed
+// between admission evaluation and enqueue.
+var ErrBoundaryChanged = errors.New("settle boundary changed")
+
+// EnqueueWithBoundary atomically verifies storeEpoch and LastSucceededRef under
+// walMu before enqueuing in, preventing stale forge admission across Complete or
+// SwapStore.
+func (c *Coordinator) EnqueueWithBoundary(ctx context.Context, in store.EnqueueInput, expectedBoundary string, expectedEpoch uint64) (store.EnqueueResult, error) {
+	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
+		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
+	}
+	if in.Now.IsZero() {
+		in.Now = c.now()
+	}
+	var (
+		res store.EnqueueResult
+		err error
+	)
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		if c.storeEpoch != expectedEpoch {
+			c.mu.Unlock()
+			err = ErrBoundaryChanged
+			return
+		}
+		c.mu.Unlock()
+		cur, bErr := s.LastSucceededRef(ctx, in.TargetKey)
+		if bErr != nil {
+			err = bErr
+			return
+		}
+		if cur != expectedBoundary {
+			err = ErrBoundaryChanged
+			return
+		}
+		res, err = s.Enqueue(ctx, in)
+	})
+	if err != nil && !errors.Is(err, ErrBoundaryChanged) && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
+	return res, err
+}
+
+// LastSucceededRef reads the latest succeeded deploy_ref from the active reconciled Store.
+func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
+	var ref string
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		ref, qErr = s.LastSucceededRef(ctx, targetKey)
+		return qErr
+	})
+	return ref, err
+}
+
+func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile, insideReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
+	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
+		verifyState := mapped.state
+		if res.Response != nil && res.Response.State == contract.StateSucceeded {
+			verifyState = contract.StateSucceeded
+		}
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, res.Response, verifyState, insideReconcile)
+		if vErr != nil {
+			return store.Request{}, vErr
+		}
+		if mismatch != "" {
+			mapped = mappedResult{
+				uncertain:  true,
+				reason:     mismatch,
+				detail:     mapped.detail,
+				contention: mapped.contention,
+			}
+		}
+	}
 	if mapped.uncertain {
 		outReq, err := c.markUncertainOrWAL(ctx, req, mapped.reason)
 		if err == nil && mapped.contention != "" {
@@ -1382,6 +1594,70 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 	}
 	recordFailedDeploy := mapped.outcome != contract.OutcomeRefused && mapped.outcome != contract.OutcomeInvalidRequest
 	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, recordFailedDeploy)
+}
+
+func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request, resp *driver.Response, state contract.RequestState, insideReconcile bool) (string, error) {
+	var (
+		plan  store.SavedPlan
+		found bool
+		err   error
+	)
+	// Synchronize with SwapStore/Reconcile so completion never reads a
+	// pre-replay standby snapshot and falsely marks a valid run uncertain.
+	// Only synchronous callers inside Reconcile (after Pass 5) skip the
+	// healthy check; asynchronous reattached watchers still enforce it.
+	c.walMu.Lock()
+	c.withStore(func(s *store.Store) {
+		if !insideReconcile {
+			c.mu.Lock()
+			if c.needsReconcile || !c.healthy {
+				c.mu.Unlock()
+				err = errReconcileStale
+				return
+			}
+			c.mu.Unlock()
+		}
+		plan, found, err = s.GetPlan(ctx, req.TargetKey, req.DeployRef)
+	})
+	c.walMu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "planned stage verification failed: saved plan missing", nil
+	}
+	want := make(map[string]bool, len(plan.Stages))
+	required := make(map[string]bool, len(plan.Stages))
+	for _, st := range plan.Stages {
+		want[st.ID] = false
+		required[st.ID] = !st.Optional
+	}
+	if resp == nil {
+		return "planned stage verification failed: missing driver response", nil
+	}
+	nonPass := make(map[string]contract.Verdict, len(resp.Steps))
+	for _, step := range resp.Steps {
+		if _, ok := want[step.StageID]; !ok {
+			return fmt.Sprintf("driver executed unplanned stage %q", step.StageID), nil
+		}
+		want[step.StageID] = true
+		if step.Verdict != contract.VerdictPass {
+			if _, already := nonPass[step.StageID]; !already {
+				nonPass[step.StageID] = step.Verdict
+			}
+		}
+	}
+	if state == contract.StateSucceeded {
+		for id, seen := range want {
+			if !seen {
+				return fmt.Sprintf("driver succeeded without reporting planned stage %q", id), nil
+			}
+			if v, failed := nonPass[id]; failed && required[id] {
+				return fmt.Sprintf("driver succeeded with non-passing required stage %q (%s)", id, v), nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request, hEpoch, stEpoch uint64) error {

@@ -2,10 +2,12 @@ package daemon
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
@@ -58,6 +60,8 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 	}
 
 	activeSet := make(map[string]bool, len(active))
+	reconcileDone := make(chan struct{})
+	defer close(reconcileDone)
 	var firstErr error
 	for _, req := range active {
 		if !c.healthEpochCurrent(epoch) {
@@ -80,7 +84,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 			}
 			if err != nil {
 				if errors.Is(err, scope.ErrScopeNotFound) {
-					if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
+					if _, _, uErr := c.reconcileUncertain(ctx, req, true); uErr != nil && firstErr == nil {
 						firstErr = uErr
 					}
 					return false
@@ -109,7 +113,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 			}
 			switch {
 			case h != nil && isLive:
-				c.startWatcher(c.runCtxOr(ctx), req, h, true)
+				c.startWatcher(c.runCtxOr(ctx), req, h, true, reconcileDone)
 				c.emit(Event{
 					Time:      c.now(),
 					Kind:      EventReattached,
@@ -122,11 +126,11 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 				if !c.healthEpochCurrent(epoch) {
 					return true
 				}
-				if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true); fErr != nil && firstErr == nil {
+				if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true, true); fErr != nil && firstErr == nil {
 					firstErr = fErr
 				}
 			default:
-				if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
+				if _, _, uErr := c.reconcileUncertain(ctx, req, true); uErr != nil && firstErr == nil {
 					firstErr = uErr
 				}
 			}
@@ -238,7 +242,7 @@ func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.
 	if req.State != contract.StateRunning && req.State != contract.StateUncertain {
 		return store.Request{}, fmt.Errorf("%w: request %s is in state %s", contract.ErrInvalidTransition, id, req.State)
 	}
-	out, obsErr, storeErr := c.reconcileUncertain(ctx, req)
+	out, obsErr, storeErr := c.reconcileUncertain(ctx, req, false)
 	if storeErr != nil {
 		return out, storeErr
 	}
@@ -248,7 +252,7 @@ func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.
 // reconcileUncertain returns (request, obsErr, storeErr) so Reconcile can
 // stay healthy on inconclusive observations while failing closed on store or
 // WAL write errors.
-func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request) (store.Request, error, error) {
+func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request, insideReconcile bool) (store.Request, error, error) {
 	if req.State == contract.StateRunning {
 		updated, err := c.markUncertainOrWAL(ctx, req, "scope missing during reconcile")
 		if err != nil {
@@ -259,11 +263,11 @@ func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request)
 	if c.observer == nil {
 		return req, nil, nil
 	}
-	out, obsErr, storeErr := c.observeUncertain(ctx, req)
+	out, obsErr, storeErr := c.observeUncertain(ctx, req, insideReconcile)
 	return out, obsErr, storeErr
 }
 
-func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (store.Request, error, error) {
+func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, insideReconcile bool) (store.Request, error, error) {
 	obsReq := driver.Request{
 		Protocol:  driver.ProtocolVersion,
 		Verb:      driver.VerbObserve,
@@ -272,6 +276,35 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (
 		Target:    req.TargetKey,
 		Resources: req.Resources,
 		ScopeID:   req.ID,
+	}
+	if strings.HasPrefix(req.CallerID, "trigger:plan:") && req.DeployRef != "" {
+		var (
+			plan  store.SavedPlan
+			found bool
+			pErr  error
+		)
+		c.walMu.Lock()
+		c.withStore(func(s *store.Store) {
+			if !insideReconcile {
+				c.mu.Lock()
+				if c.needsReconcile || !c.healthy {
+					c.mu.Unlock()
+					pErr = errReconcileStale
+					return
+				}
+				c.mu.Unlock()
+			}
+			plan, found, pErr = s.GetPlan(ctx, req.TargetKey, req.DeployRef)
+		})
+		c.walMu.Unlock()
+		if pErr != nil {
+			return req, nil, pErr
+		}
+		if found {
+			if cp, cErr := store.CanonicalPlan(plan.Pins, plan.Stages, plan.Resources); cErr == nil {
+				obsReq.Params = map[string]jsontext.Value{"planned_stages": jsontext.Value(cp.StagesJSON)}
+			}
+		}
 	}
 	obs, err := c.observer.Observe(ctx, obsReq)
 	if err != nil {
@@ -327,10 +360,11 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (
 		return req, nil, nil
 	}
 
-	eff := obs.State
-	if eff == "" {
-		eff = obs.Observed.State
+	reportedEff := obs.State
+	if reportedEff == "" {
+		reportedEff = obs.Observed.State
 	}
+	eff := reportedEff
 	if eff == contract.StateSucceeded && len(plans) > 0 {
 		eff = contract.StatePartial
 	}
@@ -345,6 +379,30 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (
 			Detail:     fmt.Sprintf("observed non-terminal state %q; keeping uncertain", eff),
 		})
 		return req, nil, nil
+	}
+
+	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
+		verifyState := eff
+		if reportedEff == contract.StateSucceeded {
+			verifyState = contract.StateSucceeded
+		}
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, &obs, verifyState, insideReconcile)
+		if vErr != nil {
+			return req, nil, vErr
+		}
+		if mismatch != "" {
+			c.emit(Event{
+				Time:       c.now(),
+				Kind:       EventUncertain,
+				RequestID:  req.ID,
+				State:      req.State,
+				Outcome:    req.Outcome,
+				Contention: obs.Contention,
+				Detail:     mismatch + "; keeping uncertain",
+				Reason:     trimReason(obs.Summary),
+			})
+			return req, nil, nil
+		}
 	}
 
 	reason := trimReason(obs.Summary)
