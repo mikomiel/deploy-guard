@@ -32,6 +32,9 @@ const (
 // ErrInvalidConfig reports missing or invalid coordinator configuration.
 var ErrInvalidConfig = errors.New("invalid coordinator config")
 
+// ErrUnknownTarget reports an enqueue or resolve request for an unconfigured target.
+var ErrUnknownTarget = errors.New("unknown target")
+
 var errReconcileStale = fmt.Errorf("%w: coordinator state changed during reconcile", store.ErrReconcileRequired)
 
 // Event kind values emitted on Coordinator subscriber channels.
@@ -502,8 +505,12 @@ func (c *Coordinator) SwapStore(s *store.Store) error {
 }
 
 // Enqueue forwards to the active Store under walMu -> storeMu.RLock -> mu,
-// failing closed with store.ErrReconcileRequired until the store is reconciled.
+// failing closed with ErrUnknownTarget for unconfigured targets and with
+// store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store.EnqueueResult, error) {
+	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
+		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
+	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
 	}

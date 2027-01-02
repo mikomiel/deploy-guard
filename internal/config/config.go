@@ -49,6 +49,8 @@ type StoreConfig struct {
 type TargetConfig struct {
 	Name          string   `toml:"name"`
 	DriverCommand string   `toml:"driver_command"`
+	DriverArgs    []string `toml:"driver_args"`
+	AllowedEnv    []string `toml:"allowed_env"`
 	Resources     []string `toml:"resources"`
 }
 
@@ -168,6 +170,16 @@ func (c *Config) Validate() error {
 		seen[t.Name] = true
 		if err := requireAbsPath(fmt.Sprintf("targets[%d].driver_command", i), t.DriverCommand); err != nil {
 			return err
+		}
+		for j, arg := range t.DriverArgs {
+			if strings.ContainsRune(arg, '\x00') {
+				return fmt.Errorf("config: targets[%d].driver_args[%d] contains NUL byte", i, j)
+			}
+		}
+		for j, envKey := range t.AllowedEnv {
+			if !validName(envKey) || strings.ContainsRune(envKey, '=') {
+				return fmt.Errorf("config: targets[%d].allowed_env[%d] must be a valid variable name", i, j)
+			}
 		}
 		if len(t.Resources) == 0 {
 			return fmt.Errorf("config: targets[%d].resources must not be empty", i)

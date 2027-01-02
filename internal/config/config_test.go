@@ -259,6 +259,23 @@ resources = ["host:b.example.test"]
 			want: "duplicate target name",
 		},
 		{
+			name: "invalid allowed_env",
+			raw: fmt.Sprintf(`
+version = 1
+state_dir = %s
+wal_path = %s
+[store]
+driver = "sqlite"
+sqlite_path = %s
+[[targets]]
+name = "svc-a"
+driver_command = %s
+allowed_env = ["SECRET=inline"]
+resources = ["host:a.example.test"]
+`, stateDir, walPath, sqlitePath, drvA),
+			want: "allowed_env[0] must be a valid variable name",
+		},
+		{
 			name: "unknown nested key",
 			raw: fmt.Sprintf(`
 version = 1
