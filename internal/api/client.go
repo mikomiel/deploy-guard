@@ -70,19 +70,31 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}, nil
 }
 
-// Status calls GET /v1/status.
+// Status calls GET /v1/status and verifies required caller fields.
 func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	var out StatusResponse
-	return out, c.getJSON(ctx, PathStatus, &out)
+	if err := c.getJSON(ctx, PathStatus, &out); err != nil {
+		return out, err
+	}
+	if out.Caller.Identity == "" || out.Caller.Role == "" {
+		return out, fmt.Errorf("%s returned incomplete status payload", PathStatus)
+	}
+	return out, nil
 }
 
-// Queue calls GET /v1/queue.
+// Queue calls GET /v1/queue and verifies both slices are present.
 func (c *Client) Queue(ctx context.Context) (QueueResponse, error) {
 	var out QueueResponse
-	return out, c.getJSON(ctx, PathQueue, &out)
+	if err := c.getJSON(ctx, PathQueue, &out); err != nil {
+		return out, err
+	}
+	if out.Queue == nil || out.Active == nil {
+		return out, fmt.Errorf("%s returned incomplete queue payload", PathQueue)
+	}
+	return out, nil
 }
 
-// Decisions calls GET /v1/decisions.
+// Decisions calls GET /v1/decisions and verifies the decisions slice is present.
 func (c *Client) Decisions(ctx context.Context, target string, limit int) (DecisionsResponse, error) {
 	q := url.Values{}
 	if target != "" {
@@ -96,13 +108,25 @@ func (c *Client) Decisions(ctx context.Context, target string, limit int) (Decis
 		path += "?" + enc
 	}
 	var out DecisionsResponse
-	return out, c.getJSON(ctx, path, &out)
+	if err := c.getJSON(ctx, path, &out); err != nil {
+		return out, err
+	}
+	if out.Decisions == nil {
+		return out, fmt.Errorf("%s returned incomplete decisions payload", PathDecisions)
+	}
+	return out, nil
 }
 
-// Delivery calls GET /v1/delivery.
+// Delivery calls GET /v1/delivery and validates the delivery-status.v1 document.
 func (c *Client) Delivery(ctx context.Context) (delivery.Document, error) {
 	var out delivery.Document
-	return out, c.getJSON(ctx, PathDelivery, &out)
+	if err := c.getJSON(ctx, PathDelivery, &out); err != nil {
+		return out, err
+	}
+	if err := delivery.ValidateDocument(out, time.Now().UTC()); err != nil {
+		return out, fmt.Errorf("%s returned invalid document: %w", PathDelivery, err)
+	}
+	return out, nil
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
