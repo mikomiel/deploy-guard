@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
@@ -212,9 +211,6 @@ func (s *Store) reconcilePlansTx(ctx context.Context, tx *sql.Tx, events []wal.E
 	if err := s.reconcileLastSucceededTx(ctx, tx, events); err != nil {
 		return err
 	}
-	if err := s.reconcileSettleOriginsTx(ctx, tx, events); err != nil {
-		return err
-	}
 	return s.reconcileDecisionsTx(ctx, tx, events)
 }
 
@@ -258,20 +254,15 @@ func (s *Store) GetSettleOrigin(ctx context.Context, targetKey string) (SettleOr
 	return SettleOrigin{TargetKey: targetKey, Repo: repo, HeadSHA: head, OriginAt: at.UTC(), HeadSeenAt: seenAt.UTC()}, true, nil
 }
 
-// SaveSettleOrigin appends EventSettleOrigin to the WAL and upserts settle_origins
-// if the stored row differs from o.
+// SaveSettleOrigin upserts settle_origins directly in the database without
+// writing to the append-only WAL. Losing the table restarts the settle timer,
+// which fails toward waiting.
 func (s *Store) SaveSettleOrigin(ctx context.Context, o SettleOrigin) error {
-	if s.wal == nil {
-		return ErrWALRequired
-	}
 	if err := requireNonEmptyTrimmed("target_key", o.TargetKey); err != nil {
 		return err
 	}
 	if err := requireNonEmptyTrimmed("repo", o.Repo); err != nil {
 		return err
-	}
-	if strings.Contains(o.Repo, "|") {
-		return fmt.Errorf("%w: settle origin repo must not contain '|'", ErrInvalidRequest)
 	}
 	if err := requireNonEmptyTrimmed("head_sha", o.HeadSHA); err != nil {
 		return err
@@ -299,48 +290,17 @@ func (s *Store) SaveSettleOrigin(ctx context.Context, o SettleOrigin) error {
 		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 			return fmt.Errorf("check settle origin %s: %w", o.TargetKey, qErr)
 		}
-		if _, err := s.wal.Append(ctx, wal.Event{
-			Time:      at,
-			Kind:      wal.EventSettleOrigin,
-			TargetKey: o.TargetKey,
-			DeployRef: o.HeadSHA,
-			Reason:    o.Repo + "|" + seenTS,
-		}); err != nil {
-			return err
-		}
 		return s.upsertSettleOriginTx(ctx, tx, o.TargetKey, o.Repo, o.HeadSHA, ts, seenTS)
 	})
 }
 
-// ClearSettleOrigin removes any persisted settle origin for targetKey after
-// appending EventClearSettleOrigin to the WAL.
+// ClearSettleOrigin removes any persisted settle origin for targetKey directly
+// from the database without writing to the append-only WAL.
 func (s *Store) ClearSettleOrigin(ctx context.Context, targetKey string) error {
-	if s.wal == nil {
-		return ErrWALRequired
-	}
 	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
 		return err
 	}
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var existing string
-		qErr := tx.QueryRowContext(
-			ctx,
-			s.rebind("SELECT target_key FROM settle_origins WHERE target_key = ?"),
-			targetKey,
-		).Scan(&existing)
-		if errors.Is(qErr, sql.ErrNoRows) {
-			return nil
-		}
-		if qErr != nil {
-			return fmt.Errorf("check settle origin %s: %w", targetKey, qErr)
-		}
-		if _, err := s.wal.Append(ctx, wal.Event{
-			Time:      time.Now().UTC(),
-			Kind:      wal.EventClearSettleOrigin,
-			TargetKey: targetKey,
-		}); err != nil {
-			return err
-		}
 		return s.execTx(ctx, tx, "DELETE FROM settle_origins WHERE target_key = ?", targetKey)
 	})
 }
@@ -357,30 +317,6 @@ func (s *Store) upsertSettleOriginTx(ctx context.Context, tx *sql.Tx, targetKey,
 			head_seen_at = excluded.head_seen_at`,
 		targetKey, repo, headSHA, ts, seenTS,
 	)
-}
-
-func (s *Store) reconcileSettleOriginsTx(ctx context.Context, tx *sql.Tx, events []wal.Event) error {
-	for _, ev := range events {
-		switch ev.Kind {
-		case wal.EventSettleOrigin:
-			ts := normalizeNow(ev.Time).Format(fixedTimeLayout)
-			repo, seenTS, ok := strings.Cut(ev.Reason, "|")
-			if !ok {
-				repo = ev.Reason
-				seenTS = ts
-			} else if _, pErr := time.Parse(fixedTimeLayout, seenTS); pErr != nil {
-				return fmt.Errorf("reconcile settle origin (%s): invalid head_seen_at %q: %w", ev.TargetKey, seenTS, pErr)
-			}
-			if err := s.upsertSettleOriginTx(ctx, tx, ev.TargetKey, repo, ev.DeployRef, ts, seenTS); err != nil {
-				return fmt.Errorf("reconcile settle origin (%s): %w", ev.TargetKey, err)
-			}
-		case wal.EventClearSettleOrigin:
-			if err := s.execTx(ctx, tx, "DELETE FROM settle_origins WHERE target_key = ?", ev.TargetKey); err != nil {
-				return fmt.Errorf("clear settle origin (%s): %w", ev.TargetKey, err)
-			}
-		}
-	}
-	return nil
 }
 
 func (s *Store) recordLastSucceededTx(ctx context.Context, tx *sql.Tx, targetKey, deployRef string, termSeq uint64) error {

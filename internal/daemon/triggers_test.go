@@ -2342,3 +2342,96 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 		}
 	}
 }
+
+func TestSettleOriginsDBOnlyAndSurviveShadowRestart(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.sqlite")
+	walPath := filepath.Join(dir, "events.wal")
+	w, err := wal.Open(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	st, err := store.OpenSQLite(ctx, dbPath, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := config.TargetConfig{
+		Name: "svc-shadow-settle", Mode: config.TargetModeShadow,
+		DriverCommand: "/usr/libexec/deploy-guard/drivers/ss",
+		Resources:     []string{"host:ss.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{
+				Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main",
+				SettleSeconds: 60, MaxDelaySeconds: 120,
+			},
+		},
+	}
+	ff := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+	}
+	tr1, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tr1.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("initial shadow poll = (%+v, %v), want defer", r, err)
+	}
+	if got := len(w.Events()); got != 0 {
+		t.Fatalf("shadow settle origin appended %d WAL events, want 0", got)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening the same DB preserves the settle timer across restart without WAL replay.
+	st2, err := store.OpenSQLite(ctx, dbPath, w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	now = now.Add(60 * time.Second)
+	tr2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{target}, Enqueuer: st2, StateStore: st2,
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tr2.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("post-restart shadow poll = (%+v, %v), want shadow enqueue", r, err)
+	}
+	if err := st2.ClearSettleOrigin(ctx, target.Name); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(w.Events()); got != 0 {
+		t.Fatalf("settle origin save/clear appended %d WAL events, want 0", got)
+	}
+
+	// Losing the DB table restarts the settle timer (fails toward waiting).
+	freshSt, err := store.OpenSQLite(ctx, filepath.Join(dir, "fresh.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = freshSt.Close() })
+	if _, err := freshSt.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := freshSt.GetSettleOrigin(ctx, target.Name); err != nil || found {
+		t.Fatalf("fresh DB settle origin = (found:%t, err:%v), want (false, nil)", found, err)
+	}
+}
