@@ -484,50 +484,47 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	pins["ref"] = adm.SelectedSHA
 	mode := target.EffectiveMode()
 	if mode == config.TargetModeExecute && tr.stateStore != nil {
-		// Deduplicate active/succeeded/refused forge refs before replanning so a
-		// repeated poll never attempts to overwrite an active request's bound plan.
-		callerID := "trigger:forge:" + target.Name
+		// Deduplicate active/succeeded/refused forge refs (both new plan-bound
+		// trigger:forge-plan: and legacy pre-upgrade trigger:forge:) before
+		// replanning so a repeated poll never overwrites an active bound plan.
 		baseKey := "forge:" + target.Name + ":" + adm.SelectedSHA
-		existing, found, gErr := tr.stateStore.GetByCallerKey(ctx, callerID, baseKey)
-		if gErr != nil {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionDefer, Reason: "dedup lookup failed: " + gErr.Error()}
-			rErr := tr.recordFor(target, &rec)
-
-			return rec, errors.Join(gErr, rErr)
-		}
-		if found && existing.DeployRef == adm.SelectedSHA {
-			canonTarget, cErr := contract.CanonicalResources(target.Resources...)
-			if cErr == nil && func() bool {
-				for _, r := range canonTarget {
-					if !slices.Contains(existing.Resources, r) {
-						return true
+		for _, callerID := range []string{"trigger:forge-plan:" + target.Name, "trigger:forge:" + target.Name} {
+			existing, found, gErr := tr.stateStore.GetByCallerKey(ctx, callerID, baseKey)
+			if gErr != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionDefer, Reason: "dedup lookup failed: " + gErr.Error()}
+				rErr := tr.recordFor(target, &rec)
+				return rec, errors.Join(gErr, rErr)
+			}
+			if found && existing.DeployRef == adm.SelectedSHA {
+				canonTarget, cErr := contract.CanonicalResources(target.Resources...)
+				if cErr == nil && func() bool {
+					for _, r := range canonTarget {
+						if !slices.Contains(existing.Resources, r) {
+							return true
+						}
 					}
+					return false
+				}() {
+					err := fmt.Errorf("%w: existing request %s has resources %v != %v", store.ErrIdempotencyConflict, existing.ID, existing.Resources, canonTarget)
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+					rErr := tr.recordFor(target, &rec)
+					return rec, errors.Join(err, rErr)
 				}
-				return false
-			}() {
-				err := fmt.Errorf("%w: existing request %s has resources %v != %v", store.ErrIdempotencyConflict, existing.ID, existing.Resources, canonTarget)
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
-				rErr := tr.recordFor(target, &rec)
-
-				return rec, errors.Join(err, rErr)
-			}
-			switch existing.State {
-			case contract.StateQueued, contract.StateWaitingApproval, contract.StateRunning, contract.StateUncertain:
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionSkip, Reason: "already active: " + existing.ID}
-				rErr := tr.recordFor(target, &rec)
-
-				return rec, rErr
-			case contract.StateSucceeded:
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionSkip, Reason: "already succeeded: " + existing.ID}
-				rErr := tr.recordFor(target, &rec)
-
-				return rec, rErr
-			}
-			if existing.Outcome == contract.OutcomeRefused || existing.Outcome == contract.OutcomeInvalidRequest {
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionRefuse, Reason: "previous request refused/invalid: " + existing.ID}
-				rErr := tr.recordFor(target, &rec)
-
-				return rec, rErr
+				switch existing.State {
+				case contract.StateQueued, contract.StateWaitingApproval, contract.StateRunning, contract.StateUncertain:
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionSkip, Reason: "already active: " + existing.ID}
+					rErr := tr.recordFor(target, &rec)
+					return rec, rErr
+				case contract.StateSucceeded:
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionSkip, Reason: "already succeeded: " + existing.ID}
+					rErr := tr.recordFor(target, &rec)
+					return rec, rErr
+				}
+				if existing.Outcome == contract.OutcomeRefused || existing.Outcome == contract.OutcomeInvalidRequest {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionRefuse, Reason: "previous request refused/invalid: " + existing.ID}
+					rErr := tr.recordFor(target, &rec)
+					return rec, rErr
+				}
 			}
 		}
 	}
@@ -541,10 +538,9 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + adm.SelectedSHA,
 		}
 		rErr := tr.recordFor(target, &rec)
-
 		return rec, rErr
 	}
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, cp.Resources, cp.Pins, hasBoundary, rawLastDeployed, epochBefore)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge-plan:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, cp.Resources, cp.Pins, hasBoundary, rawLastDeployed, epochBefore)
 }
 
 func (tr *TriggerRunner) runAndSavePlan(
@@ -645,7 +641,10 @@ func (tr *TriggerRunner) runAndSavePlan(
 	if saveRef == "" {
 		saveRef = cp.Digest
 	}
-	if tr.planStore != nil {
+	// Only execute mode persists plans to saved_plans / WAL; shadow mode records
+	// decisions only in the bounded journal so alternating shadow plans never grow
+	// the append-only WAL.
+	if mode == config.TargetModeExecute && tr.planStore != nil {
 		if err := tr.planStore.SavePlan(ctx, store.SavedPlan{
 			TargetKey:  target.Name,
 			Ref:        saveRef,

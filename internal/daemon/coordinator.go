@@ -40,7 +40,7 @@ var ErrUnknownTarget = errors.New("unknown target")
 var ErrShadowTarget = errors.New("target is in shadow mode")
 
 func isPlannedTriggerCaller(callerID string) bool {
-	return strings.HasPrefix(callerID, "trigger:plan:") || strings.HasPrefix(callerID, "trigger:forge:")
+	return strings.HasPrefix(callerID, "trigger:plan:") || strings.HasPrefix(callerID, "trigger:forge-plan:")
 }
 
 var errReconcileStale = fmt.Errorf("%w: coordinator state changed during reconcile", store.ErrReconcileRequired)

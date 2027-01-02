@@ -1868,17 +1868,27 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if r, err := tr.PollOnce(ctx, planTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
 		t.Fatalf("shadow plan = (%+v, %v), want shadow enqueue", r, err)
 	}
-	if drv.planCalls != 2 || drv.runCalls != 0 || drv.stopCalls != 0 {
-		t.Fatalf("shadow driver calls = (plan:%d run:%d stop:%d), want (2,0,0)", drv.planCalls, drv.runCalls, drv.stopCalls)
+	// Alternating shadow plan stages must never append EventSavePlan to the WAL.
+	drv.stages = []driver.StageSpec{{ID: "apply-alt"}}
+	if r, err := tr.PollOnce(ctx, planTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow alternating plan = (%+v, %v), want shadow enqueue", r, err)
 	}
-	if _, found, err := coord.GetPlan(ctx, forgeTarget.Name, headSHA); err != nil || !found {
-		t.Fatalf("shadow forge plan not persisted: found=%t err=%v", found, err)
+	if drv.planCalls != 3 || drv.runCalls != 0 || drv.stopCalls != 0 {
+		t.Fatalf("shadow driver calls = (plan:%d run:%d stop:%d), want (3,0,0)", drv.planCalls, drv.runCalls, drv.stopCalls)
+	}
+	if _, found, err := coord.GetPlan(ctx, forgeTarget.Name, headSHA); err != nil || found {
+		t.Fatalf("shadow mode must not persist EventSavePlan into saved_plans/WAL: found=%t err=%v", found, err)
+	}
+	for _, ev := range w.Events() {
+		if ev.Kind == wal.EventSavePlan {
+			t.Fatalf("shadow mode unexpectedly appended EventSavePlan to WAL: %+v", ev)
+		}
 	}
 	if active, err := st.ListActive(ctx); err != nil || len(active) != 0 {
 		t.Fatalf("shadow mode must enqueue nothing, got (%+v, %v)", active, err)
 	}
-	if recs, err := coord.ListDecisions(ctx, "", 20); err != nil || len(recs) != 3 {
-		t.Fatalf("persisted decisions = (%d, %v), want 3", len(recs), err)
+	if recs, err := coord.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 {
+		t.Fatalf("persisted decisions = (%d, %v), want 4", len(recs), err)
 	}
 	// Restart switching to execute mode must NOT replay prior shadow decisions.
 	execForge := forgeTarget
@@ -1910,13 +1920,13 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if r, err := trExec.PollOnce(ctx, execForge); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeExecute {
 		t.Fatalf("execute forge poll = (%+v, %v), want execute enqueue", r, err)
 	}
-	if drv.planCalls != 3 {
+	if drv.planCalls != 4 {
 		t.Fatalf("execute forge poll must call plan before enqueue, planCalls=%d", drv.planCalls)
 	}
-	// Atomic enqueue decision record must exist (4 total: 3 shadow + 1 execute)
+	// Atomic enqueue decision record must exist (5 total: 4 shadow + 1 execute)
 	// and must survive WAL replay onto a brand-new empty database.
-	if recs, err := coord2.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 || recs[0].Mode != config.TargetModeExecute {
-		t.Fatalf("decisions after atomic execute enqueue = (%+v, %v), want 4 with latest execute", recs, err)
+	if recs, err := coord2.ListDecisions(ctx, "", 20); err != nil || len(recs) != 5 || recs[0].Mode != config.TargetModeExecute {
+		t.Fatalf("decisions after atomic execute enqueue = (%+v, %v), want 5 with latest execute", recs, err)
 	}
 	recDB, err := store.OpenSQLite(ctx, filepath.Join(dir, "recovered.sqlite"), w)
 	if err != nil {
@@ -1926,12 +1936,12 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if _, err := recDB.Reconcile(ctx, nil, now); err != nil {
 		t.Fatal(err)
 	}
-	if recs, err := recDB.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 || recs[0].Mode != config.TargetModeExecute {
-		t.Fatalf("WAL-replayed decisions = (%+v, %v), want 4 with latest execute", recs, err)
+	if recs, err := recDB.ListDecisions(ctx, "", 20); err != nil || len(recs) != 5 || recs[0].Mode != config.TargetModeExecute {
+		t.Fatalf("WAL-replayed decisions = (%+v, %v), want 5 with latest execute", recs, err)
 	}
-	// Execute forge_poll request must bind saved plan (planned_stages + plan_digest) during Resolve.
+	// Execute forge_poll request (trigger:forge-plan:) must bind saved plan (planned_stages + plan_digest).
 	execSpec, err := execRes.Resolve(ctx, store.Request{
-		ID: "req-bind", CallerID: "trigger:forge:" + execForge.Name,
+		ID: "req-bind", CallerID: "trigger:forge-plan:" + execForge.Name,
 		Operation: "deploy", TargetKey: execForge.Name, DeployRef: headSHA,
 		Resources: execForge.Resources,
 	})
@@ -1940,6 +1950,14 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	if execSpec.DriverReq.Pins["plan_digest"] != headSHA || len(execSpec.DriverReq.Params["planned_stages"]) == 0 {
 		t.Fatalf("execute forge Resolve missing plan binding: pins=%+v params=%+v", execSpec.DriverReq.Pins, execSpec.DriverReq.Params)
+	}
+	// Legacy pre-upgrade trigger:forge: request without saved_plans row still resolves cleanly.
+	if _, err := execRes.Resolve(ctx, store.Request{
+		ID: "req-legacy", CallerID: "trigger:forge:" + execForge.Name,
+		Operation: "deploy", TargetKey: execForge.Name, DeployRef: "9999999999999999999999999999999999999999",
+		Resources: execForge.Resources,
+	}); err != nil {
+		t.Fatalf("legacy trigger:forge: Resolve failed without saved plan: %v", err)
 	}
 
 	// Coordinator boundary enforcement for shadow targets: direct Enqueue,
@@ -2118,7 +2136,7 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	forgedRes.SetPlanStore(forgedSt)
 	if _, err := forgedRes.Resolve(ctx, store.Request{
-		ID: "req-fg", CallerID: "trigger:forge:" + forgedTarget.Name,
+		ID: "req-fg", CallerID: "trigger:forge-plan:" + forgedTarget.Name,
 		Operation: "deploy", TargetKey: forgedTarget.Name, DeployRef: headSHA, Resources: forgedTarget.Resources,
 	}); err == nil {
 		t.Fatal("expected Resolve to reject saved plan ref != deploy_ref")
