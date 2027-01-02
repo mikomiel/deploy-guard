@@ -217,6 +217,17 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 	if rec, err := mkRunner().PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
 		t.Fatalf("nil stages = (%+v, %v), want defer+err", rec, err)
 	}
+	// Unresolved plans must defer+error for both empty and non-empty stages.
+	drv.resp.Stages = []driver.StageSpec{}
+	drv.resp.UnresolvedPlans = []string{"host:a.example.test"}
+	if rec, err := mkRunner().PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("empty stages with unresolved_plans = (%+v, %v), want defer+err", rec, err)
+	}
+	drv.resp.Stages = []driver.StageSpec{{ID: "publish", Name: "publish"}}
+	if rec, err := mkRunner().PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("non-empty stages with unresolved_plans = (%+v, %v), want defer+err", rec, err)
+	}
+	drv.resp.UnresolvedPlans = nil
 	drv.err = errors.New("boom")
 	if rec, err := mkRunner().PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
 		t.Fatalf("driver err = (%+v, %v), want defer+err", rec, err)

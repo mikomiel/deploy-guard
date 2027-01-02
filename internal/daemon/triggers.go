@@ -434,6 +434,12 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 		tr.record(rec)
 		return rec, fmt.Errorf("%s", reason)
 	}
+	if len(resp.UnresolvedPlans) > 0 {
+		reason := fmt.Sprintf("plan reported unresolved entries (%d)", len(resp.UnresolvedPlans))
+		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: reason}
+		tr.record(rec)
+		return rec, fmt.Errorf("%s", reason)
+	}
 	// Only outcome: ok with explicit stages: [] means no work.
 	if len(resp.Stages) == 0 {
 		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionSkip, Reason: "plan returned empty stages"}
