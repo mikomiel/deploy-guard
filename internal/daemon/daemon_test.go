@@ -57,6 +57,7 @@ sqlite_path = %q
 
 [[targets]]
 name = "svc-synth"
+mode = "execute"
 driver_command = %q
 driver_args = %s
 allowed_env = %s

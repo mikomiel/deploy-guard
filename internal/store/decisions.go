@@ -12,6 +12,7 @@ import (
 const (
 	defaultDecisionLimit = 100
 	maxDecisionLimit     = 500
+	maxRetainedDecisions = 1000
 )
 
 // DecisionRecord is one persisted trigger or shadow admission decision.
@@ -26,17 +27,28 @@ type DecisionRecord struct {
 	Reason   string            `json:"reason"`
 }
 
-// RecordDecision appends one readable decision record to decision_records.
+// RecordDecision appends one readable decision record to decision_records and
+// prunes rows beyond maxRetainedDecisions.
 func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
+	if err := validateDecisionRecord(rec); err != nil {
+		return err
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		return s.insertDecisionTx(ctx, tx, rec)
+	})
+}
+
+func validateDecisionRecord(rec DecisionRecord) error {
 	if err := requireNonEmptyTrimmed("target_key", rec.Target); err != nil {
 		return err
 	}
 	if err := requireNonEmptyTrimmed("mode", rec.Mode); err != nil {
 		return err
 	}
-	if err := requireNonEmptyTrimmed("decision", rec.Decision); err != nil {
-		return err
-	}
+	return requireNonEmptyTrimmed("decision", rec.Decision)
+}
+
+func (s *Store) insertDecisionTx(ctx context.Context, tx *sql.Tx, rec DecisionRecord) error {
 	pins := maps.Clone(rec.Pins)
 	if pins == nil {
 		pins = map[string]string{}
@@ -46,18 +58,24 @@ func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 		return fmt.Errorf("marshal decision pins: %w", err)
 	}
 	ts := normalizeNow(rec.Time).Format(fixedTimeLayout)
-	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var nextSeq int64
-		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&nextSeq); err != nil {
-			return fmt.Errorf("next decision seq: %w", err)
+	var nextSeq int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&nextSeq); err != nil {
+		return fmt.Errorf("next decision seq: %w", err)
+	}
+	if err := s.execTx(
+		ctx, tx,
+		`INSERT INTO decision_records (seq, recorded_at, target_key, mode, ref, pins_json, decision, reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		nextSeq, ts, rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason,
+	); err != nil {
+		return err
+	}
+	if cutoff := nextSeq - maxRetainedDecisions; cutoff > 0 {
+		if err := s.execTx(ctx, tx, "DELETE FROM decision_records WHERE seq <= ?", cutoff); err != nil {
+			return fmt.Errorf("prune decision records: %w", err)
 		}
-		return s.execTx(
-			ctx, tx,
-			`INSERT INTO decision_records (seq, recorded_at, target_key, mode, ref, pins_json, decision, reason)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			nextSeq, ts, rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason,
-		)
-	})
+	}
+	return nil
 }
 
 // ListDecisions returns the most recent decision records (newest first). When

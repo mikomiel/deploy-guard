@@ -162,12 +162,13 @@ func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 	mkRunner := func(enq *store.Store) *daemon.TriggerRunner {
 		t.Helper()
 		tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
-			Targets:      []config.TargetConfig{target},
-			Enqueuer:     enq,
-			StateStore:   enq,
-			PlanStore:    enq,
-			ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-			Now:          func() time.Time { return now },
+			Targets:       []config.TargetConfig{target},
+			Enqueuer:      enq,
+			StateStore:    enq,
+			PlanStore:     enq,
+			PlanDriverFor: okPlanDriverFactory,
+			ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+			Now:           func() time.Time { return now },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -436,8 +437,9 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	}
 	trTrunc, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -473,8 +475,9 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	exStore.ref = sha
 	trEx2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{exTarget}, Enqueuer: st, StateStore: exStore,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -484,6 +487,13 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	if err == nil || recEx.Decision != daemon.DecisionRefuse {
 		t.Fatalf("retry exhaustion = (%+v, %v), want refuse+err", recEx, err)
 	}
+}
+
+func okPlanDriverFactory(string) (driver.Driver, error) {
+	return &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan,
+		Outcome: contract.OutcomeOK, Stages: []driver.StageSpec{{ID: "apply"}},
+	}}, nil
 }
 
 type pagingFakeForge struct {
@@ -632,8 +642,9 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	}
 	trMature, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{matureTarget}, Enqueuer: coord, StateStore: coord,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -682,8 +693,9 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	pf.seq = 0
 	trBound, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{matureTarget}, Enqueuer: stBound, StateStore: stBound,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -873,8 +885,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{refTarget}, Enqueuer: coord, StateStore: coord,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -928,8 +941,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trNM, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{nmTarget}, Enqueuer: db2, StateStore: db2,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return nmFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return nmFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1126,8 +1140,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trMB, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{mbTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return mbFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return mbFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1214,8 +1229,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trNoCap, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{noCapTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pfNoCap, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pfNoCap, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1240,8 +1256,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trYC, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{youngCapTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pfYoungCap, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pfYoungCap, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1272,8 +1289,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trExt, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{extTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return extFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return extFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1303,8 +1321,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trFP, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{fpTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1338,8 +1357,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	now = now.Add(600 * time.Second)
 	trFP2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{fpTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1392,8 +1412,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trSH, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{shTarget}, Enqueuer: shSt, StateStore: shSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return shFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return shFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1553,8 +1574,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1618,8 +1640,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	trLin, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{linTarget}, Enqueuer: linSt, StateStore: linSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return linPF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return linPF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1669,8 +1692,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	trNS, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{nsTarget}, Enqueuer: nsSt, StateStore: nsSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return nsFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return nsFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1704,8 +1728,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	trB, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{bTarget}, Enqueuer: bSt, StateStore: bSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return bFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return bFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1737,5 +1762,224 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	now = now.Add(301 * time.Second)
 	if r, err := trB.PollOnce(ctx, bTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
 		t.Fatalf("H2 after fresh settle = (%+v, %v), want enqueue", r, err)
+	}
+}
+
+type failOnRunStopDriver struct {
+	t         *testing.T
+	planCalls int
+	runCalls  int
+	stopCalls int
+	stages    []driver.StageSpec
+}
+
+func (d *failOnRunStopDriver) Plan(_ context.Context, req driver.Request) (driver.Response, error) {
+	d.planCalls++
+	pins := req.Pins
+	if pins == nil {
+		pins = map[string]string{"src": "abc"}
+	}
+	return driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: req.RequestID,
+		Outcome: contract.OutcomeOK, Pins: pins, Stages: d.stages,
+	}, nil
+}
+
+func (d *failOnRunStopDriver) Run(context.Context, driver.Request) (driver.Response, error) {
+	d.runCalls++
+	d.t.Fatalf("shadow mode must never call driver Run")
+	return driver.Response{}, errors.New("unexpected run")
+}
+
+func (d *failOnRunStopDriver) Observe(context.Context, driver.Request) (driver.Response, error) {
+	return driver.Response{}, errors.New("unexpected observe")
+}
+
+func (d *failOnRunStopDriver) Stop(context.Context, driver.Request) (driver.Response, error) {
+	d.stopCalls++
+	d.t.Fatalf("shadow mode must never call driver Stop")
+	return driver.Response{}, errors.New("unexpected stop")
+}
+
+func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+
+	const headSHA = "3333333333333333333333333333333333333333"
+	forgeTarget := config.TargetConfig{
+		Name: "shadow-forge", DriverCommand: "/usr/libexec/deploy-guard/drivers/sf",
+		Resources: []string{"host:sf.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
+		},
+	}
+	planTarget := config.TargetConfig{
+		Name: "shadow-plan", DriverCommand: "/usr/libexec/deploy-guard/drivers/sp",
+		Resources: []string{"host:sp.example.test"},
+		Trigger:   &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"},
+	}
+	drv := &failOnRunStopDriver{t: t, stages: []driver.StageSpec{{ID: "apply"}}}
+	ff := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+	}
+	res, err := daemon.NewConfigResolver([]config.TargetConfig{forgeTarget, planTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := daemon.New(daemon.Config{Store: st, WAL: w, Backend: newFakeBackend(), Resolver: res, Observer: res})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{forgeTarget, planTarget}, Enqueuer: coord, StateStore: coord, PlanStore: coord,
+		PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tr.PollOnce(ctx, forgeTarget); err != nil || r.Decision != daemon.DecisionDefer || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow forge initial = (%+v, %v), want shadow defer", r, err)
+	}
+	now = now.Add(301 * time.Second)
+	if r, err := tr.PollOnce(ctx, forgeTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow forge settled = (%+v, %v), want shadow enqueue", r, err)
+	}
+	if r, err := tr.PollOnce(ctx, planTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow plan = (%+v, %v), want shadow enqueue", r, err)
+	}
+	if drv.planCalls != 2 || drv.runCalls != 0 || drv.stopCalls != 0 {
+		t.Fatalf("shadow driver calls = (plan:%d run:%d stop:%d), want (2,0,0)", drv.planCalls, drv.runCalls, drv.stopCalls)
+	}
+	if _, found, err := coord.GetPlan(ctx, forgeTarget.Name, headSHA); err != nil || !found {
+		t.Fatalf("shadow forge plan not persisted: found=%t err=%v", found, err)
+	}
+	if active, err := st.ListActive(ctx); err != nil || len(active) != 0 {
+		t.Fatalf("shadow mode must enqueue nothing, got (%+v, %v)", active, err)
+	}
+	if recs, err := coord.ListDecisions(ctx, "", 20); err != nil || len(recs) != 3 {
+		t.Fatalf("persisted decisions = (%d, %v), want 3", len(recs), err)
+	}
+	// Restart switching to execute mode must NOT replay prior shadow decisions.
+	execForge := forgeTarget
+	execForge.Mode = config.TargetModeExecute
+	execRes, err := daemon.NewConfigResolver([]config.TargetConfig{execForge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execRes.SetPlanStore(st)
+	coord2, err := daemon.New(daemon.Config{Store: st, WAL: w, Backend: newFakeBackend(), Resolver: execRes, Observer: execRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if active2, err := st.ListActive(ctx); err != nil || len(active2) != 0 {
+		t.Fatalf("restart into execute replayed shadow decisions: (%+v, %v)", active2, err)
+	}
+	trExec, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{execForge}, Enqueuer: coord2, StateStore: coord2, PlanStore: coord2,
+		PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trExec.PollOnce(ctx, execForge); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeExecute {
+		t.Fatalf("execute forge poll = (%+v, %v), want execute enqueue", r, err)
+	}
+	if drv.planCalls != 3 {
+		t.Fatalf("execute forge poll must call plan before enqueue, planCalls=%d", drv.planCalls)
+	}
+	// Atomic enqueue decision record must exist (4 total: 3 shadow + 1 execute).
+	if recs, err := coord2.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 || recs[0].Mode != config.TargetModeExecute {
+		t.Fatalf("decisions after atomic execute enqueue = (%+v, %v), want 4 with latest execute", recs, err)
+	}
+	// Execute forge_poll request must bind saved plan (planned_stages + plan_digest) during Resolve.
+	execSpec, err := execRes.Resolve(ctx, store.Request{
+		ID: "req-bind", CallerID: "trigger:forge:" + execForge.Name,
+		Operation: "deploy", TargetKey: execForge.Name, DeployRef: headSHA,
+		Resources: execForge.Resources,
+	})
+	if err != nil {
+		t.Fatalf("execute forge Resolve failed: %v", err)
+	}
+	if execSpec.DriverReq.Pins["plan_digest"] != headSHA || len(execSpec.DriverReq.Params["planned_stages"]) == 0 {
+		t.Fatalf("execute forge Resolve missing plan binding: pins=%+v params=%+v", execSpec.DriverReq.Pins, execSpec.DriverReq.Params)
+	}
+
+	// Coordinator boundary enforcement for shadow targets: direct Enqueue,
+	// pre-persisted queued request at Step, and Override stop must all be blocked.
+	shDir := t.TempDir()
+	shSt, shW := openTestStoreAndWAL(t, shDir)
+	shTarget := config.TargetConfig{
+		Name: "shadow-guard", DriverCommand: "/usr/libexec/deploy-guard/drivers/sg",
+		Resources: []string{"host:sg.example.test"},
+	}
+	shRes, err := daemon.NewConfigResolver([]config.TargetConfig{shTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shRes.SetPlanStore(shSt)
+	shBe := newFakeBackend()
+	shCoord, err := daemon.New(daemon.Config{Store: shSt, WAL: shW, Backend: shBe, Resolver: shRes, Observer: shRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shCoord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shCoord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-shadow", Operation: "deploy",
+		TargetKey: shTarget.Name, Class: contract.ClassDeploy, Resources: shTarget.Resources, Now: now,
+	}); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("direct Enqueue on shadow target err = %v, want ErrShadowTarget", err)
+	}
+	preEnq, err := shSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-pre", Operation: "deploy",
+		TargetKey: shTarget.Name, Class: contract.ClassDeploy, Resources: shTarget.Resources, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shCoord.Step(ctx); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Step on shadow target err = %v, want ErrShadowTarget", err)
+	}
+	if shBe.starts != 0 {
+		t.Fatalf("shadow Step started backend scope: starts=%d", shBe.starts)
+	}
+	shBe.put(preEnq.Request.ID, newFakeScope(preEnq.Request.ID, true, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{}, nil
+	}))
+	if _, err := shCoord.Override(ctx, preEnq.Request.ID, "test", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Override on shadow target err = %v, want ErrShadowTarget", err)
+	}
+	if shBe.stops != 0 {
+		t.Fatalf("shadow Override called Stop: stops=%d", shBe.stops)
+	}
+
+	// Decision retention bounds stored rows to 1000.
+	for i := range 1005 {
+		if err := shSt.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i) * time.Second), Target: shTarget.Name,
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "retention",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := shSt.ListDecisions(ctx, shTarget.Name, 500); err != nil {
+		t.Fatal(err)
+	} else if len(got) != 500 || got[0].Seq != 1005 || got[len(got)-1].Seq != 506 {
+		t.Fatalf("retention page = (len:%d first:%d last:%d), want (500, 1005, 506)", len(got), got[0].Seq, got[len(got)-1].Seq)
 	}
 }

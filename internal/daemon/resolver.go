@@ -67,6 +67,7 @@ func NewConfigResolver(targets []config.TargetConfig) (*ConfigResolver, error) {
 		}
 		cp := config.TargetConfig{
 			Name:          t.Name,
+			Mode:          t.EffectiveMode(),
 			DriverCommand: t.DriverCommand,
 			DriverArgs:    slices.Clone(t.DriverArgs),
 			AllowedEnv:    slices.Clone(t.AllowedEnv),
@@ -104,6 +105,18 @@ func (r *ConfigResolver) Target(targetKey string) (config.TargetConfig, bool) {
 	return t, true
 }
 
+// TargetMode returns the effective mode ("shadow" or "execute") for targetKey.
+func (r *ConfigResolver) TargetMode(targetKey string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	t, ok := r.targets[targetKey]
+	if !ok {
+		return "", false
+	}
+	return t.EffectiveMode(), true
+}
+
 // ExecDriverFor constructs a configured ExecDriver for targetKey with an
 // allowlisted environment (stripping unallowed coordinator secrets).
 func (r *ConfigResolver) ExecDriverFor(targetKey string) (*driver.ExecDriver, error) {
@@ -125,6 +138,9 @@ func (r *ConfigResolver) Resolve(ctx context.Context, req store.Request) (Target
 	if !ok {
 		return TargetSpec{}, fmt.Errorf("%w: %q", ErrUnknownTarget, req.TargetKey)
 	}
+	if t.EffectiveMode() == config.TargetModeShadow {
+		return TargetSpec{}, fmt.Errorf("%w: %q", ErrShadowTarget, req.TargetKey)
+	}
 	resources := t.Resources
 	if len(req.Resources) > 0 {
 		canon, err := contract.CanonicalResources(req.Resources...)
@@ -140,7 +156,7 @@ func (r *ConfigResolver) Resolve(ctx context.Context, req store.Request) (Target
 	if req.DeployRef != "" {
 		pins = map[string]string{"ref": req.DeployRef}
 	}
-	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
+	if isPlannedTriggerCaller(req.CallerID) {
 		if r.planStore == nil || req.DeployRef == "" {
 			return TargetSpec{}, fmt.Errorf("resolve planned request %q: saved plan store or ref missing", req.ID)
 		}

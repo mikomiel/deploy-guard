@@ -131,7 +131,7 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 		if t.Trigger == nil {
 			continue
 		}
-		if (t.Trigger.Kind == config.TriggerKindPeriodicPlan || t.EffectiveMode() == config.TargetModeShadow) && cfg.PlanDriverFor == nil {
+		if cfg.PlanDriverFor == nil {
 			return nil, fmt.Errorf("%w: plan driver factory required for %q", ErrInvalidConfig, t.Name)
 		}
 		cp := t
@@ -200,10 +200,9 @@ func (tr *TriggerRunner) record(rec DecisionRecord) {
 	}
 	rec.Pins = maps.Clone(rec.Pins)
 	if tr.decisionStore != nil && rec.Mode != "" {
-		// Use a short detached timeout only when saving the audit record so
-		// shadow decisions remain readable without stalling shutdown.
+		// Fail closed on decision persistence failure so audit records cannot drop silently.
 		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if err := tr.decisionStore.RecordDecision(pctx, store.DecisionRecord{
+		err := tr.decisionStore.RecordDecision(pctx, store.DecisionRecord{
 			Time:     rec.Time,
 			Target:   rec.Target,
 			Mode:     rec.Mode,
@@ -211,10 +210,11 @@ func (tr *TriggerRunner) record(rec DecisionRecord) {
 			Pins:     rec.Pins,
 			Decision: string(rec.Decision),
 			Reason:   rec.Reason,
-		}); err != nil {
-			tr.logger.Warn("decision_record_persist_failed", "target", rec.Target, "mode", rec.Mode, "error", err.Error())
-		}
+		})
 		cancel()
+		if err != nil {
+			tr.logger.Error("decision_record_persist_failed", "target", rec.Target, "mode", rec.Mode, "error", err.Error())
+		}
 	}
 	if tr.onDecision != nil {
 		tr.onDecision(rec)
@@ -466,25 +466,19 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 
 	pins["ref"] = adm.SelectedSHA
 	mode := target.EffectiveMode()
-	planRes := target.Resources
-	planPins := pins
-	if tr.planDriver != nil || mode == config.TargetModeShadow {
-		cp, skip, pRec, pErr := tr.runAndSavePlan(ctx, now, target, adm.SelectedSHA, pins)
-		if pErr != nil || skip {
-			return pRec, pErr
-		}
-		planRes = cp.Resources
-		planPins = cp.Pins
+	cp, skip, pRec, pErr := tr.runAndSavePlan(ctx, now, target, adm.SelectedSHA, pins)
+	if pErr != nil || skip {
+		return pRec, pErr
 	}
 	if mode == config.TargetModeShadow {
 		rec := DecisionRecord{
-			Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: planPins,
+			Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins,
 			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + adm.SelectedSHA,
 		}
 		tr.recordFor(target, &rec)
 		return rec, nil
 	}
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, planRes, planPins, hasBoundary, rawLastDeployed, epochBefore)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, cp.Resources, cp.Pins, hasBoundary, rawLastDeployed, epochBefore)
 }
 
 func (tr *TriggerRunner) runAndSavePlan(
@@ -709,6 +703,16 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 		Class:          contract.ClassDeploy,
 		Resources:      slices.Clone(resources),
 		Now:            now,
+		// Committed atomically inside store.Enqueue so a crash cannot lose the
+		// enqueue audit record.
+		Decision: &store.DecisionRecord{
+			Time:     now,
+			Target:   target.Name,
+			Mode:     mode,
+			Ref:      ref,
+			Pins:     maps.Clone(pins),
+			Decision: string(DecisionEnqueue),
+		},
 	}
 	var res store.EnqueueResult
 	if checkBoundary {
@@ -756,8 +760,10 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 		tr.recordFor(target, &rec)
 		return rec, nil
 	}
-	rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionEnqueue, Reason: "enqueued request " + res.Request.ID}
-	tr.recordFor(target, &rec)
+	rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: ref, Pins: maps.Clone(pins), Decision: DecisionEnqueue, Reason: "enqueued request " + res.Request.ID}
+	if tr.onDecision != nil {
+		tr.onDecision(rec)
+	}
 	return rec, nil
 }
 

@@ -36,6 +36,7 @@ func testSynthResolver(t *testing.T, extraAllowed ...string) (*daemon.ConfigReso
 	allowed := append([]string{"DEPLOY_GUARD_SYNTH_HELPER", "SYNTH_MODE", "SYNTH_ENV_ECHO", "SYNTH_LOG_FILE"}, extraAllowed...)
 	r, err := daemon.NewConfigResolver([]config.TargetConfig{{
 		Name:          "svc-synth",
+		Mode:          config.TargetModeExecute,
 		DriverCommand: exe,
 		DriverArgs:    []string{"-test.run=^TestSyntheticDriverHelper$"},
 		AllowedEnv:    allowed,

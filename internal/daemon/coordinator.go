@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mikomiel/deploy-guard/internal/config"
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
 	"github.com/mikomiel/deploy-guard/internal/scope"
@@ -34,6 +35,13 @@ var ErrInvalidConfig = errors.New("invalid coordinator config")
 
 // ErrUnknownTarget reports an enqueue or resolve request for an unconfigured target.
 var ErrUnknownTarget = errors.New("unknown target")
+
+// ErrShadowTarget reports an attempted enqueue, launch, or stop on a shadow-mode target.
+var ErrShadowTarget = errors.New("target is in shadow mode")
+
+func isPlannedTriggerCaller(callerID string) bool {
+	return strings.HasPrefix(callerID, "trigger:plan:") || strings.HasPrefix(callerID, "trigger:forge:")
+}
 
 var errReconcileStale = fmt.Errorf("%w: coordinator state changed during reconcile", store.ErrReconcileRequired)
 
@@ -511,6 +519,9 @@ func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store
 	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
 		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
 	}
+	if c.targetIsShadow(in.TargetKey) {
+		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrShadowTarget, in.TargetKey)
+	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
 	}
@@ -874,6 +885,11 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
+	if req.TargetKey != "" && c.targetIsShadow(req.TargetKey) {
+		reason := fmt.Sprintf("target %q is in shadow mode; launch blocked", req.TargetKey)
+		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeRefused, reason, nil, "", "", false, false)
+		return true, errors.Join(fmt.Errorf("%w: %q", ErrShadowTarget, req.TargetKey), compErr)
+	}
 	spec, err := c.resolver.Resolve(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1145,6 +1161,17 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		needStop = h != nil || live
 	}
 	if needStop {
+		// Look up target_key without blocking on unhealthy store so shadow targets
+		// never invoke backend.Stop during Override.
+		var targetKey string
+		c.withStore(func(s *store.Store) {
+			if r, gErr := s.Get(ctx, id); gErr == nil {
+				targetKey = r.TargetKey
+			}
+		})
+		if targetKey != "" && c.targetIsShadow(targetKey) {
+			return store.Request{}, fmt.Errorf("%w: %q override stop blocked", ErrShadowTarget, targetKey)
+		}
 		c.mu.Lock()
 		ov.guardRisk = true
 		c.mu.Unlock()
@@ -1523,6 +1550,9 @@ func (c *Coordinator) EnqueueWithBoundary(ctx context.Context, in store.EnqueueI
 	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
 		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
 	}
+	if c.targetIsShadow(in.TargetKey) {
+		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrShadowTarget, in.TargetKey)
+	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
 	}
@@ -1574,9 +1604,18 @@ func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (s
 	return ref, err
 }
 
+func (c *Coordinator) targetIsShadow(targetKey string) bool {
+	mc, ok := c.resolver.(interface{ TargetMode(string) (string, bool) })
+	if !ok {
+		return false
+	}
+	mode, found := mc.TargetMode(targetKey)
+	return found && mode == config.TargetModeShadow
+}
+
 func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile, insideReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
-	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
+	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && isPlannedTriggerCaller(req.CallerID) {
 		verifyState := mapped.state
 		if res.Response != nil && res.Response.State == contract.StateSucceeded {
 			verifyState = contract.StateSucceeded
