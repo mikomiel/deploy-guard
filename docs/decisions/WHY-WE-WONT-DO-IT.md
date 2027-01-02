@@ -31,7 +31,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WONT-003: No TTL-expiring resource reservations
 
 - **Status:** active, 2026-12-30
-- **Decision:** Reservations never expire on a TTL timer or missed heartbeat; only observation, reconcile, or operator override releases them. The unused bootstrap `examples/deploy-guard.example.yaml` still carries a stale `lease_ttl: 10m` field pending removal.
+- **Decision:** Reservations never expire on a TTL timer or missed heartbeat; only observation, reconcile, or operator override releases them. The bootstrap YAML example carrying `lease_ttl: 10m` was removed by `WHY-020`.
 - **Why:** Timer expiry lets a second deploy overlap a slow or paused live run.
 - **Rejected:** Lease TTLs and heartbeat auto-release (`WHY-004`).
 - **Evidence:** [types.go](../../internal/contract/types.go), [claim.go](../../internal/store/claim.go), [store/reconcile.go](../../internal/store/reconcile.go), PRs #14, #23, #25; `WHY-004`.
