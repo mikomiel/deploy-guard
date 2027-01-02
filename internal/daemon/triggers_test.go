@@ -428,11 +428,11 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 60},
 		},
 	}
-	// 1. History does not contain missingBoundary -> CompareCommits returns ErrUnavailable -> defer+error.
+	// 1. CompareStatus unavailable -> fail closed (defer+error).
 	ff := &fakeForge{
-		head:       forge.BranchHead{Branch: "main", SHA: sha},
-		summary:    forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass},
-		commitsErr: forge.ErrUnavailable,
+		head:    forge.BranchHead{Branch: "main", SHA: sha},
+		summary: forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass},
+		cmpErr:  forge.ErrUnavailable,
 	}
 	trTrunc, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
@@ -1431,6 +1431,36 @@ func (f *pagedGraphForge) Commits(_ context.Context, start string, limit int) ([
 	}
 	return out, nil
 }
+func (f *pagedGraphForge) CompareStatus(_ context.Context, base, head string) (string, error) {
+	if base == head {
+		return "identical", nil
+	}
+	isAnc := func(anc, desc string) bool {
+		seen := map[string]bool{}
+		q := []string{desc}
+		for len(q) > 0 {
+			s := q[0]
+			q = q[1:]
+			if s == anc {
+				return true
+			}
+			if seen[s] {
+				continue
+			}
+			seen[s] = true
+			q = append(q, f.graph[s].ParentSHAs...)
+		}
+		return false
+	}
+	switch {
+	case isAnc(base, head):
+		return "ahead", nil
+	case isAnc(head, base):
+		return "behind", nil
+	default:
+		return "diverged", nil
+	}
+}
 func (f *pagedGraphForge) CompareCommits(_ context.Context, base, head string) ([]forge.CommitInfo, error) {
 	dep := map[string]bool{base: true}
 	depQ := []string{base}
@@ -1651,5 +1681,61 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	now = now.Add(301 * time.Second)
 	if r, err := trNS.PollOnce(ctx, nsTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
 		t.Fatalf("ns switch after settle = (%+v, %v), want enqueue", r, err)
+	}
+
+	// Regression: after H1 succeeds (advancing LastSucceededRef), a new head H2
+	// must NOT inherit H1's OriginAt and bypass settle via max_delay.
+	const bH1 = "2121212121212121212121212121212121212121"
+	const bH2 = "2222222222222222222222222222222222222222"
+	bDir := t.TempDir()
+	bSt, _ := openTestStoreAndWAL(t, bDir)
+	bTarget := config.TargetConfig{
+		Name: "svc-bnd", DriverCommand: "/usr/libexec/deploy-guard/drivers/b", Resources: []string{"host:b.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
+		},
+	}
+	bFF := &fakeForge{
+		head:       forge.BranchHead{Branch: "main", SHA: bH1},
+		summary:    forge.CheckSummary{Ref: bH1, Verdict: contract.VerdictPass},
+		cmpStatus:  "ahead",
+		commitsErr: forge.ErrUnavailable, // proves CompareCommits truncation/cap cannot wedge forge_poll
+	}
+	trB, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{bTarget}, Enqueuer: bSt, StateStore: bSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return bFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trB.PollOnce(ctx, bTarget); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("H1 initial = (%+v, %v), want defer", r, err)
+	}
+	now = now.Add(600 * time.Second)
+	if r, err := trB.PollOnce(ctx, bTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("H1 at cap = (%+v, %v), want enqueue", r, err)
+	}
+	bCl, err := bSt.ClaimNext(ctx, now)
+	if err != nil || !bCl.Claimed {
+		t.Fatalf("H1 claim = (%+v, %v)", bCl, err)
+	}
+	if _, err := bSt.MarkStarted(ctx, bCl.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bSt.Complete(ctx, store.CompleteInput{RequestID: bCl.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	// Now H2 arrives 1s later; lastDeployed is H1, so H2 MUST reset both timestamps and defer.
+	bFF.head = forge.BranchHead{Branch: "main", SHA: bH2}
+	bFF.summary = forge.CheckSummary{Ref: bH2, Verdict: contract.VerdictPass}
+	now = now.Add(1 * time.Second)
+	if r, err := trB.PollOnce(ctx, bTarget); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("H2 after H1 succeeded bypassed settle = (%+v, %v), want defer", r, err)
+	}
+	now = now.Add(301 * time.Second)
+	if r, err := trB.PollOnce(ctx, bTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("H2 after fresh settle = (%+v, %v), want enqueue", r, err)
 	}
 }

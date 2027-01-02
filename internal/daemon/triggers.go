@@ -380,8 +380,8 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 				return rec, nil
 			}
 		}
-		repoKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch
-		oldest, newest, err := tr.resolveSettleOrigin(ctx, fc, target.Name, repoKey, head.SHA, now)
+		originKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch + "@" + lastDeployed
+		oldest, newest, err := tr.resolveSettleOrigin(ctx, fc, target.Name, originKey, head.SHA, now)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
 			tr.record(rec)
@@ -716,28 +716,24 @@ func (tr *TriggerRunner) resolveSettleOrigin(ctx context.Context, fc forge.Clien
 	}
 }
 
-type commitComparer interface {
-	CompareCommits(ctx context.Context, base, head string) ([]forge.CommitInfo, error)
-}
-
-// checkUndeployedSpan verifies via the forge compare endpoint whether headSHA
-// has commits beyond lastDeployed without trusting committer-controlled Git timestamps.
+// checkUndeployedSpan checks via CompareStatus whether headSHA has commits
+// beyond lastDeployed. Using status avoids GitHub's 250-commit compare list
+// cap and never trusts committer-controlled Git timestamps.
 func checkUndeployedSpan(ctx context.Context, fc forge.Client, lastDeployed, headSHA string) (empty bool, err error) {
-	cmp, ok := fc.(commitComparer)
+	csr, ok := fc.(compareStatusReader)
 	if !ok {
-		return false, fmt.Errorf("forge client lacks CompareCommits for settle boundary %s", lastDeployed)
+		return false, fmt.Errorf("forge client lacks CompareStatus for settle boundary %s", lastDeployed)
 	}
-	commits, err := cmp.CompareCommits(ctx, lastDeployed, headSHA)
+	status, err := csr.CompareStatus(ctx, lastDeployed, headSHA)
 	if err != nil {
-		return false, fmt.Errorf("compare commits unavailable: %w", err)
+		return false, fmt.Errorf("compare status unavailable: %w", err)
 	}
-	if len(commits) == 0 {
+	switch status {
+	case "identical", "behind":
 		return true, nil
+	case "ahead", "diverged":
+		return false, nil
+	default:
+		return false, fmt.Errorf("compare status invalid %q", status)
 	}
-	for _, c := range commits {
-		if c.SHA == headSHA {
-			return false, nil
-		}
-	}
-	return false, fmt.Errorf("compare commits missing requested head %s", headSHA)
 }
