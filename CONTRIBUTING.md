@@ -91,12 +91,13 @@ Only paths explicitly listed in [.github/exactmerge.toml](.github/exactmerge.tom
 - `README.md`
 - `CHANGELOG.md`
 - `docs/*.md`
-- `examples/*.yaml`
+- `examples/*.yaml` and `examples/*.toml`
 - `skills/deploy-guard/SKILL.md`
+- `cmd/**` and `internal/**`, only until `v0.2.0` is released (`WHY-019`)
 
-Everything else requires a human maintainer merge, including `cmd/deploy-guard/**`,
-`internal/**`, `Dockerfile`, `.dockerignore`, `scripts/**`, `.github/**`,
-`go.mod`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`,
+Everything else requires a human maintainer merge, including `Dockerfile`,
+`.dockerignore`, `scripts/**`, `.github/**`, `go.mod`, `docs/decisions/**`,
+`AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`,
 `LICENSE`, `release-please*`, every release PR, and every PR from a fork.
 
 ## Releases

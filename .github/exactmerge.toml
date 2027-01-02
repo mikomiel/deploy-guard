@@ -21,16 +21,20 @@ human_approval_below = "write"
 
 [paths]
 # Allowlist for automatic merge after green checks and exact-head App approval.
-# Everything else requires a maintainer merge, including cmd/deploy-guard/**,
-# internal/**, Dockerfile, .dockerignore, scripts/**, .github/**, go.mod,
-# go.sum, AGENTS.md, CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, LICENSE,
+# Everything else requires a maintainer merge, including Dockerfile,
+# .dockerignore, scripts/**, .github/**, go.mod, go.sum, docs/decisions/**,
+# AGENTS.md, CONTRIBUTING.md, SECURITY.md, CODE_OF_CONDUCT.md, LICENSE,
 # and release-please*.
+# Temporary, until v0.2.0 is released: cmd/** and internal/** (WHY-019).
 ordinary = [
     "README.md",
     "CHANGELOG.md",
     "docs/*.md",
     "examples/*.yaml",
+    "examples/*.toml",
     "skills/deploy-guard/SKILL.md",
+    "cmd/**",
+    "internal/**",
 ]
 dependency_update_exemption = false
 

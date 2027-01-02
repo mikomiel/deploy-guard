@@ -168,6 +168,15 @@ Never rewrite an entry: supersede it with a new one.
 - **Evidence:** [coordinator.go](../../internal/daemon/coordinator.go), [coordinator_test.go](../../internal/daemon/coordinator_test.go), [delivery.go](../../internal/delivery/delivery.go); `WHY-007`, issue #4.
 - **Revisit when:** A target policy explicitly requires blocking same-ref retries on specific partial failure classes.
 
+## WHY-019: Temporary auto-merge of product code until v0.2.0
+
+- **Status:** active, 2027-01-01
+- **Decision:** Make a time-limited exception to `WHY-016`: `cmd/**`, `internal/**` and `examples/*.toml` are eligible for automatic merge after green required checks and an exact-head app approval. Build and release files, workflows, scripts, `go.mod`, policy, security documents, `docs/decisions/`, release PRs and fork PRs still require a human maintainer merge. The change that removes the exception restores the `WHY-016` list.
+- **Why:** The first runnable daemon path is many small code changes, and a human merge of each one stalls the work. A release still needs a maintainer merge of the release PR.
+- **Rejected:** A permanent exception; auto-merge of `scripts/**`, `.github/**` or `go.mod`, which control the checks and the dependencies.
+- **Evidence:** [exactmerge.toml](../../.github/exactmerge.toml), [check_policy.py](../../scripts/check_policy.py), [CONTRIBUTING.md](../../CONTRIBUTING.md); `WHY-016`.
+- **Revisit when:** The `v0.2.0` release is due. The release pull request fails the policy check until the exception is removed.
+
 ## WHY-020: Strict TOML configuration with file-only secrets
 
 - **Status:** active, 2027-01-01
