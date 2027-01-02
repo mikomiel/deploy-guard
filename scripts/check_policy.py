@@ -132,11 +132,20 @@ assert "  schedule:" in gate and "ref: ${{ github.event.repository.default_branc
 assert gate.count("persist-credentials: false") == 3
 assert "mode: review" in gate and "mode: merge" in gate and "mode: advance" in gate
 assert "    needs: gate\n" in gate and "    needs: merge\n" in gate
+merge_block = gate.partition("\n  merge:\n")[2].partition("\n  release:\n")[0]
+assert (
+    "    if: \"!cancelled() && (needs.gate.result == 'success' || needs.gate.result == 'failure')\"\n"
+    in merge_block
+)
 # The key is in an environment that only `main` can use; the token of the job only reads.
 release_block = gate.partition("\n  release:\n")[2].partition("\n  advance:\n")[0]
 assert "!cancelled() && needs.merge.outputs.merged == 'true'" in release_block
 assert "    permissions:\n      contents: read\n" in release_block
 advance_block = gate.partition("\n  advance:\n")[2]
+assert (
+    "    if: \"!cancelled() && (needs.merge.result == 'success' || needs.merge.result == 'failure')\"\n"
+    in advance_block
+)
 assert "      name: exactmerge-advance\n" in advance_block
 assert "    permissions:\n      contents: read\n" in advance_block
 
