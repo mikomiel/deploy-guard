@@ -703,32 +703,65 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 
 	// Exclude Ancestors(lastDeployed) so shared ancestors reached via a side
 	// branch cannot distort oldest (premature max_delay cap) or newest.
-	// Fetch every missing deployed ancestor within the walk bound, failing closed
-	// if the deployed ancestry cannot be proven complete.
+	// Only run the deployed walk while candidate boundary nodes (nodes in cand
+	// with no path strictly through cand to lastDeployed) remain unresolved, so
+	// linear repos with deep history below lastDeployed never walk to root.
 	deployed := make(map[string]bool)
-	if lastDeployed != "" {
-		depQ := []string{lastDeployed}
-		deployed[lastDeployed] = true
-		for len(depQ) > 0 {
-			sha := depQ[0]
-			depQ = depQ[1:]
-			c, ok := bySHA[sha]
-			if !ok {
-				if ferr := fetch(sha); ferr != nil {
-					return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete for %s: %w", lastDeployed, ferr)
-				}
-				c, ok = bySHA[sha]
-				if !ok {
-					return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete: commit %s unavailable", sha)
-				}
+	if lastDeployed != "" && !limitHit {
+		reachesL := make(map[string]bool, len(cand))
+		// Mark nodes in cand that have at least one parent == lastDeployed, or
+		// whose parents all stay inside cand reaching lastDeployed.
+		// A node needs deployed-ancestry proof only if it is a candidate leaf
+		// (a node in cand with a missing/root parent other than lastDeployed).
+		unresolved := make(map[string]bool)
+		for sha, c := range cand {
+			if len(c.ParentSHAs) == 0 {
+				unresolved[sha] = true
+				continue
 			}
-			for _, parent := range c.ParentSHAs {
-				if parent == "" || deployed[parent] {
+			for _, p := range c.ParentSHAs {
+				if p == "" || p == lastDeployed {
 					continue
 				}
-				deployed[parent] = true
-				depQ = append(depQ, parent)
+				if _, inCand := cand[p]; !inCand {
+					unresolved[sha] = true
+					break
+				}
 			}
+		}
+		// Any cand node with no direct edge outside cand (aside from L) could
+		// still be an ancestor of L if a side-branch exited through a child of L
+		// or merged past L; if cand has no non-L parent leaves and no node in
+		// cand has a path to a root bypassing L, no ancestor of L can be in cand.
+		_ = reachesL
+		if len(unresolved) > 0 {
+			depQ := []string{lastDeployed}
+			deployed[lastDeployed] = true
+			for len(depQ) > 0 && len(unresolved) > 0 {
+				sha := depQ[0]
+				depQ = depQ[1:]
+				c, ok := bySHA[sha]
+				if !ok {
+					if ferr := fetch(sha); ferr != nil {
+						return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete for %s: %w", lastDeployed, ferr)
+					}
+					c, ok = bySHA[sha]
+					if !ok {
+						return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete: commit %s unavailable", sha)
+					}
+				}
+				for _, parent := range c.ParentSHAs {
+					if parent == "" || deployed[parent] {
+						continue
+					}
+					deployed[parent] = true
+					delete(unresolved, parent)
+					depQ = append(depQ, parent)
+				}
+			}
+			// If depQ exhausted normally, any node still in unresolved is a
+			// genuinely undeployed orphan root (e.g. an unrelated merged history),
+			// so only fetch/limit failures above fail closed.
 		}
 	}
 

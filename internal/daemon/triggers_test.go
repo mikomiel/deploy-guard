@@ -1340,4 +1340,69 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	if rec, err := tr.PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionDefer {
 		t.Fatalf("paged shared ancestor = (%+v, %v), want defer", rec, err)
 	}
+
+	// Linear repo with 1,100 commits (>20 pages) below lastDeployed and 1 new head commit must enqueue.
+	const (
+		linHead = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+		linLast = "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2"
+	)
+	linGraph := map[string]forge.CommitInfo{
+		linHead: {SHA: linHead, CommittedAt: now.Add(-400 * time.Second), ParentSHAs: []string{linLast}},
+	}
+	cur := linLast
+	for i := 1; i <= 1100; i++ {
+		next := fmt.Sprintf("9%039x", i)
+		if i == 1100 {
+			next = ""
+		}
+		var parents []string
+		if next != "" {
+			parents = []string{next}
+		}
+		linGraph[cur] = forge.CommitInfo{SHA: cur, CommittedAt: now.Add(-time.Duration(1000+i) * time.Second), ParentSHAs: parents}
+		cur = next
+	}
+	linDir := t.TempDir()
+	linSt, _ := openTestStoreAndWAL(t, linDir)
+	seedLin, err := linSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed-lin", IdempotencyKey: "seed-lin", Operation: "deploy", TargetKey: "svc-lin",
+		DeployRef: linLast, Class: contract.ClassDeploy, Resources: []string{"host:lin.example.test"}, Now: now.Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linSt.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linSt.MarkStarted(ctx, seedLin.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := linSt.Complete(ctx, store.CompleteInput{
+		RequestID: seedLin.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(-50 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	linTarget := config.TargetConfig{
+		Name: "svc-lin", DriverCommand: "/usr/libexec/deploy-guard/drivers/lin", Resources: []string{"host:lin.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
+		},
+	}
+	linPF := &pagedGraphForge{
+		head:    forge.BranchHead{Branch: "main", SHA: linHead},
+		summary: forge.CheckSummary{Ref: linHead, Verdict: contract.VerdictPass},
+		graph:   linGraph,
+	}
+	trLin, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{linTarget}, Enqueuer: linSt, StateStore: linSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return linPF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if linRec, linErr := trLin.PollOnce(ctx, linTarget); linErr != nil || linRec.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("linear deep lastDeployed = (%+v, %v), want enqueue", linRec, linErr)
+	}
 }
