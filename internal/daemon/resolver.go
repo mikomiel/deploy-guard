@@ -186,6 +186,9 @@ func (r *ConfigResolver) Resolve(ctx context.Context, req store.Request) (Target
 			return TargetSpec{}, fmt.Errorf("resolve planned request %q: reserved pin plan_digest collides with %q", req.ID, req.DeployRef)
 		}
 		pins["plan_digest"] = req.DeployRef
+		if existingRef, hasRef := pins["ref"]; hasRef && strings.HasPrefix(req.CallerID, "trigger:forge:") && existingRef != req.DeployRef {
+			return TargetSpec{}, fmt.Errorf("resolve planned request %q: saved pin ref %q conflicts with deploy_ref %q", req.ID, existingRef, req.DeployRef)
+		}
 		if _, hasRef := pins["ref"]; !hasRef {
 			pins["ref"] = req.DeployRef
 		}

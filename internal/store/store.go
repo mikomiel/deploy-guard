@@ -8,6 +8,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -296,8 +297,22 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 		if in.NeedsApproval {
 			state = contract.StateWaitingApproval
 		}
+		var enqWALSeq int64
 		if s.wal != nil {
-			if _, err := s.wal.Append(ctx, wal.Event{
+			var walDec *wal.DecisionPayload
+			if in.Decision != nil {
+				drec := *in.Decision
+				if drec.Reason == "" {
+					drec.Reason = "enqueued request " + id
+				}
+				walDec = &wal.DecisionPayload{
+					Mode:     drec.Mode,
+					Pins:     maps.Clone(drec.Pins),
+					Decision: drec.Decision,
+					Reason:   drec.Reason,
+				}
+			}
+			enqEv, err := s.wal.Append(ctx, wal.Event{
 				Time:      now,
 				Kind:      wal.EventEnqueue,
 				RequestID: id,
@@ -312,10 +327,13 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 					JoinKey:         in.JoinKey,
 					CallerDeployRef: in.DeployRef,
 					NotBefore:       notBefore,
+					Decision:        walDec,
 				},
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
+			enqWALSeq = int64(enqEv.Seq)
 		}
 		_, err = tx.ExecContext(
 			ctx,
@@ -341,7 +359,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 			if drec.Reason == "" {
 				drec.Reason = "enqueued request " + id
 			}
-			if err := s.insertDecisionTx(ctx, tx, drec); err != nil {
+			if err := s.insertDecisionWithSeqTx(ctx, tx, enqWALSeq, drec); err != nil {
 				return err
 			}
 		}

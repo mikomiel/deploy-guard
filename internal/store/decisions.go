@@ -66,10 +66,6 @@ func (s *Store) insertDecisionTx(ctx context.Context, tx *sql.Tx, rec DecisionRe
 	if pins == nil {
 		pins = map[string]string{}
 	}
-	pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
-	if err != nil {
-		return fmt.Errorf("marshal decision pins: %w", err)
-	}
 	at := normalizeNow(rec.Time)
 	var seq int64
 	if s.wal != nil {
@@ -96,11 +92,25 @@ func (s *Store) insertDecisionTx(ctx context.Context, tx *sql.Tx, rec DecisionRe
 			return err
 		}
 		seq = int64(ev.Seq)
-	} else {
+	}
+	return s.insertDecisionWithSeqTx(ctx, tx, seq, rec)
+}
+
+func (s *Store) insertDecisionWithSeqTx(ctx context.Context, tx *sql.Tx, seq int64, rec DecisionRecord) error {
+	pins := maps.Clone(rec.Pins)
+	if pins == nil {
+		pins = map[string]string{}
+	}
+	pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+	if err != nil {
+		return fmt.Errorf("marshal decision pins: %w", err)
+	}
+	if seq == 0 {
 		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&seq); err != nil {
 			return fmt.Errorf("next decision seq: %w", err)
 		}
 	}
+	at := normalizeNow(rec.Time)
 	return s.upsertDecisionTx(ctx, tx, seq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason)
 }
 
@@ -114,22 +124,44 @@ func (s *Store) upsertDecisionTx(ctx context.Context, tx *sql.Tx, seq int64, ts,
 	); err != nil {
 		return err
 	}
-	if cutoff := seq - maxRetainedDecisions; cutoff > 0 {
-		if err := s.execTx(ctx, tx, "DELETE FROM decision_records WHERE seq <= ?", cutoff); err != nil {
-			return fmt.Errorf("prune decision records: %w", err)
-		}
+	// Prune strictly by decision row count (not global WAL seq) so unrelated
+	// queue/lifecycle events never shorten decision retention.
+	if err := s.execTx(
+		ctx, tx,
+		s.rebind(`DELETE FROM decision_records WHERE seq NOT IN (
+			SELECT seq FROM decision_records ORDER BY seq DESC LIMIT ?
+		)`),
+		maxRetainedDecisions,
+	); err != nil {
+		return fmt.Errorf("prune decision records: %w", err)
 	}
 	return nil
 }
 
 func (s *Store) reconcileDecisionsTx(ctx context.Context, tx *sql.Tx, events []wal.Event) error {
 	for _, ev := range events {
-		if ev.Kind != wal.EventRecordDecision {
+		var (
+			target  string
+			ref     string
+			payload walDecisionPayload
+		)
+		switch ev.Kind {
+		case wal.EventRecordDecision:
+			if err := jsonv2.Unmarshal([]byte(ev.PlanJSON), &payload, jsonv2.RejectUnknownMembers(true)); err != nil {
+				return fmt.Errorf("decode wal decision seq=%d: %w", ev.Seq, err)
+			}
+			target = ev.TargetKey
+			ref = ev.DeployRef
+		case wal.EventEnqueue:
+			if ev.RequestMeta == nil || ev.RequestMeta.Decision == nil {
+				continue
+			}
+			d := ev.RequestMeta.Decision
+			payload = walDecisionPayload{Mode: d.Mode, Pins: d.Pins, Decision: d.Decision, Reason: d.Reason}
+			target = ev.RequestMeta.TargetKey
+			ref = ev.RequestMeta.CallerDeployRef
+		default:
 			continue
-		}
-		var payload walDecisionPayload
-		if err := jsonv2.Unmarshal([]byte(ev.PlanJSON), &payload, jsonv2.RejectUnknownMembers(true)); err != nil {
-			return fmt.Errorf("decode wal decision seq=%d: %w", ev.Seq, err)
 		}
 		pins := maps.Clone(payload.Pins)
 		if pins == nil {
@@ -140,7 +172,7 @@ func (s *Store) reconcileDecisionsTx(ctx context.Context, tx *sql.Tx, events []w
 			return fmt.Errorf("marshal reconciled decision pins seq=%d: %w", ev.Seq, err)
 		}
 		ts := normalizeNow(ev.Time).Format(fixedTimeLayout)
-		if err := s.upsertDecisionTx(ctx, tx, int64(ev.Seq), ts, ev.TargetKey, payload.Mode, ev.DeployRef, string(pinsJSON), payload.Decision, payload.Reason); err != nil {
+		if err := s.upsertDecisionTx(ctx, tx, int64(ev.Seq), ts, target, payload.Mode, ref, string(pinsJSON), payload.Decision, payload.Reason); err != nil {
 			return fmt.Errorf("reconcile decision seq=%d: %w", ev.Seq, err)
 		}
 	}

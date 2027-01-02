@@ -2002,4 +2002,79 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if shBe.stops != 0 {
 		t.Fatalf("Override called Stop after lookup error: stops=%d", shBe.stops)
 	}
+
+	// Regression 1: retention counts decision rows, NOT global WAL sequence numbers.
+	gapDir := t.TempDir()
+	gapSt, _ := openTestStoreAndWAL(t, gapDir)
+	if err := gapSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now, Target: "svc-gap", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "first",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1005 {
+		if err := gapSt.SaveSettleOrigin(ctx, store.SettleOrigin{
+			TargetKey: "svc-gap", Repo: "org/app#main@", HeadSHA: fmt.Sprintf("%040x", i+1),
+			OriginAt: now.Add(time.Duration(i) * time.Second), HeadSeenAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gapSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now.Add(2000 * time.Second), Target: "svc-gap", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "second",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := gapSt.ListDecisions(ctx, "svc-gap", 10); err != nil || len(got) != 2 {
+		t.Fatalf("WAL-gap decision retention = (%d, %v), want 2", len(got), err)
+	}
+
+	// Regression 2: forged plan Pins["ref"] != admitted SHA rejected before SavePlan and in Resolve.
+	const otherSHA = "4444444444444444444444444444444444444444"
+	forgedDrv := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, Outcome: contract.OutcomeOK,
+		Pins: map[string]string{"ref": otherSHA}, Stages: []driver.StageSpec{{ID: "apply"}},
+	}}
+	forgedDir := t.TempDir()
+	forgedSt, _ := openTestStoreAndWAL(t, forgedDir)
+	forgedTarget := config.TargetConfig{
+		Name: "svc-forged", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/fg",
+		Resources: []string{"host:fg.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	forgedFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+	}
+	trForged, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{forgedTarget}, Enqueuer: forgedSt, StateStore: forgedSt, PlanStore: forgedSt,
+		PlanDriverFor: func(string) (driver.Driver, error) { return forgedDrv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return forgedFF, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trForged.PollOnce(ctx, forgedTarget); err == nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("forged plan ref pin = (%+v, %v), want defer+err", r, err)
+	}
+	if err := forgedSt.SavePlan(ctx, store.SavedPlan{
+		TargetKey: forgedTarget.Name, Ref: headSHA,
+		Pins: map[string]string{"ref": otherSHA}, Stages: []driver.StageSpec{{ID: "apply"}}, Resources: forgedTarget.Resources,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	forgedRes, err := daemon.NewConfigResolver([]config.TargetConfig{forgedTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedRes.SetPlanStore(forgedSt)
+	if _, err := forgedRes.Resolve(ctx, store.Request{
+		ID: "req-fg", CallerID: "trigger:forge:" + forgedTarget.Name,
+		Operation: "deploy", TargetKey: forgedTarget.Name, DeployRef: headSHA, Resources: forgedTarget.Resources,
+	}); err == nil {
+		t.Fatal("expected Resolve to reject saved plan ref != deploy_ref")
+	}
 }

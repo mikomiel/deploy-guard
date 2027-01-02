@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -95,6 +96,15 @@ type CallerRecord struct {
 	Canceled       bool   `json:"canceled,omitzero"`
 }
 
+// DecisionPayload embeds a trigger enqueue decision inside EventEnqueue so
+// request creation and its enqueue audit record share a single atomic WAL event.
+type DecisionPayload struct {
+	Mode     string            `json:"mode"`
+	Pins     map[string]string `json:"pins,omitzero"`
+	Decision string            `json:"decision"`
+	Reason   string            `json:"reason,omitzero"`
+}
+
 // RequestMetadata preserves full request and caller metadata on EventEnqueue
 // and EventClaim so failover synthesis onto an empty standby retains queue
 // ordering, idempotency, and routing data.
@@ -108,6 +118,7 @@ type RequestMetadata struct {
 	CallerDeployRef string                `json:"caller_deploy_ref,omitzero"`
 	NotBefore       time.Time             `json:"not_before,omitzero"`
 	Callers         []CallerRecord        `json:"callers,omitzero"`
+	Decision        *DecisionPayload      `json:"decision,omitzero"`
 }
 
 // Event is a single committed WAL entry.
@@ -136,6 +147,11 @@ func cloneRequestMeta(m *RequestMetadata) *RequestMetadata {
 	}
 	cp := *m
 	cp.Callers = slices.Clone(m.Callers)
+	if m.Decision != nil {
+		d := *m.Decision
+		d.Pins = maps.Clone(m.Decision.Pins)
+		cp.Decision = &d
+	}
 	return &cp
 }
 
