@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mikomiel/deploy-guard/internal/config"
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/daemon"
 	"github.com/mikomiel/deploy-guard/internal/driver"
@@ -172,6 +173,10 @@ func newFakeResolver() *fakeResolver {
 		specs: make(map[string]daemon.TargetSpec),
 		errs:  make(map[string]error),
 	}
+}
+
+func (r *fakeResolver) TargetMode(string) (string, bool) {
+	return config.TargetModeExecute, true
 }
 
 func (r *fakeResolver) Resolve(_ context.Context, req store.Request) (daemon.TargetSpec, error) {

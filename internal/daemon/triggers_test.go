@@ -1779,6 +1779,15 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 }
 
+type modeLessResolver struct{}
+
+func (modeLessResolver) Resolve(context.Context, store.Request) (daemon.TargetSpec, error) {
+	return daemon.TargetSpec{}, errors.New("unexpected resolve")
+}
+func (modeLessResolver) Observe(context.Context, driver.Request) (driver.Response, error) {
+	return driver.Response{}, errors.New("unexpected observe")
+}
+
 type failOnRunStopDriver struct {
 	t         *testing.T
 	planCalls int
@@ -2064,6 +2073,46 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	if rmBe.stops != 0 {
 		t.Fatalf("Override called Stop on removed target: stops=%d", rmBe.stops)
+	}
+	// Resolver without TargetMode must fail closed at Enqueue, Step, and Override.
+	noModeRes := &modeLessResolver{}
+	nmDir := t.TempDir()
+	nmSt, nmW := openTestStoreAndWAL(t, nmDir)
+	nmBe := newFakeBackend()
+	nmCoord, err := daemon.New(daemon.Config{Store: nmSt, WAL: nmW, Backend: nmBe, Resolver: noModeRes, Observer: noModeRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nmCoord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nmCoord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-nm", Operation: "deploy",
+		TargetKey: "t-nm", Class: contract.ClassDeploy, Resources: []string{"host:nm.example.test"}, Now: now,
+	}); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Enqueue with mode-less resolver err = %v, want ErrShadowTarget", err)
+	}
+	nmEnq, err := nmSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-nm-pre", Operation: "deploy",
+		TargetKey: "t-nm", Class: contract.ClassDeploy, Resources: []string{"host:nm.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nmCoord.Step(ctx); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Step with mode-less resolver err = %v, want ErrShadowTarget", err)
+	}
+	if nmBe.starts != 0 {
+		t.Fatalf("mode-less Step started backend scope: starts=%d", nmBe.starts)
+	}
+	nmBe.put(nmEnq.Request.ID, newFakeScope(nmEnq.Request.ID, true, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{}, nil
+	}))
+	if _, err := nmCoord.Override(ctx, nmEnq.Request.ID, "nm", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Override with mode-less resolver err = %v, want ErrShadowTarget", err)
+	}
+	if nmBe.stops != 0 {
+		t.Fatalf("mode-less Override called Stop: stops=%d", nmBe.stops)
 	}
 
 	// Regression 1: retention counts decision rows, NOT global WAL sequence numbers.

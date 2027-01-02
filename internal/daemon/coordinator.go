@@ -519,8 +519,8 @@ func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store
 	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
 		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
 	}
-	if c.targetIsShadow(in.TargetKey) {
-		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrShadowTarget, in.TargetKey)
+	if err := c.requireExecuteMode(in.TargetKey); err != nil {
+		return store.EnqueueResult{}, err
 	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
@@ -885,10 +885,10 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
-	if req.TargetKey != "" && c.targetIsShadow(req.TargetKey) {
-		reason := fmt.Sprintf("target %q is in shadow mode; launch blocked", req.TargetKey)
+	if err := c.requireExecuteMode(req.TargetKey); err != nil {
+		reason := fmt.Sprintf("launch blocked for %q: %s", req.TargetKey, err.Error())
 		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeRefused, reason, nil, "", "", false, false)
-		return true, errors.Join(fmt.Errorf("%w: %q", ErrShadowTarget, req.TargetKey), compErr)
+		return true, errors.Join(err, compErr)
 	}
 	spec, err := c.resolver.Resolve(ctx, req)
 	if err != nil {
@@ -1196,17 +1196,8 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		if targetKey == "" {
 			return store.Request{}, fmt.Errorf("lookup target before override stop %s: %w", id, lookupErr)
 		}
-		if mc, ok := c.resolver.(interface{ TargetMode(string) (string, bool) }); ok {
-			mode, found := mc.TargetMode(targetKey)
-			if !found {
-				return store.Request{}, fmt.Errorf("%w: %q mode unavailable; override stop blocked", ErrUnknownTarget, targetKey)
-			}
-			if mode == config.TargetModeShadow {
-				return store.Request{}, fmt.Errorf("%w: %q override stop blocked", ErrShadowTarget, targetKey)
-			}
-			if mode != config.TargetModeExecute {
-				return store.Request{}, fmt.Errorf("override stop blocked for %q: mode %q is not execute", targetKey, mode)
-			}
+		if err := c.requireExecuteMode(targetKey); err != nil {
+			return store.Request{}, fmt.Errorf("override stop blocked: %w", err)
 		}
 		c.mu.Lock()
 		ov.guardRisk = true
@@ -1592,8 +1583,8 @@ func (c *Coordinator) EnqueueWithBoundary(ctx context.Context, in store.EnqueueI
 	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
 		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
 	}
-	if c.targetIsShadow(in.TargetKey) {
-		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrShadowTarget, in.TargetKey)
+	if err := c.requireExecuteMode(in.TargetKey); err != nil {
+		return store.EnqueueResult{}, err
 	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
@@ -1646,13 +1637,22 @@ func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (s
 	return ref, err
 }
 
-func (c *Coordinator) targetIsShadow(targetKey string) bool {
+func (c *Coordinator) requireExecuteMode(targetKey string) error {
 	mc, ok := c.resolver.(interface{ TargetMode(string) (string, bool) })
 	if !ok {
-		return false
+		return fmt.Errorf("%w: target %q mode unavailable (resolver lacks TargetMode)", ErrShadowTarget, targetKey)
 	}
 	mode, found := mc.TargetMode(targetKey)
-	return found && mode == config.TargetModeShadow
+	if !found {
+		return fmt.Errorf("%w: %q mode unavailable", ErrUnknownTarget, targetKey)
+	}
+	if mode == config.TargetModeShadow {
+		return fmt.Errorf("%w: %q", ErrShadowTarget, targetKey)
+	}
+	if mode != config.TargetModeExecute {
+		return fmt.Errorf("%w: %q mode %q is not execute", ErrShadowTarget, targetKey, mode)
+	}
+	return nil
 }
 
 func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile, insideReconcile bool) (store.Request, error) {
