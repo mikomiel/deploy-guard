@@ -877,3 +877,131 @@ func TestSchemaMigrationPostgres(t *testing.T) {
 		t.Fatalf("Get after pg migration = (%+v, %v)", reloaded, err)
 	}
 }
+
+func TestListQueueAndActiveForCallerHonorsJoinAndPartialCancel(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "wal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	s, err := store.OpenSQLite(ctx, filepath.Join(dir, "state.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	enq1, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "caller-orig", IdempotencyKey: "k1", Operation: "deploy", TargetKey: "svc-j",
+		JoinKey: "join-1", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enq2, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "caller-joined", IdempotencyKey: "k2", Operation: "deploy", TargetKey: "svc-j",
+		JoinKey: "join-1", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: t0,
+	}); err != nil || !enq2.Joined || enq2.Request.ID != enq1.Request.ID {
+		t.Fatalf("join failed: (%+v, %v)", enq2, err)
+	}
+	// Original caller partially cancels; joined caller stays active.
+	if _, err := s.CancelCaller(ctx, enq1.Request.ID, "caller-orig", "k1", t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if origQ, err := s.ListQueueForCaller(ctx, "caller-orig"); err != nil || len(origQ) != 0 {
+		t.Fatalf("canceled original caller still sees queue: (%+v, %v)", origQ, err)
+	}
+	if joinQ, err := s.ListQueueForCaller(ctx, "caller-joined"); err != nil || len(joinQ) != 1 || joinQ[0].ID != enq1.Request.ID {
+		t.Fatalf("joined caller missing queue entry: (%+v, %v)", joinQ, err)
+	}
+	if _, err := s.ClaimNext(ctx, t0.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkStarted(ctx, enq1.Request.ID, t0.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if origA, err := s.ListActiveForCaller(ctx, "caller-orig"); err != nil || len(origA) != 0 {
+		t.Fatalf("canceled original caller still sees active: (%+v, %v)", origA, err)
+	}
+	if joinA, err := s.ListActiveForCaller(ctx, "caller-joined"); err != nil || len(joinA) != 1 || joinA[0].ID != enq1.Request.ID {
+		t.Fatalf("joined caller missing active entry: (%+v, %v)", joinA, err)
+	}
+}
+
+func TestListUnresolvedPartialsSinceLastSuccess(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "wal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	s, err := store.OpenSQLite(ctx, filepath.Join(dir, "state.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Partial request with unresolved plans followed by a canceled retry must keep returning the partial.
+	p1, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "p1", Operation: "deploy", TargetKey: "svc-p",
+		DeployRef: "1111111111111111111111111111111111111111", Class: contract.ClassDeploy,
+		Resources: []string{"host:p1.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimNext(ctx, t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkStarted(ctx, p1.Request.ID, t0.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: p1.Request.ID, State: contract.StatePartial, Outcome: contract.OutcomeOK,
+		UnresolvedPlans: []string{"plan-owed-1"}, Now: t0.Add(3 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "p2", Operation: "deploy", TargetKey: "svc-p",
+		DeployRef: "2222222222222222222222222222222222222222", Class: contract.ClassDeploy,
+		Resources: []string{"host:p1.example.test"}, Now: t0.Add(4 * time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelCaller(ctx, r2.Request.ID, "c1", "p2", t0.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	partials, err := s.ListUnresolvedPartialsSinceLastSuccess(ctx, "svc-p")
+	if err != nil || len(partials) != 1 || partials[0].ID != p1.Request.ID {
+		t.Fatalf("partials after canceled retry = (%+v, %v), want [%s]", partials, err, p1.Request.ID)
+	}
+	// A subsequent succeeded request clears prior partial evidence.
+	ok3, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "p3", Operation: "deploy", TargetKey: "svc-p",
+		DeployRef: "3333333333333333333333333333333333333333", Class: contract.ClassDeploy,
+		Resources: []string{"host:p1.example.test"}, Now: t0.Add(6 * time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimNext(ctx, t0.Add(7*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkStarted(ctx, ok3.Request.ID, t0.Add(8*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: ok3.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: t0.Add(9 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := s.ListUnresolvedPartialsSinceLastSuccess(ctx, "svc-p"); err != nil || len(after) != 0 {
+		t.Fatalf("partials after success = (%+v, %v), want empty", after, err)
+	}
+}

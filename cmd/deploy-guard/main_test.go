@@ -326,3 +326,21 @@ func TestCLIProcessBoundary(t *testing.T) {
 		t.Fatalf("unknown: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
+
+func TestQuerySubcommandsRequireTLSFlagsAndCerts(t *testing.T) {
+	t.Parallel()
+	for _, cmd := range []string{"status", "queue", "delivery"} {
+		var out, errBuf bytes.Buffer
+		if code := run(context.Background(), []string{cmd}, &out, &errBuf); code != 2 {
+			t.Fatalf("%s missing flags code=%d, want 2", cmd, code)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if code := run(context.Background(), []string{
+			cmd, "--addr", "127.0.0.1:8443", "--cert", "/nonexistent/c.crt",
+			"--key", "/nonexistent/c.key", "--ca", "/nonexistent/ca.crt", "--json",
+		}, &out, &errBuf); code != 1 {
+			t.Fatalf("%s missing certs code=%d, want 1", cmd, code)
+		}
+	}
+}
