@@ -502,6 +502,36 @@ func TestCompareCommits(t *testing.T) {
 	if _, err := c.CompareStatus(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
 		t.Fatalf("bad CompareStatus err = %v, want ErrBadSchema", err)
 	}
+	// Status-less Forgejo response using merge_base_commit.
+	body = fmt.Sprintf(`{"total_commits":1,"merge_base_commit":{"sha":"%s"}}`, shaA)
+	if st, err := c.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "ahead" {
+		t.Fatalf("merge_base CompareStatus = (%q, %v), want ahead", st, err)
+	}
+	// Status-less Forgejo response without merge_base_commit uses symmetric total_commits.
+	var symFwd, symRev string
+	symSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/compare/"+shaA+"..."+shaB):
+			wri(w, 200, symFwd)
+		case strings.HasSuffix(r.URL.Path, "/compare/"+shaB+"..."+shaA):
+			wri(w, 200, symRev)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer symSrv.Close()
+	fc, err := NewForgejoClient(Config{BaseURL: symSrv.URL, Owner: "org", Repo: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symFwd, symRev = `{"total_commits":3}`, `{"total_commits":0}`
+	if st, err := fc.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "ahead" {
+		t.Fatalf("forgejo ahead = (%q, %v), want ahead", st, err)
+	}
+	symFwd, symRev = `{"total_commits":2}`, `{"total_commits":1}`
+	if st, err := fc.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "diverged" {
+		t.Fatalf("forgejo diverged = (%q, %v), want diverged", st, err)
+	}
 }
 
 func TestCommitsRequiresExplicitParents(t *testing.T) {

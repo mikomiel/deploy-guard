@@ -687,7 +687,7 @@ func (tr *TriggerRunner) resolveSettleOrigin(ctx context.Context, fc forge.Clien
 			return time.Time{}, fmt.Errorf("settle origin continuity unavailable: %w", cerr)
 		}
 		switch status {
-		case "ahead":
+		case "ahead", "identical":
 			continuous = true
 		case "behind", "diverged":
 			if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {

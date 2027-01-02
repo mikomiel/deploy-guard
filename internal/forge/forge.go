@@ -391,13 +391,19 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 }
 
 // CompareStatus returns the forge compare relationship ("ahead", "behind",
-// "identical", or "diverged") from base to head.
+// "identical", or "diverged") from base to head. It accepts GitHub's explicit
+// status field and also derives the relationship for status-less Forgejo/Gitea
+// responses via merge_base_commit or symmetric total_commits.
 func (c *httpClient) CompareStatus(ctx context.Context, base, head string) (string, error) {
 	if !validSHA(base) || !validSHA(head) {
 		return "", ErrInvalidRef
 	}
 	var raw struct {
-		Status string `json:"status"`
+		Status          string `json:"status"`
+		TotalCommits    *int   `json:"total_commits"`
+		MergeBaseCommit *struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
 	}
 	if err := c.getJSON(ctx, c.repoBase+"/compare/"+base+"..."+head, &raw); err != nil {
 		return "", err
@@ -405,6 +411,46 @@ func (c *httpClient) CompareStatus(ctx context.Context, base, head string) (stri
 	switch raw.Status {
 	case "ahead", "behind", "identical", "diverged":
 		return raw.Status, nil
+	case "":
+		if raw.MergeBaseCommit != nil {
+			mb := raw.MergeBaseCommit.SHA
+			if !validSHA(mb) {
+				return "", ErrBadSchema
+			}
+			switch {
+			case mb == base && mb == head:
+				return "identical", nil
+			case mb == base:
+				return "ahead", nil
+			case mb == head:
+				return "behind", nil
+			default:
+				return "diverged", nil
+			}
+		}
+		if raw.TotalCommits == nil || *raw.TotalCommits < 0 {
+			return "", ErrBadSchema
+		}
+		var rev struct {
+			TotalCommits *int `json:"total_commits"`
+		}
+		if err := c.getJSON(ctx, c.repoBase+"/compare/"+head+"..."+base, &rev); err != nil {
+			return "", err
+		}
+		if rev.TotalCommits == nil || *rev.TotalCommits < 0 {
+			return "", ErrBadSchema
+		}
+		fwd, bwd := *raw.TotalCommits, *rev.TotalCommits
+		switch {
+		case fwd == 0 && bwd == 0:
+			return "identical", nil
+		case fwd > 0 && bwd == 0:
+			return "ahead", nil
+		case fwd == 0 && bwd > 0:
+			return "behind", nil
+		default:
+			return "diverged", nil
+		}
 	default:
 		return "", ErrBadSchema
 	}
