@@ -1901,9 +1901,21 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if drv.planCalls != 3 {
 		t.Fatalf("execute forge poll must call plan before enqueue, planCalls=%d", drv.planCalls)
 	}
-	// Atomic enqueue decision record must exist (4 total: 3 shadow + 1 execute).
+	// Atomic enqueue decision record must exist (4 total: 3 shadow + 1 execute)
+	// and must survive WAL replay onto a brand-new empty database.
 	if recs, err := coord2.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 || recs[0].Mode != config.TargetModeExecute {
 		t.Fatalf("decisions after atomic execute enqueue = (%+v, %v), want 4 with latest execute", recs, err)
+	}
+	recDB, err := store.OpenSQLite(ctx, filepath.Join(dir, "recovered.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recDB.Close() })
+	if _, err := recDB.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := recDB.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 || recs[0].Mode != config.TargetModeExecute {
+		t.Fatalf("WAL-replayed decisions = (%+v, %v), want 4 with latest execute", recs, err)
 	}
 	// Execute forge_poll request must bind saved plan (planned_stages + plan_digest) during Resolve.
 	execSpec, err := execRes.Resolve(ctx, store.Request{
@@ -1979,7 +1991,15 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	if got, err := shSt.ListDecisions(ctx, shTarget.Name, 500); err != nil {
 		t.Fatal(err)
-	} else if len(got) != 500 || got[0].Seq != 1005 || got[len(got)-1].Seq != 506 {
-		t.Fatalf("retention page = (len:%d first:%d last:%d), want (500, 1005, 506)", len(got), got[0].Seq, got[len(got)-1].Seq)
+	} else if len(got) != 500 || got[0].Seq-got[len(got)-1].Seq != 499 {
+		t.Fatalf("retention page = (len:%d first:%d last:%d), want 500 contiguous newest WAL seqs", len(got), got[0].Seq, got[len(got)-1].Seq)
+	}
+	// Closing the store makes s.Get fail during Override; WAL identifies shTarget as shadow so Stop must NOT be called.
+	_ = shSt.Close()
+	if _, err := shCoord.Override(ctx, preEnq.Request.ID, "lookup-fail", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Override on shadow target with closed DB err = %v, want ErrShadowTarget", err)
+	}
+	if shBe.stops != 0 {
+		t.Fatalf("Override called Stop after lookup error: stops=%d", shBe.stops)
 	}
 }

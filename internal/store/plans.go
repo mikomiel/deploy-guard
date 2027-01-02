@@ -142,6 +142,20 @@ func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
 		if qErr == nil && curPins == cp.PinsJSON && curStages == cp.StagesJSON && curRes == cp.ResJSON {
 			return nil
 		}
+		if qErr == nil {
+			var activeID string
+			aErr := tx.QueryRowContext(
+				ctx,
+				s.rebind("SELECT id FROM requests WHERE target_key = ? AND deploy_ref = ? AND state IN ('queued','waiting_approval','running','uncertain') LIMIT 1"),
+				p.TargetKey, p.Ref,
+			).Scan(&activeID)
+			if aErr == nil {
+				return fmt.Errorf("%w: plan (%s, %s) is bound to active request %s", ErrIdempotencyConflict, p.TargetKey, p.Ref, activeID)
+			}
+			if !errors.Is(aErr, sql.ErrNoRows) {
+				return fmt.Errorf("check active requests for plan (%s, %s): %w", p.TargetKey, p.Ref, aErr)
+			}
+		}
 		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 			return fmt.Errorf("check existing plan (%s, %s): %w", p.TargetKey, p.Ref, qErr)
 		}
@@ -198,7 +212,10 @@ func (s *Store) reconcilePlansTx(ctx context.Context, tx *sql.Tx, events []wal.E
 	if err := s.reconcileLastSucceededTx(ctx, tx, events); err != nil {
 		return err
 	}
-	return s.reconcileSettleOriginsTx(ctx, tx, events)
+	if err := s.reconcileSettleOriginsTx(ctx, tx, events); err != nil {
+		return err
+	}
+	return s.reconcileDecisionsTx(ctx, tx, events)
 }
 
 // SettleOrigin durably tracks trusted daemon-observed timestamps for an

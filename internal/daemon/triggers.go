@@ -194,15 +194,15 @@ func defaultForgeClient(fcfg config.ForgeConfig) (forge.Client, error) {
 	return forge.NewForgejoClient(cfg)
 }
 
-func (tr *TriggerRunner) record(rec DecisionRecord) {
+func (tr *TriggerRunner) record(rec DecisionRecord) error {
 	if rec.Time.IsZero() {
 		rec.Time = tr.nowFn().UTC()
 	}
 	rec.Pins = maps.Clone(rec.Pins)
+	var persistErr error
 	if tr.decisionStore != nil && rec.Mode != "" {
-		// Fail closed on decision persistence failure so audit records cannot drop silently.
 		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := tr.decisionStore.RecordDecision(pctx, store.DecisionRecord{
+		persistErr = tr.decisionStore.RecordDecision(pctx, store.DecisionRecord{
 			Time:     rec.Time,
 			Target:   rec.Target,
 			Mode:     rec.Mode,
@@ -212,13 +212,14 @@ func (tr *TriggerRunner) record(rec DecisionRecord) {
 			Reason:   rec.Reason,
 		})
 		cancel()
-		if err != nil {
-			tr.logger.Error("decision_record_persist_failed", "target", rec.Target, "mode", rec.Mode, "error", err.Error())
+		if persistErr != nil {
+			tr.logger.Error("decision_record_persist_failed", "target", rec.Target, "mode", rec.Mode, "error", persistErr.Error())
 		}
 	}
 	if tr.onDecision != nil {
 		tr.onDecision(rec)
 	}
+	return persistErr
 }
 
 func (tr *TriggerRunner) forgeFor(target config.TargetConfig) (forge.Client, error) {
@@ -287,11 +288,11 @@ func (tr *TriggerRunner) PollOnce(ctx context.Context, target config.TargetConfi
 	}
 }
 
-func (tr *TriggerRunner) recordFor(target config.TargetConfig, rec *DecisionRecord) {
+func (tr *TriggerRunner) recordFor(target config.TargetConfig, rec *DecisionRecord) error {
 	if rec.Mode == "" {
 		rec.Mode = target.EffectiveMode()
 	}
-	tr.record(*rec)
+	return tr.record(*rec)
 }
 
 func verifyRequiredChecks(required []string, summary forge.CheckSummary) (DecisionKind, string, bool) {
@@ -466,6 +467,39 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 
 	pins["ref"] = adm.SelectedSHA
 	mode := target.EffectiveMode()
+	if mode == config.TargetModeExecute && tr.stateStore != nil {
+		// Deduplicate active/succeeded/refused forge refs before replanning so a
+		// repeated poll never attempts to overwrite an active request's bound plan.
+		callerID := "trigger:forge:" + target.Name
+		baseKey := "forge:" + target.Name + ":" + adm.SelectedSHA
+		existing, found, gErr := tr.stateStore.GetByCallerKey(ctx, callerID, baseKey)
+		if gErr != nil {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionDefer, Reason: "dedup lookup failed: " + gErr.Error()}
+			tr.recordFor(target, &rec)
+			return rec, gErr
+		}
+		if found && existing.DeployRef == adm.SelectedSHA {
+			canonTarget, cErr := contract.CanonicalResources(target.Resources...)
+			if cErr == nil && !slices.Equal(existing.Resources, canonTarget) {
+				err := fmt.Errorf("%w: existing request %s has resources %v != %v", store.ErrIdempotencyConflict, existing.ID, existing.Resources, canonTarget)
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+				_ = tr.recordFor(target, &rec)
+				return rec, err
+			}
+			switch existing.State {
+			case contract.StateQueued, contract.StateWaitingApproval, contract.StateRunning, contract.StateUncertain:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionSkip, Reason: "already active: " + existing.ID}
+				return rec, tr.recordFor(target, &rec)
+			case contract.StateSucceeded:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionSkip, Reason: "already succeeded: " + existing.ID}
+				return rec, tr.recordFor(target, &rec)
+			}
+			if existing.Outcome == contract.OutcomeRefused || existing.Outcome == contract.OutcomeInvalidRequest {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: adm.SelectedSHA, Pins: pins, Decision: DecisionRefuse, Reason: "previous request refused/invalid: " + existing.ID}
+				return rec, tr.recordFor(target, &rec)
+			}
+		}
+	}
 	cp, skip, pRec, pErr := tr.runAndSavePlan(ctx, now, target, adm.SelectedSHA, pins)
 	if pErr != nil || skip {
 		return pRec, pErr
@@ -475,8 +509,7 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins,
 			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + adm.SelectedSHA,
 		}
-		tr.recordFor(target, &rec)
-		return rec, nil
+		return rec, tr.recordFor(target, &rec)
 	}
 	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, cp.Resources, cp.Pins, hasBoundary, rawLastDeployed, epochBefore)
 }
@@ -599,8 +632,7 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 			Time: now, Target: target.Name, Mode: mode, Ref: digest, Pins: cp.Pins,
 			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + digest,
 		}
-		tr.recordFor(target, &sRec)
-		return sRec, nil
+		return sRec, tr.recordFor(target, &sRec)
 	}
 	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, cp.Resources, cp.Pins, false, "", 0)
 }

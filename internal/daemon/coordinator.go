@@ -1161,15 +1161,42 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		needStop = h != nil || live
 	}
 	if needStop {
-		// Look up target_key without blocking on unhealthy store so shadow targets
-		// never invoke backend.Stop during Override.
-		var targetKey string
+		// Fail closed: never invoke backend.Stop when target ownership or mode
+		// cannot be established. On DB outage, fall back to the WAL's authoritative
+		// request record so execute targets keep WAL override recovery while shadow
+		// targets remain strictly un-stoppable.
+		var (
+			targetKey string
+			lookupErr error
+		)
 		c.withStore(func(s *store.Store) {
-			if r, gErr := s.Get(ctx, id); gErr == nil {
+			var r store.Request
+			r, lookupErr = s.Get(ctx, id)
+			if lookupErr == nil {
 				targetKey = r.TargetKey
 			}
 		})
-		if targetKey != "" && c.targetIsShadow(targetKey) {
+		if lookupErr != nil && c.wal != nil {
+			events := c.wal.Events()
+			for i := len(events) - 1; i >= 0; i-- {
+				ev := events[i]
+				if ev.RequestID != id {
+					continue
+				}
+				if ev.TargetKey != "" {
+					targetKey = ev.TargetKey
+					break
+				}
+				if ev.RequestMeta != nil && ev.RequestMeta.TargetKey != "" {
+					targetKey = ev.RequestMeta.TargetKey
+					break
+				}
+			}
+		}
+		if targetKey == "" {
+			return store.Request{}, fmt.Errorf("lookup target before override stop %s: %w", id, lookupErr)
+		}
+		if c.targetIsShadow(targetKey) {
 			return store.Request{}, fmt.Errorf("%w: %q override stop blocked", ErrShadowTarget, targetKey)
 		}
 		c.mu.Lock()
@@ -1496,9 +1523,10 @@ func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) e
 	})
 }
 
-// RecordDecision persists one trigger or shadow decision record.
+// RecordDecision persists one trigger or shadow decision record through the
+// WAL-first write path so WAL/DB divergence marks the coordinator unhealthy.
 func (c *Coordinator) RecordDecision(ctx context.Context, rec store.DecisionRecord) error {
-	return c.withHealthyStore(func(s *store.Store) error {
+	return c.withWALWrite(func(s *store.Store) error {
 		return s.RecordDecision(ctx, rec)
 	})
 }
