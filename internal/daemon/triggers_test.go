@@ -220,7 +220,7 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 		t.Fatalf("driver err = (%+v, %v), want defer+err", rec, err)
 	}
 
-	// Non-empty plan includes top-level and stage resources, persists plan, and resolves them for Run.
+	// Non-empty plan includes top-level and stage resources, persists plan to WAL, and resolves them for Run.
 	drv.err = nil
 	drv.resp = driver.Response{
 		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: "plan-svc-plan",
@@ -242,9 +242,16 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 		t.Fatalf("enqueued Resources = %v, want %v", q[0].Resources, wantRes)
 	}
 
-	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
+	// Changing target config after enqueue must NOT leak unreserved resources into Resolve.
+	changedCfgTarget := target
+	changedCfgTarget.Resources = []string{"host:new-unreserved.example.test"}
+	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{changedCfgTarget})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Missing planStore fails closed for trigger:plan: requests.
+	if _, err := resolver.Resolve(ctx, q[0]); err == nil {
+		t.Fatal("expected Resolve to fail closed without planStore")
 	}
 	resolver.SetPlanStore(st)
 	spec, err := resolver.Resolve(ctx, q[0])
@@ -254,6 +261,33 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 	if spec.DriverReq.Pins["src-a"] != "aaa" || !slices.Equal(spec.DriverReq.Resources, wantRes) {
 		t.Fatalf("resolved spec pins=%v resources=%v", spec.DriverReq.Pins, spec.DriverReq.Resources)
 	}
+	if len(spec.DriverReq.Params["planned_stages"]) == 0 {
+		t.Fatalf("expected planned_stages bound in DriverReq.Params, got %v", spec.DriverReq.Params)
+	}
+	// Mismatched reserved resources fail closed.
+	mismatched := q[0]
+	mismatched.Resources = []string{"host:other.example.test"}
+	if _, err := resolver.Resolve(ctx, mismatched); err == nil {
+		t.Fatal("expected Resolve to fail closed on resource mismatch")
+	}
+
+	// WAL failover onto an empty standby recovers saved_plans.
+	w, err := wal.Open(filepath.Join(dir, "t.wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	db2, err := store.OpenSQLite(ctx, filepath.Join(dir, "standby.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	if _, err := db2.Reconcile(ctx, nil, now.Add(time.Minute)); err != nil {
+		t.Fatalf("db2.Reconcile: %v", err)
+	}
+	if p, found, err := db2.GetPlan(ctx, target.Name, q[0].DeployRef); err != nil || !found || !slices.Equal(p.Resources, wantRes) {
+		t.Fatalf("standby GetPlan = (%+v, %t, %v), want resources %v", p, found, err, wantRes)
+	}
 
 	// Unchanged plan skips; changed top-level resource enqueues a new request.
 	if rec, err := mkRunner().PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionSkip {
@@ -262,5 +296,123 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 	drv.resp.Resources = []string{"host:top2.example.test"}
 	if rec, err := mkRunner().PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionEnqueue {
 		t.Fatalf("changed resource plan = (%+v, %v), want enqueue", rec, err)
+	}
+}
+
+type exhaustedStateStore struct {
+	ref       string
+	resources []string
+	count     int
+}
+
+func (e *exhaustedStateStore) GetByCallerKey(_ context.Context, _, _ string) (store.Request, bool, error) {
+	e.count++
+	return store.Request{
+		ID:        "req-loop-" + string(rune('a'+(e.count%26))),
+		TargetKey: "svc-ex",
+		DeployRef: e.ref,
+		Resources: e.resources,
+		State:     contract.StatePartial,
+		Outcome:   contract.OutcomeOK,
+	}, true, nil
+}
+func (e *exhaustedStateStore) IsFailedDeployHeld(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (e *exhaustedStateStore) LastSucceededRef(context.Context, string) (string, error) {
+	return "", nil
+}
+
+func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
+	const sha = "3333333333333333333333333333333333333333"
+	const missingBoundary = "4444444444444444444444444444444444444444"
+	ctx := context.Background()
+	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
+
+	dir := t.TempDir()
+	st, _ := openTestStoreAndWAL(t, dir)
+	// Seed a succeeded deploy so lastDeployed != "".
+	enq, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed", IdempotencyKey: "seed", Operation: "deploy", TargetKey: "svc-trunc",
+		DeployRef: missingBoundary, Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkStarted(ctx, enq.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Complete(ctx, store.CompleteInput{
+		RequestID: enq.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	target := config.TargetConfig{
+		Name: "svc-trunc", DriverCommand: "/usr/libexec/deploy-guard/drivers/t",
+		Resources: []string{"host:a.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 60},
+		},
+	}
+	// History does not contain missingBoundary -> fail closed (defer + error).
+	ff := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: sha},
+		summary: forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass},
+		commits: []forge.CommitInfo{{SHA: sha, CommittedAt: now.Add(-10 * time.Second)}},
+	}
+	trTrunc, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := trTrunc.PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("truncated settle = (%+v, %v), want defer+err", rec, err)
+	}
+
+	// Retry exhaustion returns explicit refuse+error instead of false skip.
+	exTarget := target
+	exTarget.Name = "svc-ex"
+	exTarget.Trigger = &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"}
+	drv := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: "plan-svc-ex",
+		Outcome: contract.OutcomeOK, Stages: []driver.StageSpec{{ID: "apply"}},
+	}}
+	// Precompute expected ref indirectly via a real first enqueue check.
+	exStore := &exhaustedStateStore{resources: []string{"host:a.example.test"}}
+	// Match any ref returned by PollOnce by letting GetByCallerKey ignore ref mismatch only after inspecting:
+	trEx, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{exTarget}, Enqueuer: st, StateStore: exStore,
+		PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run forge_poll with known sha so ref matches exhaustedStateStore.
+	exTarget.Trigger = &config.TriggerConfig{
+		Kind: config.TriggerKindForgePoll, Interval: "1m",
+		Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+	}
+	exStore.ref = sha
+	trEx2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{exTarget}, Enqueuer: st, StateStore: exStore,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = trEx
+	recEx, err := trEx2.PollOnce(ctx, exTarget)
+	if err == nil || recEx.Decision != daemon.DecisionRefuse {
+		t.Fatalf("retry exhaustion = (%+v, %v), want refuse+err", recEx, err)
 	}
 }

@@ -12,7 +12,10 @@ import (
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
+	"github.com/mikomiel/deploy-guard/internal/wal"
 )
+
+const maxPlanWALBytes = 512 << 10
 
 // SavedPlan persists the canonical plan evaluated for a (target_key, ref) so
 // execution reserves and resolves the exact pins, stages, and resources planned.
@@ -25,8 +28,18 @@ type SavedPlan struct {
 	RecordedAt time.Time
 }
 
-// SavePlan stores or updates the canonical plan for (p.TargetKey, p.Ref).
+type walPlanPayload struct {
+	Pins      map[string]string  `json:"pins"`
+	Stages    []driver.StageSpec `json:"stages"`
+	Resources []string           `json:"resources"`
+}
+
+// SavePlan persists the canonical plan to the WAL before upserting saved_plans
+// so failover onto an empty or lagging standby recovers the exact plan.
 func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
+	if s.wal == nil {
+		return ErrWALRequired
+	}
 	if err := requireNonEmptyTrimmed("target_key", p.TargetKey); err != nil {
 		return err
 	}
@@ -57,20 +70,91 @@ func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
 	if err != nil {
 		return fmt.Errorf("marshal plan resources: %w", err)
 	}
-	ts := normalizeNow(p.RecordedAt).Format(fixedTimeLayout)
+	planPayload, err := jsonv2.Marshal(walPlanPayload{
+		Pins:      pins,
+		Stages:    ordered,
+		Resources: canon,
+	}, jsonv2.Deterministic(true))
+	if err != nil {
+		return fmt.Errorf("marshal wal plan payload: %w", err)
+	}
+	if len(planPayload) > maxPlanWALBytes {
+		return fmt.Errorf("%w: plan exceeds %d bytes", ErrInvalidRequest, maxPlanWALBytes)
+	}
+	now := normalizeNow(p.RecordedAt)
+	ts := now.Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		return s.execTx(
-			ctx, tx,
-			`INSERT INTO saved_plans (target_key, ref, pins_json, stages_json, resources_json, recorded_at)
-			 VALUES (?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (target_key, ref) DO UPDATE SET
-				pins_json = excluded.pins_json,
-				stages_json = excluded.stages_json,
-				resources_json = excluded.resources_json,
-				recorded_at = excluded.recorded_at`,
-			p.TargetKey, p.Ref, string(pinsJSON), string(stagesJSON), resJSON, ts,
-		)
+		if _, err := s.wal.Append(ctx, wal.Event{
+			Time:      now,
+			Kind:      wal.EventSavePlan,
+			TargetKey: p.TargetKey,
+			DeployRef: p.Ref,
+			PlanJSON:  string(planPayload),
+		}); err != nil {
+			return err
+		}
+		return s.upsertPlanTx(ctx, tx, p.TargetKey, p.Ref, string(pinsJSON), string(stagesJSON), resJSON, ts)
 	})
+}
+
+func (s *Store) upsertPlanTx(ctx context.Context, tx *sql.Tx, targetKey, ref, pinsJSON, stagesJSON, resJSON, ts string) error {
+	return s.execTx(
+		ctx, tx,
+		`INSERT INTO saved_plans (target_key, ref, pins_json, stages_json, resources_json, recorded_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (target_key, ref) DO UPDATE SET
+			pins_json = excluded.pins_json,
+			stages_json = excluded.stages_json,
+			resources_json = excluded.resources_json,
+			recorded_at = excluded.recorded_at`,
+		targetKey, ref, pinsJSON, stagesJSON, resJSON, ts,
+	)
+}
+
+func (s *Store) reconcilePlansTx(ctx context.Context, tx *sql.Tx, events []wal.Event) error {
+	type planKey struct{ target, ref string }
+	latest := make(map[planKey]wal.Event)
+	for _, ev := range events {
+		if ev.Kind != wal.EventSavePlan {
+			continue
+		}
+		latest[planKey{target: ev.TargetKey, ref: ev.DeployRef}] = ev
+	}
+	for k, ev := range latest {
+		var payload walPlanPayload
+		if err := jsonv2.Unmarshal([]byte(ev.PlanJSON), &payload, jsonv2.RejectUnknownMembers(true)); err != nil {
+			return fmt.Errorf("decode wal plan (%s, %s): %w", k.target, k.ref, err)
+		}
+		canon, err := contract.CanonicalResources(payload.Resources...)
+		if err != nil {
+			return fmt.Errorf("validate wal plan resources (%s, %s): %w", k.target, k.ref, err)
+		}
+		ordered, err := driver.OrderStages(payload.Stages)
+		if err != nil {
+			return fmt.Errorf("validate wal plan stages (%s, %s): %w", k.target, k.ref, err)
+		}
+		pins := payload.Pins
+		if pins == nil {
+			pins = map[string]string{}
+		}
+		pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+		if err != nil {
+			return fmt.Errorf("marshal reconciled plan pins: %w", err)
+		}
+		stagesJSON, err := jsonv2.Marshal(ordered, jsonv2.Deterministic(true))
+		if err != nil {
+			return fmt.Errorf("marshal reconciled plan stages: %w", err)
+		}
+		resJSON, err := marshalStringSlice(canon)
+		if err != nil {
+			return fmt.Errorf("marshal reconciled plan resources: %w", err)
+		}
+		ts := normalizeNow(ev.Time).Format(fixedTimeLayout)
+		if err := s.upsertPlanTx(ctx, tx, k.target, k.ref, string(pinsJSON), string(stagesJSON), resJSON, ts); err != nil {
+			return fmt.Errorf("reconcile saved plan (%s, %s): %w", k.target, k.ref, err)
+		}
+	}
+	return nil
 }
 
 // GetPlan returns the persisted plan for (targetKey, ref), if any.

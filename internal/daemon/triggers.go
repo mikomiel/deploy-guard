@@ -24,6 +24,7 @@ import (
 const (
 	maxRetryAttempts    = 100
 	settleCommitPageLen = 50
+	maxSettlePages      = 20
 )
 
 // DecisionKind classifies one trigger or pre-run admission decision.
@@ -329,37 +330,16 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 				return rec, err
 			}
 		}
-		commits, err := fc.Commits(ctx, head.SHA, settleCommitPageLen)
-		if err != nil {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "commits unavailable: " + err.Error()}
-			tr.record(rec)
-			return rec, err
-		}
-		if len(commits) == 0 || commits[0].CommittedAt.IsZero() {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "settle commit timestamp unavailable"}
-			tr.record(rec)
-			return rec, fmt.Errorf("settle commit timestamp unavailable for %s", head.SHA)
-		}
 		if lastDeployed == head.SHA {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "already deployed"}
 			tr.record(rec)
 			return rec, nil
 		}
-		newest := commits[0].CommittedAt.UTC()
-		oldest := newest
-		for _, c := range commits {
-			if lastDeployed != "" && c.SHA == lastDeployed {
-				break
-			}
-			if c.CommittedAt.IsZero() {
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "undeployed commit timestamp missing"}
-				tr.record(rec)
-				return rec, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
-			}
-			ts := c.CommittedAt.UTC()
-			if ts.Before(oldest) {
-				oldest = ts
-			}
+		newest, oldest, err := walkSettleSpan(ctx, fc, head.SHA, lastDeployed)
+		if err != nil {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+			tr.record(rec)
+			return rec, err
 		}
 		repos = []policy.RepoChange{{
 			Name:            fcfg.Owner + "/" + fcfg.Repo,
@@ -493,6 +473,7 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 			return rec, nil
 		}
 
+		exhausted := true
 		for range maxRetryAttempts {
 			existing, found, err := tr.stateStore.GetByCallerKey(ctx, callerID, idemKey)
 			if err != nil {
@@ -501,6 +482,7 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 				return rec, err
 			}
 			if !found {
+				exhausted = false
 				break
 			}
 			if existing.TargetKey != target.Name || existing.DeployRef != ref || !slices.Equal(existing.Resources, canonResources) {
@@ -533,6 +515,12 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 				return rec, nil
 			}
 		}
+		if exhausted {
+			err := fmt.Errorf("retry limit exhausted after %d attempts for %s (%s)", maxRetryAttempts, target.Name, ref)
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: err.Error()}
+			tr.record(rec)
+			return rec, err
+		}
 	}
 
 	res, err := tr.enqueuer.Enqueue(ctx, store.EnqueueInput{
@@ -560,6 +548,67 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionEnqueue, Reason: "enqueued request " + res.Request.ID}
 	tr.record(rec)
 	return rec, nil
+}
+
+func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string) (newest, oldest time.Time, err error) {
+	cursor := headSHA
+	visited := map[string]bool{}
+	foundBoundary := false
+	for page := range maxSettlePages {
+		commits, cerr := fc.Commits(ctx, cursor, settleCommitPageLen)
+		if cerr != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("commits unavailable: %w", cerr)
+		}
+		if len(commits) == 0 {
+			if page == 0 {
+				return time.Time{}, time.Time{}, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+			}
+			break
+		}
+		progressed := false
+		for i, c := range commits {
+			if visited[c.SHA] {
+				continue
+			}
+			visited[c.SHA] = true
+			progressed = true
+			if lastDeployed != "" && c.SHA == lastDeployed {
+				foundBoundary = true
+				break
+			}
+			if c.CommittedAt.IsZero() {
+				return time.Time{}, time.Time{}, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
+			}
+			ts := c.CommittedAt.UTC()
+			if page == 0 && i == 0 {
+				newest = ts
+				oldest = ts
+			} else if ts.Before(oldest) {
+				oldest = ts
+			}
+		}
+		if foundBoundary {
+			break
+		}
+		last := commits[len(commits)-1]
+		if len(commits) < settleCommitPageLen || len(last.ParentSHAs) == 0 {
+			if lastDeployed == "" {
+				foundBoundary = true
+			}
+			break
+		}
+		if !progressed || visited[last.ParentSHAs[0]] {
+			break
+		}
+		cursor = last.ParentSHAs[0]
+	}
+	if newest.IsZero() {
+		return time.Time{}, time.Time{}, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+	}
+	if !foundBoundary {
+		return time.Time{}, time.Time{}, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
+	}
+	return newest, oldest, nil
 }
 
 // planContentDigest hashes pins, stages, and the full canonical resource union

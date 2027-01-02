@@ -331,6 +331,12 @@ func (s *Store) Reconcile(ctx context.Context, liveScopes map[string]bool, now t
 			}
 		}
 
+		// Pass 5: replay WAL-persisted plans so periodic_plan execution stays
+		// bound to the exact pins, stages, and resources planned after failover.
+		if err := s.reconcilePlansTx(ctx, tx, events); err != nil {
+			return err
+		}
+
 		actions = applied
 		return nil
 	})
