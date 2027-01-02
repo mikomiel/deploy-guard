@@ -1507,18 +1507,18 @@ func (c *Coordinator) GetSettleOrigin(ctx context.Context, targetKey string) (st
 	return o, found, err
 }
 
-// SaveSettleOrigin persists a daemon-observed settle origin in the database
-// table without appending to the WAL.
+// SaveSettleOrigin persists a daemon-observed settle origin in the bounded
+// sidecar next to the WAL under the state lock, without WAL events or DB rows.
 func (c *Coordinator) SaveSettleOrigin(ctx context.Context, o store.SettleOrigin) error {
-	return c.withHealthyStore(func(s *store.Store) error {
+	return c.withWALWrite(func(s *store.Store) error {
 		return s.SaveSettleOrigin(ctx, o)
 	})
 }
 
-// ClearSettleOrigin clears any persisted settle origin from the database table
-// without appending to the WAL.
+// ClearSettleOrigin clears any persisted settle origin from the bounded sidecar
+// next to the WAL under the state lock, without WAL events or DB rows.
 func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) error {
-	return c.withHealthyStore(func(s *store.Store) error {
+	return c.withWALWrite(func(s *store.Store) error {
 		return s.ClearSettleOrigin(ctx, targetKey)
 	})
 }

@@ -2,6 +2,7 @@ package daemon_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -2124,9 +2125,10 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 1005 {
-		if err := gapSt.SaveSettleOrigin(ctx, store.SettleOrigin{
-			TargetKey: "svc-gap", Repo: "org/app#main@", HeadSHA: fmt.Sprintf("%040x", i+1),
-			OriginAt: now.Add(time.Duration(i) * time.Second), HeadSeenAt: now.Add(time.Duration(i) * time.Second),
+		if err := gapSt.SavePlan(ctx, store.SavedPlan{
+			TargetKey: "svc-gap", Ref: fmt.Sprintf("%040x", i+1),
+			Stages: []driver.StageSpec{{ID: "apply"}}, Resources: []string{"host:gap.example.test"},
+			RecordedAt: now.Add(time.Duration(i) * time.Second),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2343,7 +2345,7 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 }
 
-func TestSettleOriginsDBOnlyAndSurviveShadowRestart(t *testing.T) {
+func TestSettleOriginsSidecarOnlyAndSurviveShadowRestart(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 	const headSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -2392,11 +2394,31 @@ func TestSettleOriginsDBOnlyAndSurviveShadowRestart(t *testing.T) {
 	if got := len(w.Events()); got != 0 {
 		t.Fatalf("shadow settle origin appended %d WAL events, want 0", got)
 	}
+	sidecar := filepath.Join(dir, "settle_origins.json")
+	if _, err := os.Stat(sidecar); err != nil {
+		t.Fatalf("settle origin sidecar missing: %v", err)
+	}
+	// The database must not create or use a settle_origins table.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tableCount int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='settle_origins'`).Scan(&tableCount); err != nil {
+		_ = rawDB.Close()
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if tableCount != 0 {
+		t.Fatalf("settle_origins table present in DB, want sidecar only")
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Reopening the same DB preserves the settle timer across restart without WAL replay.
+	// Reopening the same DB preserves the settle timer across restart from the sidecar.
 	st2, err := store.OpenSQLite(ctx, dbPath, w)
 	if err != nil {
 		t.Fatal(err)
@@ -2418,21 +2440,194 @@ func TestSettleOriginsDBOnlyAndSurviveShadowRestart(t *testing.T) {
 	if err := st2.ClearSettleOrigin(ctx, target.Name); err != nil {
 		t.Fatal(err)
 	}
+	if _, found, err := st2.GetSettleOrigin(ctx, target.Name); err != nil || found {
+		t.Fatalf("cleared settle origin = (found:%t, err:%v), want (false, nil)", found, err)
+	}
 	if got := len(w.Events()); got != 0 {
 		t.Fatalf("settle origin save/clear appended %d WAL events, want 0", got)
 	}
 
-	// Losing the DB table restarts the settle timer (fails toward waiting).
-	freshSt, err := store.OpenSQLite(ctx, filepath.Join(dir, "fresh.sqlite"), w)
+	// Missing sidecar restarts the settle timer (fails toward waiting).
+	if err := os.Remove(sidecar); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	if r, err := tr2.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("poll after missing sidecar = (%+v, %v), want defer restarting timer", r, err)
+	}
+	orig, found, err := st2.GetSettleOrigin(ctx, target.Name)
+	if err != nil || !found || !orig.OriginAt.Equal(now) {
+		t.Fatalf("restarted settle origin = (%+v, %v, %v), want origin_at=%s", orig, found, err, now.Format(time.RFC3339))
+	}
+	now = now.Add(59 * time.Second)
+	if r, err := tr2.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("poll 59s after sidecar loss = (%+v, %v), want defer", r, err)
+	}
+	now = now.Add(1 * time.Second)
+	if r, err := tr2.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("poll 60s after sidecar loss = (%+v, %v), want enqueue", r, err)
+	}
+}
+
+func TestSettleOriginsForcePushABALaggingStore(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	now := start
+	const shaA = "abababababababababababababababababababab"
+	const shaB = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "events.wal"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = freshSt.Close() })
-	if _, err := freshSt.Reconcile(ctx, nil, now); err != nil {
+	t.Cleanup(func() { _ = w.Close() })
+	primary, err := store.OpenSQLite(ctx, filepath.Join(dir, "primary.sqlite"), w)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := freshSt.GetSettleOrigin(ctx, target.Name); err != nil || found {
-		t.Fatalf("fresh DB settle origin = (found:%t, err:%v), want (false, nil)", found, err)
+	target := config.TargetConfig{
+		Name: "svc-aba", Mode: config.TargetModeShadow,
+		DriverCommand: "/usr/libexec/deploy-guard/drivers/aba",
+		Resources:     []string{"host:aba.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{
+				Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main",
+				SettleSeconds: 60, MaxDelaySeconds: 300,
+			},
+		},
+	}
+	ff := &fakeForge{
+		head:      forge.BranchHead{Branch: "main", SHA: shaA},
+		summary:   forge.CheckSummary{Ref: shaA, Verdict: contract.VerdictPass},
+		cmpStatus: "diverged",
+	}
+	newRunner := func(st *store.Store) *daemon.TriggerRunner {
+		tr, rErr := daemon.NewTriggerRunner(daemon.TriggerConfig{
+			Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
+			PlanDriverFor: okPlanDriverFactory,
+			ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+			Now:           func() time.Time { return now },
+		})
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		return tr
+	}
+	trPrimary := newRunner(primary)
+	if r, err := trPrimary.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("A poll = (%+v, %v), want defer", r, err)
+	}
+	if o, ok, err := primary.GetSettleOrigin(ctx, target.Name); err != nil || !ok || o.HeadSHA != shaA || !o.OriginAt.Equal(start) {
+		t.Fatalf("origin after A = (%+v, %v, %v), want A@%s", o, ok, err, start.Format(time.RFC3339))
+	}
+
+	now = start.Add(30 * time.Second)
+	ff.head = forge.BranchHead{Branch: "main", SHA: shaB}
+	ff.summary = forge.CheckSummary{Ref: shaB, Verdict: contract.VerdictPass}
+	if r, err := trPrimary.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("B poll = (%+v, %v), want defer", r, err)
+	}
+	if o, ok, err := primary.GetSettleOrigin(ctx, target.Name); err != nil || !ok || o.HeadSHA != shaB || !o.OriginAt.Equal(now) {
+		t.Fatalf("origin after B = (%+v, %v, %v), want B@%s", o, ok, err, now.Format(time.RFC3339))
+	}
+
+	now = start.Add(60 * time.Second)
+	ff.head = forge.BranchHead{Branch: "main", SHA: shaA}
+	ff.summary = forge.CheckSummary{Ref: shaA, Verdict: contract.VerdictPass}
+	if r, err := trPrimary.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("A->B->A poll = (%+v, %v), want defer after reset", r, err)
+	}
+	resetAt := now
+	if o, ok, err := primary.GetSettleOrigin(ctx, target.Name); err != nil || !ok || o.HeadSHA != shaA || !o.OriginAt.Equal(resetAt) {
+		t.Fatalf("origin after A->B->A = (%+v, %v, %v), want A@%s", o, ok, err, resetAt.Format(time.RFC3339))
+	}
+	if err := primary.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A lagging store sharing the sidecar next to the WAL must see the reset
+	// A@resetAt, not a stale A@start that would admit at start+90s.
+	lagging, err := store.OpenSQLite(ctx, filepath.Join(dir, "lagging.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lagging.Close() })
+	if _, err := lagging.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if o, ok, err := lagging.GetSettleOrigin(ctx, target.Name); err != nil || !ok || o.HeadSHA != shaA || !o.OriginAt.Equal(resetAt) {
+		t.Fatalf("lagging store origin = (%+v, %v, %v), want A@%s", o, ok, err, resetAt.Format(time.RFC3339))
+	}
+	trLagging := newRunner(lagging)
+	now = start.Add(90 * time.Second)
+	if r, err := trLagging.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("lagging store poll at start+90s = (%+v, %v), want defer (stale origin would admit early)", r, err)
+	}
+	now = start.Add(120 * time.Second)
+	if r, err := trLagging.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("lagging store poll at start+120s = (%+v, %v), want shadow enqueue", r, err)
+	}
+	if got := len(w.Events()); got != 0 {
+		t.Fatalf("A->B->A settle origin appended %d WAL events, want 0", got)
+	}
+}
+
+func TestSettleOriginsSidecarCorruptOrUnreadableFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	const headSHA = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+	target := config.TargetConfig{
+		Name: "svc-corrupt", Mode: config.TargetModeShadow,
+		DriverCommand: "/usr/libexec/deploy-guard/drivers/corrupt",
+		Resources:     []string{"host:corrupt.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{
+				Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main",
+				SettleSeconds: 60, MaxDelaySeconds: 120,
+			},
+		},
+	}
+	ff := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+	}
+	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar := filepath.Join(dir, "settle_origins.json")
+	if err := os.WriteFile(sidecar, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := tr.PollOnce(ctx, target)
+	if err == nil || r.Decision != daemon.DecisionDefer || !strings.Contains(err.Error(), "settle origin") {
+		t.Fatalf("corrupt sidecar poll = (%+v, %v), want defer with clear error", r, err)
+	}
+	if _, _, gErr := st.GetSettleOrigin(ctx, target.Name); gErr == nil || !strings.Contains(gErr.Error(), "decode settle origins") {
+		t.Fatalf("corrupt GetSettleOrigin err = %v, want decode error", gErr)
+	}
+	if got := len(w.Events()); got != 0 {
+		t.Fatalf("corrupt sidecar poll appended %d WAL events, want 0", got)
+	}
+	if err := os.Remove(sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sidecar, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err = tr.PollOnce(ctx, target)
+	if err == nil || r.Decision != daemon.DecisionDefer || !strings.Contains(err.Error(), "read settle origins") {
+		t.Fatalf("unreadable sidecar poll = (%+v, %v), want defer with read error", r, err)
 	}
 }
 
