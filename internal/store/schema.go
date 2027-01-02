@@ -95,13 +95,6 @@ var schemaStatements = []string{
 		deploy_ref TEXT NOT NULL,
 		terminal_seq BIGINT NOT NULL
 	)`,
-	`CREATE TABLE IF NOT EXISTS settle_origins (
-		target_key TEXT PRIMARY KEY,
-		repo TEXT NOT NULL,
-		head_sha TEXT NOT NULL,
-		origin_at TEXT NOT NULL,
-		head_seen_at TEXT NOT NULL
-	)`,
 	`CREATE TABLE IF NOT EXISTS decision_records (
 		entry_id TEXT PRIMARY KEY,
 		seq BIGINT NOT NULL,

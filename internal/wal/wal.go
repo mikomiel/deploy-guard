@@ -59,21 +59,19 @@ func (e *CorruptError) Unwrap() error {
 type EventKind string
 
 const (
-	EventEnqueue           EventKind = "enqueue"
-	EventJoin              EventKind = "join"
-	EventApprove           EventKind = "approve"
-	EventCancelCaller      EventKind = "cancel_caller"
-	EventClaim             EventKind = "claim"
-	EventReserve           EventKind = "reserve"
-	EventStart             EventKind = "start"
-	EventUncertain         EventKind = "uncertain"
-	EventTerminal          EventKind = "terminal"
-	EventOverride          EventKind = "override"
-	EventRecordHold        EventKind = "record_hold"
-	EventClearHold         EventKind = "clear_hold"
-	EventSavePlan          EventKind = "save_plan"
-	EventSettleOrigin      EventKind = "settle_origin"
-	EventClearSettleOrigin EventKind = "clear_settle_origin"
+	EventEnqueue      EventKind = "enqueue"
+	EventJoin         EventKind = "join"
+	EventApprove      EventKind = "approve"
+	EventCancelCaller EventKind = "cancel_caller"
+	EventClaim        EventKind = "claim"
+	EventReserve      EventKind = "reserve"
+	EventStart        EventKind = "start"
+	EventUncertain    EventKind = "uncertain"
+	EventTerminal     EventKind = "terminal"
+	EventOverride     EventKind = "override"
+	EventRecordHold   EventKind = "record_hold"
+	EventClearHold    EventKind = "clear_hold"
+	EventSavePlan     EventKind = "save_plan"
 )
 
 // Valid reports whether k is a recognized event kind.
@@ -81,7 +79,7 @@ func (k EventKind) Valid() bool {
 	switch k {
 	case EventEnqueue, EventJoin, EventApprove, EventCancelCaller,
 		EventClaim, EventReserve, EventStart, EventUncertain, EventTerminal, EventOverride,
-		EventRecordHold, EventClearHold, EventSavePlan, EventSettleOrigin, EventClearSettleOrigin:
+		EventRecordHold, EventClearHold, EventSavePlan:
 		return true
 	default:
 		return false
@@ -199,7 +197,7 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		if ev.RequestID != "" && !validRequestID(ev.RequestID) {
 			return fmt.Errorf("%w: invalid request_id %q", ErrInvalidEvent, ev.RequestID)
 		}
-	case EventClearHold, EventSavePlan, EventSettleOrigin, EventClearSettleOrigin:
+	case EventClearHold, EventSavePlan:
 		if ev.RequestID != "" {
 			return fmt.Errorf("%w: %s must not set request_id %q", ErrInvalidEvent, ev.Kind, ev.RequestID)
 		}
@@ -216,8 +214,7 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	}
 	if (ev.TargetKey != "" || ev.DeployRef != "") &&
 		ev.Kind != EventReserve && ev.Kind != EventStart && ev.Kind != EventUncertain && ev.Kind != EventTerminal &&
-		ev.Kind != EventRecordHold && ev.Kind != EventClearHold && ev.Kind != EventSavePlan &&
-		ev.Kind != EventSettleOrigin && ev.Kind != EventClearSettleOrigin {
+		ev.Kind != EventRecordHold && ev.Kind != EventClearHold && ev.Kind != EventSavePlan {
 		return fmt.Errorf("%w: target_key/deploy_ref not allowed on %q", ErrInvalidEvent, ev.Kind)
 	}
 	if ev.PlanJSON != "" && ev.Kind != EventSavePlan {
@@ -385,20 +382,6 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		}
 		if ev.Reason != "" || ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
 			return fmt.Errorf("%w: save_plan must only set target_key, deploy_ref, and plan_json", ErrInvalidEvent)
-		}
-	case EventSettleOrigin:
-		if ev.TargetKey == "" || ev.DeployRef == "" || strings.TrimSpace(ev.Reason) == "" {
-			return fmt.Errorf("%w: settle_origin requires target_key, deploy_ref, and reason (repo)", ErrInvalidEvent)
-		}
-		if ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
-			return fmt.Errorf("%w: settle_origin must only set target_key, deploy_ref, and reason", ErrInvalidEvent)
-		}
-	case EventClearSettleOrigin:
-		if ev.TargetKey == "" || ev.DeployRef != "" {
-			return fmt.Errorf("%w: clear_settle_origin requires target_key and no deploy_ref", ErrInvalidEvent)
-		}
-		if ev.Reason != "" || ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
-			return fmt.Errorf("%w: clear_settle_origin must only set target_key", ErrInvalidEvent)
 		}
 	}
 	return nil

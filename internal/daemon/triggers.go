@@ -90,6 +90,10 @@ type settleOriginStore interface {
 	ClearSettleOrigin(ctx context.Context, targetKey string) error
 }
 
+type settleOriginPruner interface {
+	PruneSettleOrigins(ctx context.Context, activeTargets []string) error
+}
+
 type compareStatusReader interface {
 	CompareStatus(ctx context.Context, base, head string) (string, error)
 }
@@ -385,6 +389,12 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	}
 	if fcfg.SettleSeconds > 0 {
 		hasBoundary = true
+		if err := tr.pruneSettleOrigins(ctx); err != nil {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "prune settle origins failed: " + err.Error()}
+			rErr := tr.recordFor(target, &rec)
+
+			return rec, errors.Join(err, rErr)
+		}
 		if tr.stateStore != nil {
 			rawLastDeployed, err = tr.stateStore.LastSucceededRef(ctx, target.Name)
 			if err != nil {
@@ -902,6 +912,18 @@ func (tr *TriggerRunner) clearSettleOrigin(ctx context.Context, target string) e
 		return nil
 	}
 	return ost.ClearSettleOrigin(ctx, target)
+}
+
+func (tr *TriggerRunner) pruneSettleOrigins(ctx context.Context) error {
+	p, ok := tr.stateStore.(settleOriginPruner)
+	if !ok {
+		return nil
+	}
+	active := make([]string, 0, len(tr.targets))
+	for _, t := range tr.targets {
+		active = append(active, t.Name)
+	}
+	return p.PruneSettleOrigins(ctx, active)
 }
 
 func isGitSHA(ref string) bool {

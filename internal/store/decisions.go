@@ -71,41 +71,10 @@ func writeDecisionJournal(path string, j decisionJournal) error {
 	if err != nil {
 		return fmt.Errorf("encode decision journal: %w", err)
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, decisionJournalName+".tmp.*")
-	if err != nil {
-		return fmt.Errorf("create decision journal temp file: %w", err)
+	if err := writeFileAtomic(path, decisionJournalName+".tmp.*", data); err != nil {
+		return fmt.Errorf("write decision journal: %w", err)
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		return errors.Join(fmt.Errorf("chmod decision journal temp file: %w", err), tmp.Close())
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return errors.Join(fmt.Errorf("write decision journal temp file: %w", err), tmp.Close())
-	}
-	if err := tmp.Sync(); err != nil {
-		return errors.Join(fmt.Errorf("sync decision journal temp file: %w", err), tmp.Close())
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close decision journal temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("rename decision journal: %w", err)
-	}
-	cleanup = false
-	d, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("open decision journal dir: %w", err)
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	return errors.Join(syncErr, closeErr)
+	return nil
 }
 
 func validateDecisionRecord(rec DecisionRecord) error {

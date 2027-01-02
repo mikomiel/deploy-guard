@@ -1507,19 +1507,26 @@ func (c *Coordinator) GetSettleOrigin(ctx context.Context, targetKey string) (st
 	return o, found, err
 }
 
-// SaveSettleOrigin persists a daemon-observed settle origin through the WAL-first
-// write path, marking the coordinator unhealthy if WAL and database diverge.
+// SaveSettleOrigin persists a daemon-observed settle origin in the bounded
+// sidecar next to the WAL under the state lock, without WAL events or DB rows.
 func (c *Coordinator) SaveSettleOrigin(ctx context.Context, o store.SettleOrigin) error {
 	return c.withWALWrite(func(s *store.Store) error {
 		return s.SaveSettleOrigin(ctx, o)
 	})
 }
 
-// ClearSettleOrigin clears any persisted settle origin through the WAL-first
-// write path, marking the coordinator unhealthy if WAL and database diverge.
+// ClearSettleOrigin clears any persisted settle origin from the bounded sidecar
+// next to the WAL under the state lock, without WAL events or DB rows.
 func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) error {
 	return c.withWALWrite(func(s *store.Store) error {
 		return s.ClearSettleOrigin(ctx, targetKey)
+	})
+}
+
+// PruneSettleOrigins removes sidecar entries for targets no longer configured.
+func (c *Coordinator) PruneSettleOrigins(ctx context.Context, activeTargets []string) error {
+	return c.withWALWrite(func(s *store.Store) error {
+		return s.PruneSettleOrigins(ctx, activeTargets)
 	})
 }
 
