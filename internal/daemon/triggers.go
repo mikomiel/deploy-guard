@@ -620,7 +620,10 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			break
 		}
 		if page == maxSettlePages-1 {
-			return newest, oldest, true, nil
+			if lastDeployed == "" {
+				return newest, oldest, true, nil
+			}
+			return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached within %d pages)", headSHA, lastDeployed, maxSettlePages)
 		}
 		cursor = last.ParentSHAs[0]
 	}

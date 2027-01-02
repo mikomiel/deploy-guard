@@ -570,4 +570,118 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	if err != nil || rec.Decision != daemon.DecisionEnqueue {
 		t.Fatalf("mature repo bootstrap = (%+v, %v), want enqueue", rec, err)
 	}
+
+	// 4. Non-empty lastDeployed exceeding maxSettlePages must defer instead of accepting an unproven boundary.
+	const unreachedSHA = "6666666666666666666666666666666666666666"
+	seedDone, err := db2.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed-paged", IdempotencyKey: "seed-paged", Operation: "deploy", TargetKey: "svc-mature",
+		DeployRef: unreachedSHA, Class: contract.ClassDeploy, Resources: []string{"host:m2.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark unreachedSHA succeeded directly via a fresh store test target to keep queue clean.
+	dirBound := t.TempDir()
+	stBound, _ := openTestStoreAndWAL(t, dirBound)
+	seedB, err := stBound.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed-b", IdempotencyKey: "seed-b", Operation: "deploy", TargetKey: "svc-mature",
+		DeployRef: unreachedSHA, Class: contract.ClassDeploy, Resources: []string{"host:m.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stBound.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stBound.MarkStarted(ctx, seedB.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stBound.Complete(ctx, store.CompleteInput{
+		RequestID: seedB.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = seedDone
+	pf.seq = 0
+	trBound, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{matureTarget}, Enqueuer: stBound, StateStore: stBound,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recB, errB := trBound.PollOnce(ctx, matureTarget); errB == nil || recB.Decision != daemon.DecisionDefer {
+		t.Fatalf("paged non-empty unreached boundary = (%+v, %v), want defer+err", recB, errB)
+	}
+}
+
+type staticObserver struct {
+	resp driver.Response
+}
+
+func (o staticObserver) Observe(context.Context, driver.Request) (driver.Response, error) {
+	return o.resp, nil
+}
+
+func TestObserveUncertainChecksPlannedStages(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+
+	plan := store.SavedPlan{
+		TargetKey: "svc-obs-plan", Ref: "digest-obs",
+		Pins:       map[string]string{"src": "xyz"},
+		Stages:     []driver.StageSpec{{ID: "apply"}},
+		Resources:  []string{"host:o.example.test"},
+		RecordedAt: now,
+	}
+	if err := st.SavePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	enq, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "trigger:plan:svc-obs-plan", IdempotencyKey: "plan:svc-obs-plan:digest-obs",
+		Operation: "deploy", TargetKey: "svc-obs-plan", DeployRef: "digest-obs",
+		Class: contract.ClassDeploy, Resources: []string{"host:o.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkStarted(ctx, enq.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkUncertain(ctx, enq.Request.ID, "lost scope", now); err != nil {
+		t.Fatal(err)
+	}
+
+	target := config.TargetConfig{
+		Name: "svc-obs-plan", DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
+		Resources: []string{"host:o.example.test"},
+	}
+	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := staticObserver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: enq.Request.ID,
+		Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+		Observed: &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StateSucceeded},
+	}}
+	coord, err := daemon.New(daemon.Config{
+		Store: st, WAL: w, Backend: newFakeBackend(), Resolver: resolver, Observer: obs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Get(ctx, enq.Request.ID)
+	if err != nil || got.State != contract.StateUncertain {
+		t.Fatalf("observe without planned steps = (%+v, %v), want uncertain", got, err)
+	}
 }

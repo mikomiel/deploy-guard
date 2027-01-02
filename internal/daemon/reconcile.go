@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
@@ -345,6 +346,26 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (
 			Detail:     fmt.Sprintf("observed non-terminal state %q; keeping uncertain", eff),
 		})
 		return req, nil, nil
+	}
+
+	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, &obs, eff, true)
+		if vErr != nil {
+			return req, nil, vErr
+		}
+		if mismatch != "" {
+			c.emit(Event{
+				Time:       c.now(),
+				Kind:       EventUncertain,
+				RequestID:  req.ID,
+				State:      req.State,
+				Outcome:    req.Outcome,
+				Contention: obs.Contention,
+				Detail:     mismatch + "; keeping uncertain",
+				Reason:     trimReason(obs.Summary),
+			})
+			return req, nil, nil
+		}
 	}
 
 	reason := trimReason(obs.Summary)

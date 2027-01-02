@@ -1438,7 +1438,11 @@ func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (s
 func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
 	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
-		if mismatch := c.verifyPlannedStages(ctx, req, res.Response, mapped.state); mismatch != "" {
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, res.Response, mapped.state, viaReconcile)
+		if vErr != nil {
+			return store.Request{}, vErr
+		}
+		if mismatch != "" {
 			mapped = mappedResult{
 				uncertain:  true,
 				reason:     mismatch,
@@ -1467,35 +1471,56 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, recordFailedDeploy)
 }
 
-func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request, resp *driver.Response, state contract.RequestState) string {
-	plan, found, err := c.GetPlan(ctx, req.TargetKey, req.DeployRef)
+func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request, resp *driver.Response, state contract.RequestState, viaReconcile bool) (string, error) {
+	var (
+		plan  store.SavedPlan
+		found bool
+		err   error
+	)
+	// Synchronize with SwapStore/Reconcile so completion never reads a
+	// pre-replay standby snapshot and falsely marks a valid run uncertain.
+	// During Reconcile itself, Pass 5 has already replayed saved_plans.
+	c.walMu.Lock()
+	c.withStore(func(s *store.Store) {
+		if !viaReconcile {
+			c.mu.Lock()
+			if c.needsReconcile || !c.healthy {
+				c.mu.Unlock()
+				err = errReconcileStale
+				return
+			}
+			c.mu.Unlock()
+		}
+		plan, found, err = s.GetPlan(ctx, req.TargetKey, req.DeployRef)
+	})
+	c.walMu.Unlock()
 	if err != nil {
-		return "planned stage verification failed: " + trimReason(err.Error())
+		return "", err
 	}
 	if !found {
-		return "planned stage verification failed: saved plan missing"
+		return "planned stage verification failed: saved plan missing", nil
 	}
 	want := make(map[string]bool, len(plan.Stages))
 	for _, st := range plan.Stages {
 		want[st.ID] = false
 	}
 	if resp == nil {
-		return "planned stage verification failed: missing driver response"
+		return "planned stage verification failed: missing driver response", nil
 	}
 	for _, step := range resp.Steps {
 		if _, ok := want[step.StageID]; !ok {
-			return fmt.Sprintf("driver executed unplanned stage %q", step.StageID)
+			return fmt.Sprintf("driver executed unplanned stage %q", step.StageID), nil
 		}
 		want[step.StageID] = true
 	}
 	if state == contract.StateSucceeded {
 		for id, seen := range want {
 			if !seen {
-				return fmt.Sprintf("driver succeeded without reporting planned stage %q", id)
+				return fmt.Sprintf("driver succeeded without reporting planned stage %q", id), nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request, hEpoch, stEpoch uint64) error {
