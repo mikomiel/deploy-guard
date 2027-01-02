@@ -41,7 +41,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		addr = "https://" + addr
 	}
 	u, err := url.Parse(addr)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Opaque != "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		(u.Path != "" && u.Path != "/") {
 		return nil, fmt.Errorf("api client: invalid https address %q", cfg.Addr)
 	}
 	reloader, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{
@@ -66,7 +68,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	return &Client{
 		baseURL: strings.TrimRight(u.String(), "/"),
-		http:    &http.Client{Transport: tr, Timeout: timeout},
+		http: &http.Client{
+			Transport: tr,
+			Timeout:   timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}, nil
 }
 
