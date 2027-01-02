@@ -24,8 +24,9 @@ assert (
 )
 assert rules.gate_context == "review" and not rules.dependency_update_exemption
 assert rules.required_checks == ("checks", "public-content", "dependency-review")
-assert rules.review_workflow == "exactmerge-review.yml"
-assert rules.merge_workflow == "exactmerge-merge.yml"
+assert rules.review_workflow == "exactmerge.yml"
+assert rules.merge_workflow == "exactmerge.yml"
+assert rules.advance_workflow == "exactmerge.yml"
 
 expected_ordinary = {
     "README.md",
@@ -82,9 +83,7 @@ for path in (
     ".github/workflows/release-archives.yml",
     ".github/workflows/release-wheels.yml",
     ".github/workflows/release-please.yml",
-    ".github/workflows/exactmerge-review.yml",
-    ".github/workflows/exactmerge-merge.yml",
-    ".github/workflows/exactmerge-advance.yml",
+    ".github/workflows/exactmerge.yml",
     ".github/workflows/review-relay.yml",
     ".github/workflows/fork-scan.yml",
     ".github/workflows/govulncheck.yml",
@@ -111,7 +110,6 @@ for wf in sorted(workflows.iterdir()):
 
 relay = (workflows / "review-relay.yml").read_text()
 gate = (workflows / rules.review_workflow).read_text()
-merger = (workflows / rules.merge_workflow).read_text()
 release_wf = (workflows / "release.yml").read_text()
 
 assert "pypi-project: mm-deploy-guard" in release_wf
@@ -119,7 +117,7 @@ assert "pypi-project: mm-deploy-guard" in release_wf
 assert (
     "  pull_request:\n"
     "    branches: [main]\n"
-    "    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed, edited]"
+    "    types: [ready_for_review, converted_to_draft, closed, edited]"
 ) in relay
 assert "  pull_request_review:\n    types: [submitted, edited, dismissed]" in relay
 assert "    if:" not in relay
@@ -129,21 +127,18 @@ assert relay.rstrip().endswith('- run: echo "Pull request or review event receiv
 
 assert "github.event.pull_request" not in gate
 assert 'workflows: ["CI", "review relay"]' in gate and "types: [completed]" in gate
+assert "permissions: {}" in gate
 assert "  schedule:" in gate and "ref: ${{ github.event.repository.default_branch }}" in gate
-assert gate.count("persist-credentials: false") == 1 and "mode: review" in gate
-
-assert "github.event.pull_request" not in merger
-assert 'workflows: ["exactmerge review"]' in merger and "types: [completed]" in merger
-assert "  schedule:" in merger and "ref: ${{ github.event.repository.default_branch }}" in merger
-assert merger.count("persist-credentials: false") == 1 and "mode: merge" in merger
-
-advance = (workflows / "exactmerge-advance.yml").read_text()
-assert 'workflows: ["exactmerge merge"]' in advance and "types: [completed]" in advance
-assert "pull_request" not in advance and "ref: ${{ github.event.repository.default_branch }}" in advance
-assert advance.count("persist-credentials: false") == 1 and "mode: advance" in advance
+assert gate.count("persist-credentials: false") == 3
+assert "mode: review" in gate and "mode: merge" in gate and "mode: advance" in gate
+assert "    needs: gate\n" in gate and "    needs: merge\n" in gate
 # The key is in an environment that only `main` can use; the token of the job only reads.
-assert "      name: exactmerge-advance\n" in advance
-assert "permissions:\n  contents: read\n\n" in advance and advance.count("permissions:") == 1
+release_block = gate.partition("\n  release:\n")[2].partition("\n  advance:\n")[0]
+assert "!cancelled() && needs.merge.outputs.merged == 'true'" in release_block
+assert "    permissions:\n      contents: read\n" in release_block
+advance_block = gate.partition("\n  advance:\n")[2]
+assert "      name: exactmerge-advance\n" in advance_block
+assert "    permissions:\n      contents: read\n" in advance_block
 
 revision = re.compile(r"mikomiel/exactmerge(?:/(?:actions|\.github/workflows)/[\w.-]+)?@(\S+)")
 engine_head = Path(".policy-engine/.git/HEAD").read_text().strip()
@@ -153,8 +148,6 @@ for name in (
     "release.yml",
     "release-archives.yml",
     rules.review_workflow,
-    rules.merge_workflow,
-    "exactmerge-advance.yml",
     "fork-scan.yml",
 ):
     found = set(revision.findall((workflows / name).read_text()))
