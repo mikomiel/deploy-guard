@@ -13,6 +13,8 @@ import (
 	"syscall"
 
 	"github.com/mikomiel/deploy-guard/internal/buildinfo"
+	"github.com/mikomiel/deploy-guard/internal/daemon"
+	"github.com/mikomiel/deploy-guard/internal/scope"
 )
 
 const binaryName = "deploy-guard"
@@ -74,6 +76,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return versionSubcommand(rest[1:], stdout, stderr)
 	case "doctor":
 		return doctorSubcommand(rest[1:], stdout, stderr)
+	case "daemon":
+		return daemonSubcommand(ctx, rest[1:], stdout, stderr)
+	case daemon.SupervisorSubcommand:
+		return supervisorSubcommand(rest[1:], stderr)
 	case "help":
 		if len(rest) != 1 {
 			fmt.Fprintf(stderr, "%s: unexpected arguments for help: %v\n", binaryName, rest[1:])
@@ -151,6 +157,49 @@ func doctorSubcommand(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func daemonSubcommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(binaryName+" daemon", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	configPath := fs.String("config", "", "path to TOML configuration file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if _, werr := fmt.Fprintf(stdout, "Usage: %s daemon --config FILE\n\nRun the deploy-guard daemon using the TOML configuration file.\n", binaryName); werr != nil {
+				fmt.Fprintf(stderr, "%s daemon: write usage: %v\n", binaryName, werr)
+				return 1
+			}
+			return 0
+		}
+		return 2
+	}
+	if len(fs.Args()) != 0 {
+		fmt.Fprintf(stderr, "%s daemon: unexpected arguments: %v\n", binaryName, fs.Args())
+		return 2
+	}
+	if *configPath == "" {
+		fmt.Fprintf(stderr, "%s daemon: --config is required\n", binaryName)
+		return 2
+	}
+	if err := daemon.RunDaemon(ctx, daemon.RunOptions{ConfigPath: *configPath}); err != nil {
+		fmt.Fprintf(stderr, "%s daemon: %v\n", binaryName, err)
+		return 1
+	}
+	return 0
+}
+
+func supervisorSubcommand(args []string, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintf(stderr, "%s %s: expected exactly one scope directory\n", binaryName, daemon.SupervisorSubcommand)
+		return 2
+	}
+	if err := scope.RunSupervisor(args[0]); err != nil {
+		fmt.Fprintf(stderr, "%s %s: %v\n", binaryName, daemon.SupervisorSubcommand, err)
+		return 1
+	}
+	return 0
+}
+
 func writeVersionJSON(stdout, stderr io.Writer) int {
 	out := versionOutput{
 		Name:    binaryName,
@@ -169,6 +218,7 @@ func writeUsage(out, stderr io.Writer) int {
 			"Commands:\n"+
 			"  version    Print version information as JSON (use -short for plain text)\n"+
 			"  doctor     Check local readiness and print JSON status\n"+
+			"  daemon     Run the coordinator daemon (--config FILE)\n"+
 			"  help       Print this usage message\n\n"+
 			"Options:\n"+
 			"  -version, --version    Print version information as JSON\n"+

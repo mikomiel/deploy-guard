@@ -161,6 +161,30 @@ func TestRun(t *testing.T) {
 			wantCode:   2,
 			wantErrOut: true,
 		},
+		{
+			name:       "daemon missing config flag",
+			args:       []string{"daemon"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "daemon help flag",
+			args:       []string{"daemon", "--help"},
+			wantCode:   0,
+			wantStdout: "Usage: deploy-guard daemon --config FILE\n\nRun the deploy-guard daemon using the TOML configuration file.\n",
+		},
+		{
+			name:       "daemon with extra args",
+			args:       []string{"daemon", "--config", "/tmp/cfg.toml", "extra"},
+			wantCode:   2,
+			wantErrOut: true,
+		},
+		{
+			name:       "daemon invalid config path",
+			args:       []string{"daemon", "--config", "/nonexistent/deploy-guard-missing.toml"},
+			wantCode:   1,
+			wantErrOut: true,
+		},
 	}
 
 	for _, tc := range tests {
