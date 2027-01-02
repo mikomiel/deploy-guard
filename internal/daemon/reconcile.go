@@ -358,10 +358,11 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, i
 		return req, nil, nil
 	}
 
-	eff := obs.State
-	if eff == "" {
-		eff = obs.Observed.State
+	reportedEff := obs.State
+	if reportedEff == "" {
+		reportedEff = obs.Observed.State
 	}
+	eff := reportedEff
 	if eff == contract.StateSucceeded && len(plans) > 0 {
 		eff = contract.StatePartial
 	}
@@ -379,7 +380,11 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, i
 	}
 
 	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
-		mismatch, vErr := c.verifyPlannedStages(ctx, req, &obs, eff, insideReconcile)
+		verifyState := eff
+		if reportedEff == contract.StateSucceeded {
+			verifyState = contract.StateSucceeded
+		}
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, &obs, verifyState, insideReconcile)
 		if vErr != nil {
 			return req, nil, vErr
 		}

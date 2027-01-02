@@ -1513,7 +1513,11 @@ func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (s
 func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile, insideReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
 	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
-		mismatch, vErr := c.verifyPlannedStages(ctx, req, res.Response, mapped.state, insideReconcile)
+		verifyState := mapped.state
+		if res.Response != nil && res.Response.State == contract.StateSucceeded {
+			verifyState = contract.StateSucceeded
+		}
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, res.Response, verifyState, insideReconcile)
 		if vErr != nil {
 			return store.Request{}, vErr
 		}

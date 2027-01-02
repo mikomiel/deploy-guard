@@ -1062,4 +1062,92 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if mbRec, mbErr := trMB.PollOnce(ctx, mbTarget); mbErr != nil || mbRec.Decision != daemon.DecisionDefer {
 		t.Fatalf("merge-boundary second-parent newer = (%+v, %v), want defer", mbRec, mbErr)
 	}
+
+	// 11. Reported StateSucceeded downgraded by unresolved_plans must still reject missing/FAIL required stage.
+	dlDir := t.TempDir()
+	dlSt, dlW := openTestStoreAndWAL(t, dlDir)
+	dlTarget := config.TargetConfig{
+		Name: "svc-dl", DriverCommand: "/usr/libexec/deploy-guard/drivers/dl",
+		Resources: []string{"host:dl.example.test"},
+	}
+	if err := dlSt.SavePlan(ctx, store.SavedPlan{
+		TargetKey: "svc-dl", Ref: "digest-dl", Pins: map[string]string{"src": "1"},
+		Stages: []driver.StageSpec{{ID: "apply"}}, Resources: []string{"host:dl.example.test"}, RecordedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dlRes, _ := daemon.NewConfigResolver([]config.TargetConfig{dlTarget})
+	dlBE := newFakeBackend()
+	dlCoord, _ := daemon.New(daemon.Config{Store: dlSt, WAL: dlW, Backend: dlBE, Resolver: dlRes, Observer: dlRes})
+	dlRes.SetPlanStore(dlCoord)
+	if err := dlCoord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	dlEnq, err := dlCoord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "trigger:plan:svc-dl", IdempotencyKey: "plan:svc-dl:digest-dl",
+		Operation: "deploy", TargetKey: "svc-dl", DeployRef: "digest-dl",
+		Class: contract.ClassDeploy, Resources: []string{"host:dl.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlBE.put(dlEnq.Request.ID, newFakeScope(dlEnq.Request.ID, false, func(context.Context) (scope.RunResult, error) {
+		resp := &driver.Response{
+			Protocol: driver.ProtocolVersion, Verb: driver.VerbRun, RequestID: dlEnq.Request.ID,
+			Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+			UnresolvedPlans: []string{"plan-extra"},
+			Steps:           []driver.StepResult{{StageID: "apply", Verdict: contract.VerdictFail}},
+		}
+		return scope.RunResult{RequestID: dlEnq.Request.ID, ExitState: scope.ExitProven, Response: resp}, nil
+	}))
+	dlCh, dlUnsub := dlCoord.Subscribe(dlEnq.Request.ID)
+	defer dlUnsub()
+	if _, err := dlCoord.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ev := waitEvent(t, dlCh, func(ev daemon.Event) bool { return ev.Kind == daemon.EventUncertain }); ev.State != contract.StateUncertain {
+		t.Fatalf("downgraded run with FAIL required step = %+v, want uncertain", ev)
+	}
+	dlCoord.Wait()
+
+	// Same check on observeUncertain with unresolved_plans.
+	dlObs := staticObserver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbObserve, RequestID: dlEnq.Request.ID,
+		Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+		UnresolvedPlans: []string{"plan-extra"},
+		Observed:        &driver.ObserveStatus{Alive: false, ChildrenExited: true, State: contract.StateSucceeded},
+		Steps:           []driver.StepResult{{StageID: "apply", Verdict: contract.VerdictFail}},
+	}}
+	dlCoord2, _ := daemon.New(daemon.Config{Store: dlSt, WAL: dlW, Backend: newFakeBackend(), Resolver: dlRes, Observer: dlObs})
+	if err := dlCoord2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := dlSt.Get(ctx, dlEnq.Request.ID); err != nil || got.State != contract.StateUncertain {
+		t.Fatalf("downgraded observe with FAIL required step = (%+v, %v), want uncertain", got, err)
+	}
+
+	// 12. Capped first-deploy bootstrap without max_delay_seconds must fail closed.
+	pfNoCap := &pagingFakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+		summary: forge.CheckSummary{Ref: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", Verdict: contract.VerdictPass},
+		now:     now,
+	}
+	noCapTarget := config.TargetConfig{
+		Name: "svc-nocap", DriverCommand: "/usr/libexec/deploy-guard/drivers/nc", Resources: []string{"host:nc.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
+		},
+	}
+	trNoCap, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{noCapTarget}, Enqueuer: mbSt, StateStore: mbSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pfNoCap, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ncRec, ncErr := trNoCap.PollOnce(ctx, noCapTarget); ncErr == nil || ncRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("capped first-deploy without max_delay = (%+v, %v), want defer+err", ncRec, ncErr)
+	}
 }

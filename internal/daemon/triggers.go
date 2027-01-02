@@ -346,7 +346,7 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			tr.record(rec)
 			return rec, nil
 		}
-		newest, oldest, truncated, err := walkSettleSpan(ctx, fc, head.SHA, lastDeployed)
+		newest, oldest, truncated, err := walkSettleSpan(ctx, fc, head.SHA, lastDeployed, fcfg.MaxDelaySeconds > 0)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
 			tr.record(rec)
@@ -620,7 +620,7 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	return rec, nil
 }
 
-func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string) (newest, oldest time.Time, truncated bool, err error) {
+func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string, allowCappedBootstrap bool) (newest, oldest time.Time, truncated bool, err error) {
 	bySHA := make(map[string]forge.CommitInfo)
 	pagesUsed := 0
 	fetch := func(start string) error {
@@ -650,6 +650,7 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 	queue := []string{headSHA}
 	queued := map[string]bool{headSHA: true}
 	foundBoundary := lastDeployed == ""
+	limitHit := false
 
 	for len(queue) > 0 {
 		sha := queue[0]
@@ -660,9 +661,15 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		}
 		c, ok := bySHA[sha]
 		if !ok {
+			if limitHit {
+				// Already hit page cap during bootstrap; continue draining
+				// every fetched node in queue so newer queued parents still update newest.
+				continue
+			}
 			if ferr := fetch(sha); ferr != nil {
-				if errors.Is(ferr, errSettleLimit) && lastDeployed == "" && !newest.IsZero() {
-					return newest, oldest, true, nil
+				if errors.Is(ferr, errSettleLimit) && lastDeployed == "" && allowCappedBootstrap && !newest.IsZero() {
+					limitHit = true
+					continue
 				}
 				return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached): %w", headSHA, lastDeployed, ferr)
 			}
@@ -700,6 +707,9 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 	}
 	if newest.IsZero() {
 		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+	}
+	if limitHit {
+		return newest, oldest, true, nil
 	}
 	if !foundBoundary {
 		return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
