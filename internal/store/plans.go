@@ -1,0 +1,157 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/driver"
+)
+
+// SavedPlan persists the canonical plan evaluated for a (target_key, ref) so
+// execution reserves and resolves the exact pins, stages, and resources planned.
+type SavedPlan struct {
+	TargetKey  string
+	Ref        string
+	Pins       map[string]string
+	Stages     []driver.StageSpec
+	Resources  []string
+	RecordedAt time.Time
+}
+
+// SavePlan stores or updates the canonical plan for (p.TargetKey, p.Ref).
+func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
+	if err := requireNonEmptyTrimmed("target_key", p.TargetKey); err != nil {
+		return err
+	}
+	if err := requireNonEmptyTrimmed("ref", p.Ref); err != nil {
+		return err
+	}
+	canon, err := contract.CanonicalResources(p.Resources...)
+	if err != nil {
+		return fmt.Errorf("%w: plan resources: %w", ErrInvalidRequest, err)
+	}
+	ordered, err := driver.OrderStages(p.Stages)
+	if err != nil {
+		return fmt.Errorf("%w: plan stages: %w", ErrInvalidRequest, err)
+	}
+	pins := p.Pins
+	if pins == nil {
+		pins = map[string]string{}
+	}
+	pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+	if err != nil {
+		return fmt.Errorf("marshal plan pins: %w", err)
+	}
+	stagesJSON, err := jsonv2.Marshal(ordered, jsonv2.Deterministic(true))
+	if err != nil {
+		return fmt.Errorf("marshal plan stages: %w", err)
+	}
+	resJSON, err := marshalStringSlice(canon)
+	if err != nil {
+		return fmt.Errorf("marshal plan resources: %w", err)
+	}
+	ts := normalizeNow(p.RecordedAt).Format(fixedTimeLayout)
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		return s.execTx(
+			ctx, tx,
+			`INSERT INTO saved_plans (target_key, ref, pins_json, stages_json, resources_json, recorded_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (target_key, ref) DO UPDATE SET
+				pins_json = excluded.pins_json,
+				stages_json = excluded.stages_json,
+				resources_json = excluded.resources_json,
+				recorded_at = excluded.recorded_at`,
+			p.TargetKey, p.Ref, string(pinsJSON), string(stagesJSON), resJSON, ts,
+		)
+	})
+}
+
+// GetPlan returns the persisted plan for (targetKey, ref), if any.
+func (s *Store) GetPlan(ctx context.Context, targetKey, ref string) (SavedPlan, bool, error) {
+	var (
+		pinsJSON, stagesJSON, resJSON, recordedAt string
+	)
+	err := s.db.QueryRowContext(
+		ctx,
+		s.rebind("SELECT pins_json, stages_json, resources_json, recorded_at FROM saved_plans WHERE target_key = ? AND ref = ?"),
+		targetKey, ref,
+	).Scan(&pinsJSON, &stagesJSON, &resJSON, &recordedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SavedPlan{}, false, nil
+	}
+	if err != nil {
+		return SavedPlan{}, false, fmt.Errorf("get saved plan (%s, %s): %w", targetKey, ref, err)
+	}
+	var pins map[string]string
+	if err := jsonv2.Unmarshal([]byte(pinsJSON), &pins); err != nil {
+		return SavedPlan{}, false, fmt.Errorf("decode plan pins: %w", err)
+	}
+	var stages []driver.StageSpec
+	if err := jsonv2.Unmarshal([]byte(stagesJSON), &stages); err != nil {
+		return SavedPlan{}, false, fmt.Errorf("decode plan stages: %w", err)
+	}
+	var res []string
+	if err := jsonv2.Unmarshal([]byte(resJSON), &res); err != nil {
+		return SavedPlan{}, false, fmt.Errorf("decode plan resources: %w", err)
+	}
+	ts, err := time.Parse(time.RFC3339Nano, recordedAt)
+	if err != nil {
+		return SavedPlan{}, false, fmt.Errorf("parse plan recorded_at: %w", err)
+	}
+	return SavedPlan{
+		TargetKey:  targetKey,
+		Ref:        ref,
+		Pins:       maps.Clone(pins),
+		Stages:     slices.Clone(stages),
+		Resources:  res,
+		RecordedAt: ts.UTC(),
+	}, true, nil
+}
+
+// LastSucceededRef returns the most recent deploy_ref that completed in state
+// succeeded for targetKey, or empty string if none exists.
+func (s *Store) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
+	var ref string
+	err := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT deploy_ref FROM requests
+			WHERE target_key = ? AND class = ? AND state = ? AND deploy_ref != ''
+			ORDER BY updated_at DESC, created_seq DESC LIMIT 1`),
+		targetKey, string(contract.ClassDeploy), string(contract.StateSucceeded),
+	).Scan(&ref)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read last succeeded ref for %s: %w", targetKey, err)
+	}
+	return ref, nil
+}
+
+// GetByCallerKey looks up the request associated with (callerID, idempotencyKey).
+func (s *Store) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (Request, bool, error) {
+	var reqID string
+	err := s.db.QueryRowContext(
+		ctx,
+		s.rebind("SELECT request_id FROM request_callers WHERE caller_id = ? AND idempotency_key = ?"),
+		callerID, idempotencyKey,
+	).Scan(&reqID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Request{}, false, nil
+	}
+	if err != nil {
+		return Request{}, false, fmt.Errorf("lookup caller key: %w", err)
+	}
+	req, err := s.Get(ctx, reqID)
+	if err != nil {
+		return Request{}, false, err
+	}
+	return req, true, nil
+}

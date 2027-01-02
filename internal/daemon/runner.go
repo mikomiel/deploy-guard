@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/config"
+	"github.com/mikomiel/deploy-guard/internal/driver"
 	"github.com/mikomiel/deploy-guard/internal/scope"
 	"github.com/mikomiel/deploy-guard/internal/secrets"
 	"github.com/mikomiel/deploy-guard/internal/store"
@@ -129,8 +131,16 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("init scope manager: %w", err)
 	}
+	resolver.SetPlanStore(st)
 
 	onEvent := func(ev Event) {
+		level := slog.LevelInfo
+		switch ev.Kind {
+		case EventWALFallback:
+			level = slog.LevelError
+		case EventContention, EventRefused, EventUncertain, EventStoreSwapped:
+			level = slog.LevelWarn
+		}
 		attrs := []any{
 			"event", ev.Kind,
 			"event_time", ev.Time.UTC().Format(time.RFC3339Nano),
@@ -150,10 +160,13 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 		if ev.Reason != "" {
 			attrs = append(attrs, "reason", ev.Reason)
 		}
+		if ev.Detail != "" {
+			attrs = append(attrs, "detail", ev.Detail)
+		}
 		if ev.Err != "" {
 			attrs = append(attrs, "error", ev.Err)
 		}
-		logger.Info("coordinator_event", attrs...)
+		logger.Log(ctx, level, "coordinator_event", attrs...)
 	}
 
 	coord, err := New(Config{
@@ -170,14 +183,43 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 		return fmt.Errorf("init coordinator: %w", err)
 	}
 
-	var onReady func(context.Context) error
-	if opts.OnReady != nil {
-		onReady = func(readyCtx context.Context) error {
+	triggers, err := NewTriggerRunner(TriggerConfig{
+		Targets:    cfg.Targets,
+		Enqueuer:   coord,
+		StateStore: st,
+		PlanStore:  st,
+		PlanDriverFor: func(target string) (driver.Driver, error) {
+			return resolver.ExecDriverFor(target)
+		},
+		OnDecision: func(rec DecisionRecord) {
+			logger.Info("trigger_decision",
+				"target", rec.Target,
+				"decision", string(rec.Decision),
+				"ref", rec.Ref,
+				"reason", rec.Reason,
+			)
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init triggers: %w", err)
+	}
+
+	var trigWG sync.WaitGroup
+	onReady := func(readyCtx context.Context) error {
+		trigWG.Go(func() {
+			if terr := triggers.Run(readyCtx); terr != nil && readyCtx.Err() == nil {
+				logger.Error("trigger_runner_stopped", "error", terr.Error())
+			}
+		})
+		if opts.OnReady != nil {
 			return opts.OnReady(readyCtx, cfg, coord, st, walLog, resolver)
 		}
+		return nil
 	}
 
 	runErr := coord.RunWithReady(ctx, onReady)
+	trigWG.Wait()
 	if runErr != nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
 		return nil
 	}

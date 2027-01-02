@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	jsonv2 "encoding/json/v2"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -20,6 +19,11 @@ import (
 	"github.com/mikomiel/deploy-guard/internal/policy"
 	"github.com/mikomiel/deploy-guard/internal/secrets"
 	"github.com/mikomiel/deploy-guard/internal/store"
+)
+
+const (
+	maxRetryAttempts    = 100
+	settleCommitPageLen = 50
 )
 
 // DecisionKind classifies one trigger or pre-run admission decision.
@@ -47,10 +51,26 @@ type Enqueuer interface {
 	Enqueue(ctx context.Context, in store.EnqueueInput) (store.EnqueueResult, error)
 }
 
+// TriggerStateStore provides read-only state queries used by TriggerRunner for
+// settle caps, hold checks, and retry-safe deduplication.
+type TriggerStateStore interface {
+	GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error)
+	IsFailedDeployHeld(ctx context.Context, targetKey, ref string) (bool, error)
+	LastSucceededRef(ctx context.Context, targetKey string) (string, error)
+}
+
+// TriggerPlanStore persists canonical evaluated plans so execution uses the
+// exact pins, stages, and resource union that were planned.
+type TriggerPlanStore interface {
+	SavePlan(ctx context.Context, p store.SavedPlan) error
+}
+
 // TriggerConfig configures TriggerRunner.
 type TriggerConfig struct {
 	Targets       []config.TargetConfig
 	Enqueuer      Enqueuer
+	StateStore    TriggerStateStore
+	PlanStore     TriggerPlanStore
 	PlanDriverFor func(target string) (driver.Driver, error)
 	ForgeFactory  func(config.ForgeConfig) (forge.Client, error)
 	OnDecision    func(DecisionRecord)
@@ -63,6 +83,8 @@ type TriggerConfig struct {
 type TriggerRunner struct {
 	targets      []config.TargetConfig
 	enqueuer     Enqueuer
+	stateStore   TriggerStateStore
+	planStore    TriggerPlanStore
 	planDriver   func(string) (driver.Driver, error)
 	forgeFactory func(config.ForgeConfig) (forge.Client, error)
 	onDecision   func(DecisionRecord)
@@ -103,9 +125,23 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 		cp.Resources = slices.Clone(t.Resources)
 		active = append(active, cp)
 	}
+	stateStore := cfg.StateStore
+	if stateStore == nil {
+		if ss, ok := cfg.Enqueuer.(TriggerStateStore); ok {
+			stateStore = ss
+		}
+	}
+	planStore := cfg.PlanStore
+	if planStore == nil {
+		if ps, ok := cfg.Enqueuer.(TriggerPlanStore); ok {
+			planStore = ps
+		}
+	}
 	return &TriggerRunner{
 		targets:      active,
 		enqueuer:     cfg.Enqueuer,
+		stateStore:   stateStore,
+		planStore:    planStore,
 		planDriver:   cfg.PlanDriverFor,
 		forgeFactory: ff,
 		onDecision:   cfg.OnDecision,
@@ -210,6 +246,33 @@ func (tr *TriggerRunner) PollOnce(ctx context.Context, target config.TargetConfi
 	}
 }
 
+func verifyRequiredChecks(required []string, summary forge.CheckSummary) (DecisionKind, string, bool) {
+	if len(required) == 0 {
+		return "", "", true
+	}
+	byName := make(map[string]forge.CheckContext, len(summary.Checks))
+	for _, c := range summary.Checks {
+		byName[c.Name] = c
+	}
+	for _, reqName := range required {
+		c, ok := byName[reqName]
+		if !ok {
+			return DecisionDefer, fmt.Sprintf("required check %q missing", reqName), false
+		}
+		if c.Running {
+			return DecisionDefer, fmt.Sprintf("required check %q still running", reqName), false
+		}
+		if c.Verdict != contract.VerdictPass {
+			kind := DecisionDefer
+			if c.Verdict == contract.VerdictFail {
+				kind = DecisionRefuse
+			}
+			return kind, fmt.Sprintf("required check %q verdict is %s", reqName, c.Verdict), false
+		}
+	}
+	return "", "", true
+}
+
 func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConfig) (DecisionRecord, error) {
 	now := tr.nowFn().UTC()
 	fc, err := tr.forgeFor(target)
@@ -249,24 +312,62 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 		tr.record(rec)
 		return rec, nil
 	}
+	if kind, reason, ok := verifyRequiredChecks(head.RequiredChecks, summary); !ok {
+		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: kind, Reason: reason}
+		tr.record(rec)
+		return rec, nil
+	}
 
 	var repos []policy.RepoChange
 	if fcfg.SettleSeconds > 0 {
-		commits, err := fc.Commits(ctx, head.SHA, 1)
+		var lastDeployed string
+		if tr.stateStore != nil {
+			lastDeployed, err = tr.stateStore.LastSucceededRef(ctx, target.Name)
+			if err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "last deployed ref unavailable: " + err.Error()}
+				tr.record(rec)
+				return rec, err
+			}
+		}
+		commits, err := fc.Commits(ctx, head.SHA, settleCommitPageLen)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "commits unavailable: " + err.Error()}
 			tr.record(rec)
 			return rec, err
 		}
-		if len(commits) > 0 && !commits[0].CommittedAt.IsZero() {
-			ts := commits[0].CommittedAt.UTC()
-			repos = []policy.RepoChange{{
-				Name:           fcfg.Owner + "/" + fcfg.Repo,
-				HeadSHA:        head.SHA,
-				OldestCommitAt: ts,
-				NewestCommitAt: ts,
-			}}
+		if len(commits) == 0 || commits[0].CommittedAt.IsZero() {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "settle commit timestamp unavailable"}
+			tr.record(rec)
+			return rec, fmt.Errorf("settle commit timestamp unavailable for %s", head.SHA)
 		}
+		if lastDeployed == head.SHA {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "already deployed"}
+			tr.record(rec)
+			return rec, nil
+		}
+		newest := commits[0].CommittedAt.UTC()
+		oldest := newest
+		for _, c := range commits {
+			if lastDeployed != "" && c.SHA == lastDeployed {
+				break
+			}
+			if c.CommittedAt.IsZero() {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "undeployed commit timestamp missing"}
+				tr.record(rec)
+				return rec, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
+			}
+			ts := c.CommittedAt.UTC()
+			if ts.Before(oldest) {
+				oldest = ts
+			}
+		}
+		repos = []policy.RepoChange{{
+			Name:            fcfg.Owner + "/" + fcfg.Repo,
+			LastDeployedSHA: lastDeployed,
+			HeadSHA:         head.SHA,
+			OldestCommitAt:  oldest,
+			NewestCommitAt:  newest,
+		}}
 	}
 
 	adm, err := policy.EvaluateAdmission(policy.AdmissionInput{
@@ -297,7 +398,7 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	}
 
 	pins["ref"] = adm.SelectedSHA
-	return tr.enqueueDedup(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, pins)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, target.Resources, pins)
 }
 
 func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.TargetConfig) (DecisionRecord, error) {
@@ -334,22 +435,106 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 		return rec, nil
 	}
 
-	digest, err := planContentDigest(resp.Pins, resp.Stages)
+	extraRes := append(slices.Clone(target.Resources), resp.Resources...)
+	planResources, err := driver.PlanResources(resp.Stages, extraRes...)
+	if err != nil {
+		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan resources invalid: " + err.Error()}
+		tr.record(rec)
+		return rec, err
+	}
+	digest, err := planContentDigest(resp.Pins, resp.Stages, planResources)
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan digest failed: " + err.Error()}
 		tr.record(rec)
 		return rec, err
 	}
-	return tr.enqueueDedup(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, resp.Pins)
+	if tr.planStore != nil {
+		if err := tr.planStore.SavePlan(ctx, store.SavedPlan{
+			TargetKey:  target.Name,
+			Ref:        digest,
+			Pins:       resp.Pins,
+			Stages:     resp.Stages,
+			Resources:  planResources,
+			RecordedAt: now,
+		}); err != nil {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: digest, Pins: resp.Pins, Decision: DecisionDefer, Reason: "save plan failed: " + err.Error()}
+			tr.record(rec)
+			return rec, err
+		}
+	}
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, planResources, resp.Pins)
 }
 
-func (tr *TriggerRunner) enqueueDedup(
+func (tr *TriggerRunner) enqueueWithRetryCheck(
 	ctx context.Context,
 	now time.Time,
 	target config.TargetConfig,
-	callerID, idemKey, joinKey, ref string,
+	callerID, baseKey, joinKey, ref string,
+	resources []string,
 	pins map[string]string,
 ) (DecisionRecord, error) {
+	idemKey := baseKey
+	canonResources, err := contract.CanonicalResources(resources...)
+	if err != nil {
+		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "invalid resources: " + err.Error()}
+		tr.record(rec)
+		return rec, err
+	}
+	if tr.stateStore != nil {
+		held, err := tr.stateStore.IsFailedDeployHeld(ctx, target.Name, ref)
+		if err != nil {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "hold check failed: " + err.Error()}
+			tr.record(rec)
+			return rec, err
+		}
+		if held {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "deploy ref held"}
+			tr.record(rec)
+			return rec, nil
+		}
+
+		for range maxRetryAttempts {
+			existing, found, err := tr.stateStore.GetByCallerKey(ctx, callerID, idemKey)
+			if err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "dedup lookup failed: " + err.Error()}
+				tr.record(rec)
+				return rec, err
+			}
+			if !found {
+				break
+			}
+			if existing.TargetKey != target.Name || existing.DeployRef != ref || !slices.Equal(existing.Resources, canonResources) {
+				err := fmt.Errorf("%w: trigger payload changed for %s (%s)", store.ErrIdempotencyConflict, target.Name, ref)
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+				tr.record(rec)
+				return rec, err
+			}
+			switch existing.State {
+			case contract.StateWaitingApproval, contract.StateQueued, contract.StateRunning, contract.StateUncertain:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already active: " + existing.ID}
+				tr.record(rec)
+				return rec, nil
+			case contract.StateSucceeded:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already succeeded: " + existing.ID}
+				tr.record(rec)
+				return rec, nil
+			case contract.StateFailed:
+				if existing.Outcome == contract.OutcomeInvalidRequest {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "previous request invalid: " + existing.ID}
+					tr.record(rec)
+					return rec, nil
+				}
+				idemKey = baseKey + ":after:" + existing.ID
+			case contract.StatePartial, contract.StateCanceled:
+				idemKey = baseKey + ":after:" + existing.ID
+			default:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "existing request state: " + string(existing.State)}
+				tr.record(rec)
+				return rec, nil
+			}
+		}
+	}
+
 	res, err := tr.enqueuer.Enqueue(ctx, store.EnqueueInput{
 		CallerID:       callerID,
 		IdempotencyKey: idemKey,
@@ -358,21 +543,17 @@ func (tr *TriggerRunner) enqueueDedup(
 		JoinKey:        joinKey,
 		DeployRef:      ref,
 		Class:          contract.ClassDeploy,
-		Resources:      slices.Clone(target.Resources),
+		Resources:      slices.Clone(resources),
 		Now:            now,
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrIdempotencyConflict) {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already enqueued"}
-			tr.record(rec)
-			return rec, nil
-		}
+		// Never swallow ErrIdempotencyConflict as a successful skip.
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "enqueue failed: " + err.Error()}
 		tr.record(rec)
 		return rec, err
 	}
 	if res.Reused || res.Joined {
-		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already enqueued"}
+		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already enqueued: " + res.Request.ID}
 		tr.record(rec)
 		return rec, nil
 	}
@@ -381,14 +562,17 @@ func (tr *TriggerRunner) enqueueDedup(
 	return rec, nil
 }
 
-// planContentDigest hashes only plan pins and stages (never time or request_id).
-func planContentDigest(pins map[string]string, stages []driver.StageSpec) (string, error) {
+// planContentDigest hashes pins, stages, and the full canonical resource union
+// (never time or request_id).
+func planContentDigest(pins map[string]string, stages []driver.StageSpec, resources []string) (string, error) {
 	payload := struct {
-		Pins   map[string]string  `json:"pins,omitzero"`
-		Stages []driver.StageSpec `json:"stages"`
+		Pins      map[string]string  `json:"pins,omitzero"`
+		Stages    []driver.StageSpec `json:"stages"`
+		Resources []string           `json:"resources"`
 	}{
-		Pins:   pins,
-		Stages: stages,
+		Pins:      pins,
+		Stages:    stages,
+		Resources: resources,
 	}
 	raw, err := jsonv2.Marshal(payload, jsonv2.Deterministic(true))
 	if err != nil {

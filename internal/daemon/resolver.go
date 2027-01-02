@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,8 +19,21 @@ import (
 // ConfigResolver implements TargetResolver and Observer from validated TOML
 // target configuration without shell interpolation or PATH lookup.
 type ConfigResolver struct {
-	targets map[string]config.TargetConfig
-	baseEnv func() []string
+	targets   map[string]config.TargetConfig
+	baseEnv   func() []string
+	planStore interface {
+		GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error)
+	}
+}
+
+// SetPlanStore attaches a persisted plan store so Resolve restores the exact
+// pins and resource union evaluated during periodic_plan triggering.
+func (r *ConfigResolver) SetPlanStore(ps interface {
+	GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error)
+}) {
+	if r != nil {
+		r.planStore = ps
+	}
 }
 
 var (
@@ -103,22 +117,43 @@ func (r *ConfigResolver) ExecDriverFor(targetKey string) (*driver.ExecDriver, er
 }
 
 // Resolve maps req to an absolute-path ExecSpec and driver.Request.
-func (r *ConfigResolver) Resolve(_ context.Context, req store.Request) (TargetSpec, error) {
+func (r *ConfigResolver) Resolve(ctx context.Context, req store.Request) (TargetSpec, error) {
 	t, ok := r.Target(req.TargetKey)
 	if !ok {
 		return TargetSpec{}, fmt.Errorf("%w: %q", ErrUnknownTarget, req.TargetKey)
 	}
 	resources := t.Resources
+	var pins map[string]string
+	if req.DeployRef != "" {
+		pins = map[string]string{"ref": req.DeployRef}
+		if r.planStore != nil {
+			plan, found, err := r.planStore.GetPlan(ctx, req.TargetKey, req.DeployRef)
+			if err != nil {
+				return TargetSpec{}, fmt.Errorf("load saved plan for %q (%s): %w", req.TargetKey, req.DeployRef, err)
+			}
+			if found {
+				pins = maps.Clone(plan.Pins)
+				if pins == nil {
+					pins = map[string]string{}
+				}
+				if _, hasRef := pins["ref"]; !hasRef {
+					pins["ref"] = req.DeployRef
+				}
+				merged := append(slices.Clone(t.Resources), plan.Resources...)
+				canon, err := contract.CanonicalResources(merged...)
+				if err != nil {
+					return TargetSpec{}, fmt.Errorf("resolve saved plan %q resources: %w", req.TargetKey, err)
+				}
+				resources = canon
+			}
+		}
+	}
 	if len(req.Resources) > 0 {
-		canon, err := contract.CanonicalResources(req.Resources...)
+		canon, err := contract.CanonicalResources(append(slices.Clone(resources), req.Resources...)...)
 		if err != nil {
 			return TargetSpec{}, fmt.Errorf("resolve target %q resources: %w", req.TargetKey, err)
 		}
 		resources = canon
-	}
-	var pins map[string]string
-	if req.DeployRef != "" {
-		pins = map[string]string{"ref": req.DeployRef}
 	}
 	return TargetSpec{
 		Exec: scope.ExecSpec{

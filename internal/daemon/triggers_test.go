@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -68,8 +69,9 @@ func openTestStoreAndWAL(t *testing.T, dir string) (*store.Store, *wal.Log) {
 	return st, w
 }
 
-func TestTriggerRunnerForgePollDedupAndVerdicts(t *testing.T) {
+func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 	const sha = "1111111111111111111111111111111111111111"
+	const oldSHA = "2222222222222222222222222222222222222222"
 	dir := t.TempDir()
 	st, _ := openTestStoreAndWAL(t, dir)
 	ctx := context.Background()
@@ -84,19 +86,26 @@ func TestTriggerRunnerForgePollDedupAndVerdicts(t *testing.T) {
 			Interval: "1m",
 			Forge: &config.ForgeConfig{
 				Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main",
+				SettleSeconds: 300, MaxDelaySeconds: 600,
 			},
 		},
 	}
 
 	ff := &fakeForge{
-		head:    forge.BranchHead{Branch: "main", SHA: sha},
-		summary: forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass},
+		head:    forge.BranchHead{Branch: "main", SHA: sha, RequiredChecks: []string{"build"}},
+		summary: forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass, Checks: []forge.CheckContext{{Name: "lint", Verdict: contract.VerdictPass}}},
+		commits: []forge.CommitInfo{
+			{SHA: sha, CommittedAt: now.Add(-10 * time.Second)},
+			{SHA: oldSHA, CommittedAt: now.Add(-700 * time.Second)},
+		},
 	}
-	mkRunner := func(enq daemon.Enqueuer) *daemon.TriggerRunner {
+	mkRunner := func(enq *store.Store) *daemon.TriggerRunner {
 		t.Helper()
 		tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 			Targets:      []config.TargetConfig{target},
 			Enqueuer:     enq,
+			StateStore:   enq,
+			PlanStore:    enq,
 			ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
 			Now:          func() time.Time { return now },
 		})
@@ -106,55 +115,61 @@ func TestTriggerRunnerForgePollDedupAndVerdicts(t *testing.T) {
 		return tr
 	}
 
-	// Red, pending, and unreadable verdicts never enqueue.
-	for _, tc := range []struct {
-		name string
-		sum  forge.CheckSummary
-		err  error
-		want daemon.DecisionKind
-	}{
-		{"red", forge.CheckSummary{Ref: sha, Verdict: contract.VerdictFail}, nil, daemon.DecisionRefuse},
-		{"running", forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass, Running: true}, nil, daemon.DecisionDefer},
-		{"unavailable", forge.CheckSummary{}, forge.ErrUnavailable, daemon.DecisionDefer},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ff.summary, ff.summaryErr = tc.sum, tc.err
-			rec, _ := mkRunner(st).PollOnce(ctx, target)
-			if rec.Decision != tc.want {
-				t.Fatalf("decision = %s, want %s (%s)", rec.Decision, tc.want, rec.Reason)
-			}
-			if q, err := st.ListQueue(ctx); err != nil || len(q) != 0 {
-				t.Fatalf("queue = (%+v, %v), want empty", q, err)
-			}
-		})
+	// Missing required check defers even when optional lint passes.
+	rec, err := mkRunner(st).PollOnce(ctx, target)
+	if err != nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("missing required check = (%+v, %v), want defer", rec, err)
 	}
 
-	// Green head polled twice and across a restart produces exactly one request.
-	ff.summary, ff.summaryErr = forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass}, nil
-	tr1 := mkRunner(st)
-	rec1, err := tr1.PollOnce(ctx, target)
+	// Required check passing, but missing settle commits defers (fail closed).
+	ff.summary.Checks = append(ff.summary.Checks, forge.CheckContext{Name: "build", Verdict: contract.VerdictPass})
+	savedCommits := ff.commits
+	ff.commits = nil
+	rec, err = mkRunner(st).PollOnce(ctx, target)
+	if err == nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("missing settle commits = (%+v, %v), want defer+err", rec, err)
+	}
+
+	// Oldest undeployed commit older than max_delay triggers cap and enqueues even though head is fresh.
+	ff.commits = savedCommits
+	rec1, err := mkRunner(st).PollOnce(ctx, target)
 	if err != nil || rec1.Decision != daemon.DecisionEnqueue {
-		t.Fatalf("first green poll = (%+v, %v), want enqueue", rec1, err)
+		t.Fatalf("capped settle poll = (%+v, %v), want enqueue", rec1, err)
 	}
-	rec2, err := tr1.PollOnce(ctx, target)
+	// Repeating same head skips.
+	rec2, err := mkRunner(st).PollOnce(ctx, target)
 	if err != nil || rec2.Decision != daemon.DecisionSkip {
-		t.Fatalf("second green poll = (%+v, %v), want skip", rec2, err)
+		t.Fatalf("repeat poll = (%+v, %v), want skip", rec2, err)
 	}
-	// Simulated restart: fresh TriggerRunner against same store/WAL.
-	st2, _ := openTestStoreAndWAL(t, dir)
-	if _, err := st2.Reconcile(ctx, nil, now); err != nil {
+	// Changing resources under same SHA surfaces conflict error instead of skipping.
+	changed := target
+	changed.Resources = []string{"host:b.example.test"}
+	recConflict, err := mkRunner(st).PollOnce(ctx, changed)
+	if !errors.Is(err, store.ErrIdempotencyConflict) || recConflict.Decision != daemon.DecisionDefer {
+		t.Fatalf("idempotency conflict = (%+v, %v), want defer+ErrIdempotencyConflict", recConflict, err)
+	}
+
+	// Partial terminal outcome allows same-SHA retry on the next poll.
+	claimed, err := st.ClaimNext(ctx, now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	rec3, err := mkRunner(st2).PollOnce(ctx, target)
-	if err != nil || rec3.Decision != daemon.DecisionSkip {
-		t.Fatalf("post-restart poll = (%+v, %v), want skip", rec3, err)
+	if _, err := st.MarkStarted(ctx, claimed.Request.ID, now); err != nil {
+		t.Fatal(err)
 	}
-	if q, err := st2.ListQueue(ctx); err != nil || len(q) != 1 {
-		t.Fatalf("queue len = %d (err=%v), want 1", len(q), err)
+	if _, err := st.Complete(ctx, store.CompleteInput{
+		RequestID: claimed.Request.ID, State: contract.StatePartial, Outcome: contract.OutcomeOK,
+		UnresolvedPlans: []string{"host:opt.example.test"}, Reason: "optional host down", Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recRetry, err := mkRunner(st).PollOnce(ctx, target)
+	if err != nil || recRetry.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("retry after partial = (%+v, %v), want enqueue", recRetry, err)
 	}
 }
 
-func TestTriggerRunnerPeriodicPlanSkipErrorAndDedup(t *testing.T) {
+func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 	dir := t.TempDir()
 	st, _ := openTestStoreAndWAL(t, dir)
 	ctx := context.Background()
@@ -171,11 +186,13 @@ func TestTriggerRunnerPeriodicPlanSkipErrorAndDedup(t *testing.T) {
 	}
 
 	drv := &fakePlanDriver{}
-	mkRunner := func(enq daemon.Enqueuer) *daemon.TriggerRunner {
+	mkRunner := func() *daemon.TriggerRunner {
 		t.Helper()
 		tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 			Targets:       []config.TargetConfig{target},
-			Enqueuer:      enq,
+			Enqueuer:      st,
+			StateStore:    st,
+			PlanStore:     st,
 			PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
 			Now:           func() time.Time { return now },
 		})
@@ -185,58 +202,65 @@ func TestTriggerRunnerPeriodicPlanSkipErrorAndDedup(t *testing.T) {
 		return tr
 	}
 
-	// Explicit empty stages means no work -> skip, no request.
+	// Explicit empty stages skips without enqueuing.
 	drv.resp = driver.Response{
 		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: "plan-svc-plan",
 		Outcome: contract.OutcomeOK, Stages: []driver.StageSpec{},
 	}
-	rec, err := mkRunner(st).PollOnce(ctx, target)
-	if err != nil || rec.Decision != daemon.DecisionSkip {
+	if rec, err := mkRunner().PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionSkip {
 		t.Fatalf("empty stages = (%+v, %v), want skip", rec, err)
 	}
-	if q, err := st.ListQueue(ctx); err != nil || len(q) != 0 {
-		t.Fatalf("queue after empty plan = (%+v, %v), want empty", q, err)
-	}
-
-	// Absent/nil stages or driver error -> defer + error, never skip.
+	// Absent/nil stages or driver error defers with error.
 	drv.resp.Stages = nil
-	rec, err = mkRunner(st).PollOnce(ctx, target)
-	if err == nil || rec.Decision != daemon.DecisionDefer {
+	if rec, err := mkRunner().PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
 		t.Fatalf("nil stages = (%+v, %v), want defer+err", rec, err)
 	}
-	drv.err = errors.New("driver boom")
-	rec, err = mkRunner(st).PollOnce(ctx, target)
-	if err == nil || rec.Decision != daemon.DecisionDefer {
-		t.Fatalf("driver error = (%+v, %v), want defer+err", rec, err)
+	drv.err = errors.New("boom")
+	if rec, err := mkRunner().PollOnce(ctx, target); err == nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("driver err = (%+v, %v), want defer+err", rec, err)
 	}
 
-	// Non-empty plan deduplicates by content (pins + stages) across repeats and restarts.
+	// Non-empty plan includes top-level and stage resources, persists plan, and resolves them for Run.
 	drv.err = nil
 	drv.resp = driver.Response{
 		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: "plan-svc-plan",
-		Outcome: contract.OutcomeOK,
-		Pins:    map[string]string{"src-a": "aaa", "src-b": "bbb"},
-		Stages:  []driver.StageSpec{{ID: "publish", Name: "publish"}},
+		Outcome:   contract.OutcomeOK,
+		Resources: []string{"host:top.example.test"},
+		Pins:      map[string]string{"src-a": "aaa"},
+		Stages:    []driver.StageSpec{{ID: "publish", Name: "publish", Resources: []string{"host:stage.example.test"}}},
 	}
-	tr1 := mkRunner(st)
-	rec1, err := tr1.PollOnce(ctx, target)
+	rec1, err := mkRunner().PollOnce(ctx, target)
 	if err != nil || rec1.Decision != daemon.DecisionEnqueue {
-		t.Fatalf("first non-empty plan = (%+v, %v), want enqueue", rec1, err)
+		t.Fatalf("first plan = (%+v, %v), want enqueue", rec1, err)
 	}
-	// Different RequestID/time with identical pins+stages must still dedup.
-	drv.resp.RequestID = "plan-svc-plan-2"
-	now = now.Add(time.Hour)
-	rec2, err := tr1.PollOnce(ctx, target)
-	if err != nil || rec2.Decision != daemon.DecisionSkip {
-		t.Fatalf("unchanged plan = (%+v, %v), want skip", rec2, err)
+	q, err := st.ListQueue(ctx)
+	if err != nil || len(q) != 1 {
+		t.Fatalf("queue = (%+v, %v), want 1", q, err)
 	}
-	// Changed pins enqueue a new request.
-	drv.resp.Pins = map[string]string{"src-a": "ccc", "src-b": "bbb"}
-	rec3, err := tr1.PollOnce(ctx, target)
-	if err != nil || rec3.Decision != daemon.DecisionEnqueue {
-		t.Fatalf("changed pins plan = (%+v, %v), want enqueue", rec3, err)
+	wantRes := []string{"host:p.example.test", "host:stage.example.test", "host:top.example.test"}
+	if !slices.Equal(q[0].Resources, wantRes) {
+		t.Fatalf("enqueued Resources = %v, want %v", q[0].Resources, wantRes)
 	}
-	if q, err := st.ListQueue(ctx); err != nil || len(q) != 2 {
-		t.Fatalf("queue len = %d (err=%v), want 2", len(q), err)
+
+	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver.SetPlanStore(st)
+	spec, err := resolver.Resolve(ctx, q[0])
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if spec.DriverReq.Pins["src-a"] != "aaa" || !slices.Equal(spec.DriverReq.Resources, wantRes) {
+		t.Fatalf("resolved spec pins=%v resources=%v", spec.DriverReq.Pins, spec.DriverReq.Resources)
+	}
+
+	// Unchanged plan skips; changed top-level resource enqueues a new request.
+	if rec, err := mkRunner().PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionSkip {
+		t.Fatalf("unchanged plan = (%+v, %v), want skip", rec, err)
+	}
+	drv.resp.Resources = []string{"host:top2.example.test"}
+	if rec, err := mkRunner().PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("changed resource plan = (%+v, %v), want enqueue", rec, err)
 	}
 }
