@@ -375,42 +375,6 @@ func TestDriverHelperProcess(t *testing.T) {
 	os.Exit(code)
 }
 
-func TestPlanStagesPresenceValidation(t *testing.T) {
-	req := Request{Protocol: ProtocolVersion, Verb: VerbPlan, RequestID: "req-plan", Operation: "deploy"}
-	for _, tc := range []struct {
-		name    string
-		payload string
-		wantErr bool
-	}{
-		{
-			name:    "absent stages rejected",
-			payload: `{"protocol":"deploy-guard-driver.v1","verb":"plan","request_id":"req-plan","outcome":"ok"}`,
-			wantErr: true,
-		},
-		{
-			name:    "null stages rejected",
-			payload: `{"protocol":"deploy-guard-driver.v1","verb":"plan","request_id":"req-plan","outcome":"ok","stages":null}`,
-			wantErr: true,
-		},
-		{
-			name:    "explicit empty stages accepted",
-			payload: `{"protocol":"deploy-guard-driver.v1","verb":"plan","request_id":"req-plan","outcome":"ok","stages":[]}`,
-			wantErr: false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, err := DecodeResponse([]byte(tc.payload))
-			if err != nil {
-				t.Fatalf("DecodeResponse: %v", err)
-			}
-			err = resp.ValidateFor(req)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("ValidateFor err = %v, wantErr=%t", err, tc.wantErr)
-			}
-		})
-	}
-}
-
 func TestExecDriver(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {

@@ -806,4 +806,58 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if err != nil || rec.Decision != daemon.DecisionRefuse {
 		t.Fatalf("refused outcome retry = (%+v, %v), want refuse (no auto-retry)", rec, err)
 	}
+
+	// 4. Non-deploy ClassCheck success with DeployRef must NOT shadow LastSucceededRef.
+	const checkSHA = "8888888888888888888888888888888888888888"
+	chkReq, err := db2.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "chk-1", IdempotencyKey: "chk-k1", Operation: "check", TargetKey: "svc-ord",
+		DeployRef: checkSHA, Class: contract.ClassCheck, Resources: []string{"host:3.example.test"}, Now: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.ClaimNext(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.MarkStarted(ctx, chkReq.Request.ID, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.Complete(ctx, store.CompleteInput{
+		RequestID: chkReq.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gotRef, err := db2.LastSucceededRef(ctx, "svc-ord"); err != nil || gotRef != "ref-first-created-last-done" {
+		t.Fatalf("LastSucceededRef after ClassCheck = (%q, %v), want ref-first-created-last-done", gotRef, err)
+	}
+
+	// 5. Non-monotonic timestamps: undeployed parent newer than head still enforces settle_seconds.
+	const headOld = "9999999999999999999999999999999999999999"
+	const parentNew = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	nmTarget := config.TargetConfig{
+		Name: "svc-nm", DriverCommand: "/usr/libexec/deploy-guard/drivers/n", Resources: []string{"host:n.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 100},
+		},
+	}
+	nmFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headOld},
+		summary: forge.CheckSummary{Ref: headOld, Verdict: contract.VerdictPass},
+		commits: []forge.CommitInfo{
+			{SHA: headOld, CommittedAt: now.Add(-101 * time.Second), ParentSHAs: []string{parentNew}},
+			{SHA: parentNew, CommittedAt: now.Add(-1 * time.Second)},
+		},
+	}
+	trNM, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{nmTarget}, Enqueuer: db2, StateStore: db2,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return nmFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recNM, err := trNM.PollOnce(ctx, nmTarget); err != nil || recNM.Decision != daemon.DecisionDefer {
+		t.Fatalf("non-monotonic settle = (%+v, %v), want defer", recNM, err)
+	}
 }

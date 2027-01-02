@@ -632,7 +632,7 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			break
 		}
 		progressed := false
-		for i, c := range commits {
+		for _, c := range commits {
 			if visited[c.SHA] {
 				continue
 			}
@@ -646,11 +646,16 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 				return time.Time{}, time.Time{}, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
 			}
 			ts := c.CommittedAt.UTC()
-			if page == 0 && i == 0 {
+			if newest.IsZero() {
 				newest = ts
 				oldest = ts
-			} else if ts.Before(oldest) {
-				oldest = ts
+			} else {
+				if ts.After(newest) {
+					newest = ts
+				}
+				if ts.Before(oldest) {
+					oldest = ts
+				}
 			}
 		}
 		if foundBoundary {
