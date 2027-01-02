@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -208,6 +209,13 @@ func supervisorSubcommand(args []string, stderr io.Writer) int {
 	return 0
 }
 
+func formatOptionalCount(v *int) string {
+	if v == nil {
+		return "redacted"
+	}
+	return strconv.Itoa(*v)
+}
+
 func querySubcommand(ctx context.Context, kind string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(binaryName+" "+kind, flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -250,8 +258,10 @@ func querySubcommand(ctx context.Context, kind string, args []string, stdout, st
 			return 1
 		}
 		if !*asJSON {
-			if _, err := fmt.Fprintf(stdout, "healthy=%t needs_reconcile=%t queue=%d running=%d uncertain=%d caller=%s(%s)\n",
-				st.Healthy, st.NeedsReconcile, st.QueueDepth, st.RunningCount, st.UncertainCount, st.Caller.Identity, st.Caller.Role); err != nil {
+			if _, err := fmt.Fprintf(stdout, "healthy=%t needs_reconcile=%t queue=%s running=%s uncertain=%s caller=%s(%s)\n",
+				st.Healthy, st.NeedsReconcile,
+				formatOptionalCount(st.QueueDepth), formatOptionalCount(st.RunningCount), formatOptionalCount(st.UncertainCount),
+				st.Caller.Identity, st.Caller.Role); err != nil {
 				fmt.Fprintf(stderr, "%s status: write output: %v\n", binaryName, err)
 				return 1
 			}

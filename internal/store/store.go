@@ -500,12 +500,13 @@ func (s *Store) ListUnresolvedPartialsSinceLastSuccess(ctx context.Context, targ
 		s.rebind(`SELECT `+requestColumns+` FROM requests
 			WHERE target_key = ?
 			AND (state = ? OR unresolved_plans_json != '[]')
-			AND created_seq > COALESCE((SELECT MAX(created_seq) FROM requests WHERE target_key = ? AND state = ?), 0)
+			AND created_seq > COALESCE((SELECT MAX(created_seq) FROM requests WHERE target_key = ? AND state = ? AND class = ?), 0)
 			ORDER BY created_seq DESC`),
 		targetKey,
 		string(contract.StatePartial),
 		targetKey,
 		string(contract.StateSucceeded),
+		string(contract.ClassDeploy),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list unresolved partials for %s: %w", targetKey, err)
