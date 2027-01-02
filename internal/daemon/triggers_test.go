@@ -522,15 +522,16 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 		}
 		return scope.RunResult{RequestID: enq.Request.ID, ExitState: scope.ExitProven, Response: resp}, nil
 	}))
+	ch, unsub := coord.Subscribe(enq.Request.ID)
+	defer unsub()
 	if _, err := coord.Step(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ch, unsub := coord.Subscribe(enq.Request.ID)
-	defer unsub()
 	ev := waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventUncertain })
 	if ev.State != contract.StateUncertain {
 		t.Fatalf("expected uncertain on unplanned stage, got %+v", ev)
 	}
+	coord.Wait()
 
 	// SwapStore swaps in a recovered DB2; coord.GetPlan must read from DB2 after reconcile.
 	db2, err := store.OpenSQLite(ctx, filepath.Join(dir, "db2.sqlite"), w)
