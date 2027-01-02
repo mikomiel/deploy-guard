@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"time"
@@ -38,7 +39,9 @@ type walDecisionPayload struct {
 
 // RecordDecision appends EventRecordDecision to the WAL before inserting into
 // decision_records (keyed by WAL seq for idempotent replay) and prunes rows
-// beyond maxRetainedDecisions.
+// beyond maxRetainedDecisions. Consecutive identical decisions for the same
+// target (same mode, ref, pins, decision, and reason) are suppressed so idle
+// polling cannot grow the WAL unboundedly.
 func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 	if s.wal == nil {
 		return ErrWALRequired
@@ -47,6 +50,26 @@ func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 		return err
 	}
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		pins := maps.Clone(rec.Pins)
+		if pins == nil {
+			pins = map[string]string{}
+		}
+		pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+		if err != nil {
+			return fmt.Errorf("marshal decision pins: %w", err)
+		}
+		var curMode, curRef, curPins, curDec, curReason string
+		qErr := tx.QueryRowContext(
+			ctx,
+			s.rebind("SELECT mode, ref, pins_json, decision, reason FROM decision_records WHERE target_key = ? ORDER BY seq DESC LIMIT 1"),
+			rec.Target,
+		).Scan(&curMode, &curRef, &curPins, &curDec, &curReason)
+		if qErr == nil && curMode == rec.Mode && curRef == rec.Ref && curPins == string(pinsJSON) && curDec == rec.Decision && curReason == rec.Reason {
+			return nil
+		}
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("check latest decision for %s: %w", rec.Target, qErr)
+		}
 		return s.insertDecisionTx(ctx, tx, rec)
 	})
 }

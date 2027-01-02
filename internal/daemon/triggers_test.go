@@ -501,6 +501,17 @@ type pagingFakeForge struct {
 	summary forge.CheckSummary
 	now     time.Time
 	seq     int
+	cmpErr  error
+}
+
+func (f *pagingFakeForge) CompareStatus(_ context.Context, base, head string) (string, error) {
+	if f.cmpErr != nil {
+		return "", f.cmpErr
+	}
+	if base == head {
+		return "identical", nil
+	}
+	return "ahead", nil
 }
 
 func (f *pagingFakeForge) BranchHead(context.Context, string) (forge.BranchHead, error) {
@@ -691,6 +702,7 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	}
 	_ = seedDone
 	pf.seq = 0
+	pf.cmpErr = forge.ErrUnavailable
 	trBound, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{matureTarget}, Enqueuer: stBound, StateStore: stBound,
 		PlanDriverFor: okPlanDriverFactory,
@@ -1984,7 +1996,7 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	for i := range 1005 {
 		if err := shSt.RecordDecision(ctx, store.DecisionRecord{
 			Time: now.Add(time.Duration(i) * time.Second), Target: shTarget.Name,
-			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "retention",
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: fmt.Sprintf("retention-%d", i),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -2026,6 +2038,16 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	if got, err := gapSt.ListDecisions(ctx, "svc-gap", 10); err != nil || len(got) != 2 {
 		t.Fatalf("WAL-gap decision retention = (%d, %v), want 2", len(got), err)
+	}
+
+	// Regression 1b: repeated identical decision for same target skips duplicate WAL append.
+	if err := gapSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now.Add(2001 * time.Second), Target: "svc-gap", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "second",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := gapSt.ListDecisions(ctx, "svc-gap", 10); err != nil || len(got) != 2 {
+		t.Fatalf("duplicate decision was not suppressed = (%d, %v), want 2", len(got), err)
 	}
 
 	// Regression 2: forged plan Pins["ref"] != admitted SHA rejected before SavePlan and in Resolve.
@@ -2076,5 +2098,38 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 		Operation: "deploy", TargetKey: forgedTarget.Name, DeployRef: headSHA, Resources: forgedTarget.Resources,
 	}); err == nil {
 		t.Fatal("expected Resolve to reject saved plan ref != deploy_ref")
+	}
+
+	// Regression 3: repeated forge poll with extra driver-returned resource skips cleanly
+	// (no false ErrIdempotencyConflict) and returns populated Mode on early defer/skip.
+	exResDrv := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, Outcome: contract.OutcomeOK,
+		Resources: []string{"host:extra.example.test"},
+		Stages:    []driver.StageSpec{{ID: "apply"}},
+	}}
+	exResDir := t.TempDir()
+	exResSt, _ := openTestStoreAndWAL(t, exResDir)
+	exResTarget := config.TargetConfig{
+		Name: "svc-exres", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/er",
+		Resources: []string{"host:base.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	trExRes, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{exResTarget}, Enqueuer: exResSt, StateStore: exResSt, PlanStore: exResSt,
+		PlanDriverFor: func(string) (driver.Driver, error) { return exResDrv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return forgedFF, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1, err := trExRes.PollOnce(ctx, exResTarget); err != nil || r1.Decision != daemon.DecisionEnqueue || r1.Mode != config.TargetModeExecute {
+		t.Fatalf("extra-resource poll 1 = (%+v, %v), want execute enqueue", r1, err)
+	}
+	if r2, err := trExRes.PollOnce(ctx, exResTarget); err != nil || r2.Decision != daemon.DecisionSkip || r2.Mode != config.TargetModeExecute {
+		t.Fatalf("extra-resource poll 2 = (%+v, %v), want execute skip (not conflict)", r2, err)
 	}
 }
