@@ -2174,4 +2174,49 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	if r2, err := trExRes.PollOnce(ctx, exResTarget); err != nil || r2.Decision != daemon.DecisionSkip || r2.Mode != config.TargetModeExecute {
 		t.Fatalf("extra-resource poll 2 = (%+v, %v), want execute skip (not conflict)", r2, err)
 	}
+	// Shadow mode on a target with an active request must report skip ("already active"), not "would enqueue".
+	shadowActive := exResTarget
+	shadowActive.Mode = config.TargetModeShadow
+	if rSh, err := trExRes.PollOnce(ctx, shadowActive); err != nil || rSh.Decision != daemon.DecisionSkip || rSh.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow poll on active request = (%+v, %v), want shadow skip", rSh, err)
+	}
+	// Execute forge_poll on a held ref with alternating A/B plans must never append EventSavePlan.
+	heldDir := t.TempDir()
+	heldSt, heldW := openTestStoreAndWAL(t, heldDir)
+	if err := heldSt.RecordFailedDeploy(ctx, "svc-held", headSHA, "prior failure", "req-h", now); err != nil {
+		t.Fatal(err)
+	}
+	heldTarget := config.TargetConfig{
+		Name: "svc-held", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/h",
+		Resources: []string{"host:h.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	altPlan := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, Outcome: contract.OutcomeOK,
+		Stages: []driver.StageSpec{{ID: "apply-a"}},
+	}}
+	trHeld, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{heldTarget}, Enqueuer: heldSt, StateStore: heldSt, PlanStore: heldSt,
+		PlanDriverFor: func(string) (driver.Driver, error) { return altPlan, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return forgedFF, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trHeld.PollOnce(ctx, heldTarget); err != nil || r.Decision != daemon.DecisionRefuse {
+		t.Fatalf("held execute poll A = (%+v, %v), want refuse", r, err)
+	}
+	altPlan.resp.Stages = []driver.StageSpec{{ID: "apply-b"}}
+	if r, err := trHeld.PollOnce(ctx, heldTarget); err != nil || r.Decision != daemon.DecisionRefuse {
+		t.Fatalf("held execute poll B = (%+v, %v), want refuse", r, err)
+	}
+	for _, ev := range heldW.Events() {
+		if ev.Kind == wal.EventSavePlan {
+			t.Fatalf("held execute poll appended EventSavePlan: %+v", ev)
+		}
+	}
 }
