@@ -372,6 +372,9 @@ func (r Response) validateForVerb() error {
 		if r.Outcome == contract.OutcomeOK && r.State != "" {
 			return contra("plan state %q", r.State)
 		}
+		if r.Outcome == contract.OutcomeOK && r.Stages == nil {
+			return wrapf(ErrInvalidResponse, "plan ok requires explicit stages array")
+		}
 		if len(r.Stages) > 0 {
 			ordered, err := OrderStages(r.Stages)
 			if err != nil {
