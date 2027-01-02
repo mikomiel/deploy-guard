@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
@@ -200,13 +201,16 @@ func (s *Store) reconcilePlansTx(ctx context.Context, tx *sql.Tx, events []wal.E
 	return s.reconcileSettleOriginsTx(ctx, tx, events)
 }
 
-// SettleOrigin durably tracks the earliest observed undeployed commit timestamp
-// for a truncated first-deploy bootstrap span across restarts and page slides.
+// SettleOrigin durably tracks trusted daemon-observed timestamps for an
+// undeployed forge ref span across restarts, page slides, and force-pushes.
+// OriginAt is when the undeployed span was first observed; HeadSeenAt is when
+// the current HeadSHA was first observed (neither trusts Git committer.date).
 type SettleOrigin struct {
-	TargetKey string
-	Repo      string
-	HeadSHA   string
-	OriginAt  time.Time
+	TargetKey  string
+	Repo       string
+	HeadSHA    string
+	OriginAt   time.Time
+	HeadSeenAt time.Time
 }
 
 // GetSettleOrigin returns the persisted settle origin for targetKey, if any.
@@ -214,12 +218,12 @@ func (s *Store) GetSettleOrigin(ctx context.Context, targetKey string) (SettleOr
 	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
 		return SettleOrigin{}, false, err
 	}
-	var repo, head, ts string
+	var repo, head, ts, seenTS string
 	err := s.db.QueryRowContext(
 		ctx,
-		s.rebind("SELECT repo, head_sha, origin_at FROM settle_origins WHERE target_key = ?"),
+		s.rebind("SELECT repo, head_sha, origin_at, head_seen_at FROM settle_origins WHERE target_key = ?"),
 		targetKey,
-	).Scan(&repo, &head, &ts)
+	).Scan(&repo, &head, &ts, &seenTS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SettleOrigin{}, false, nil
 	}
@@ -230,7 +234,11 @@ func (s *Store) GetSettleOrigin(ctx context.Context, targetKey string) (SettleOr
 	if err != nil {
 		return SettleOrigin{}, false, fmt.Errorf("parse settle origin %s timestamp: %w", targetKey, err)
 	}
-	return SettleOrigin{TargetKey: targetKey, Repo: repo, HeadSHA: head, OriginAt: at.UTC()}, true, nil
+	seenAt, err := time.Parse(fixedTimeLayout, seenTS)
+	if err != nil {
+		return SettleOrigin{}, false, fmt.Errorf("parse settle origin %s head_seen_at: %w", targetKey, err)
+	}
+	return SettleOrigin{TargetKey: targetKey, Repo: repo, HeadSHA: head, OriginAt: at.UTC(), HeadSeenAt: seenAt.UTC()}, true, nil
 }
 
 // SaveSettleOrigin appends EventSettleOrigin to the WAL and upserts settle_origins
@@ -245,6 +253,9 @@ func (s *Store) SaveSettleOrigin(ctx context.Context, o SettleOrigin) error {
 	if err := requireNonEmptyTrimmed("repo", o.Repo); err != nil {
 		return err
 	}
+	if strings.Contains(o.Repo, "|") {
+		return fmt.Errorf("%w: settle origin repo must not contain '|'", ErrInvalidRequest)
+	}
 	if err := requireNonEmptyTrimmed("head_sha", o.HeadSHA); err != nil {
 		return err
 	}
@@ -252,15 +263,20 @@ func (s *Store) SaveSettleOrigin(ctx context.Context, o SettleOrigin) error {
 		return fmt.Errorf("%w: settle origin timestamp required", ErrInvalidRequest)
 	}
 	at := o.OriginAt.UTC()
+	seenAt := o.HeadSeenAt.UTC()
+	if seenAt.IsZero() {
+		seenAt = at
+	}
 	ts := at.Format(fixedTimeLayout)
+	seenTS := seenAt.Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		var curRepo, curHead, curTS string
+		var curRepo, curHead, curTS, curSeenTS string
 		qErr := tx.QueryRowContext(
 			ctx,
-			s.rebind("SELECT repo, head_sha, origin_at FROM settle_origins WHERE target_key = ?"),
+			s.rebind("SELECT repo, head_sha, origin_at, head_seen_at FROM settle_origins WHERE target_key = ?"),
 			o.TargetKey,
-		).Scan(&curRepo, &curHead, &curTS)
-		if qErr == nil && curRepo == o.Repo && curHead == o.HeadSHA && curTS == ts {
+		).Scan(&curRepo, &curHead, &curTS, &curSeenTS)
+		if qErr == nil && curRepo == o.Repo && curHead == o.HeadSHA && curTS == ts && curSeenTS == seenTS {
 			return nil
 		}
 		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
@@ -271,11 +287,11 @@ func (s *Store) SaveSettleOrigin(ctx context.Context, o SettleOrigin) error {
 			Kind:      wal.EventSettleOrigin,
 			TargetKey: o.TargetKey,
 			DeployRef: o.HeadSHA,
-			Reason:    o.Repo,
+			Reason:    o.Repo + "|" + seenTS,
 		}); err != nil {
 			return err
 		}
-		return s.upsertSettleOriginTx(ctx, tx, o.TargetKey, o.Repo, o.HeadSHA, ts)
+		return s.upsertSettleOriginTx(ctx, tx, o.TargetKey, o.Repo, o.HeadSHA, ts, seenTS)
 	})
 }
 
@@ -312,16 +328,17 @@ func (s *Store) ClearSettleOrigin(ctx context.Context, targetKey string) error {
 	})
 }
 
-func (s *Store) upsertSettleOriginTx(ctx context.Context, tx *sql.Tx, targetKey, repo, headSHA, ts string) error {
+func (s *Store) upsertSettleOriginTx(ctx context.Context, tx *sql.Tx, targetKey, repo, headSHA, ts, seenTS string) error {
 	return s.execTx(
 		ctx, tx,
-		`INSERT INTO settle_origins (target_key, repo, head_sha, origin_at)
-		 VALUES (?, ?, ?, ?)
+		`INSERT INTO settle_origins (target_key, repo, head_sha, origin_at, head_seen_at)
+		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT (target_key) DO UPDATE SET
 			repo = excluded.repo,
 			head_sha = excluded.head_sha,
-			origin_at = excluded.origin_at`,
-		targetKey, repo, headSHA, ts,
+			origin_at = excluded.origin_at,
+			head_seen_at = excluded.head_seen_at`,
+		targetKey, repo, headSHA, ts, seenTS,
 	)
 }
 
@@ -330,7 +347,14 @@ func (s *Store) reconcileSettleOriginsTx(ctx context.Context, tx *sql.Tx, events
 		switch ev.Kind {
 		case wal.EventSettleOrigin:
 			ts := normalizeNow(ev.Time).Format(fixedTimeLayout)
-			if err := s.upsertSettleOriginTx(ctx, tx, ev.TargetKey, ev.Reason, ev.DeployRef, ts); err != nil {
+			repo, seenTS, ok := strings.Cut(ev.Reason, "|")
+			if !ok {
+				repo = ev.Reason
+				seenTS = ts
+			} else if _, pErr := time.Parse(fixedTimeLayout, seenTS); pErr != nil {
+				return fmt.Errorf("reconcile settle origin (%s): invalid head_seen_at %q: %w", ev.TargetKey, seenTS, pErr)
+			}
+			if err := s.upsertSettleOriginTx(ctx, tx, ev.TargetKey, repo, ev.DeployRef, ts, seenTS); err != nil {
 				return fmt.Errorf("reconcile settle origin (%s): %w", ev.TargetKey, err)
 			}
 		case wal.EventClearSettleOrigin:

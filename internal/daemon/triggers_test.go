@@ -181,20 +181,18 @@ func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 		t.Fatalf("missing required check = (%+v, %v), want defer", rec, err)
 	}
 
-	// Required check passing, but missing settle commits defers (fail closed).
+	// Required check passing with backdated committer.date still waits on first daemon observation.
 	ff.summary.Checks = append(ff.summary.Checks, forge.CheckContext{Name: "build", Verdict: contract.VerdictPass})
-	savedCommits := ff.commits
-	ff.commits = nil
 	rec, err = mkRunner(st).PollOnce(ctx, target)
-	if err == nil || rec.Decision != daemon.DecisionDefer {
-		t.Fatalf("missing settle commits = (%+v, %v), want defer+err", rec, err)
+	if err != nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("first observation with backdated commit = (%+v, %v), want defer", rec, err)
 	}
 
-	// Oldest undeployed commit older than max_delay triggers cap and enqueues even though head is fresh.
-	ff.commits = savedCommits
+	// Advancing daemon clock past settle_seconds enqueues even though git timestamps were ignored.
+	now = now.Add(time.Duration(target.Trigger.Forge.SettleSeconds+1) * time.Second)
 	rec1, err := mkRunner(st).PollOnce(ctx, target)
 	if err != nil || rec1.Decision != daemon.DecisionEnqueue {
-		t.Fatalf("capped settle poll = (%+v, %v), want enqueue", rec1, err)
+		t.Fatalf("settled poll = (%+v, %v), want enqueue", rec1, err)
 	}
 	// Repeating same head skips.
 	rec2, err := mkRunner(st).PollOnce(ctx, target)
@@ -641,8 +639,13 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 		t.Fatal(err)
 	}
 	rec, err := trMature.PollOnce(ctx, matureTarget)
+	if err != nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("mature repo bootstrap initial observation = (%+v, %v), want defer", rec, err)
+	}
+	now = now.Add(301 * time.Second)
+	rec, err = trMature.PollOnce(ctx, matureTarget)
 	if err != nil || rec.Decision != daemon.DecisionEnqueue {
-		t.Fatalf("mature repo bootstrap = (%+v, %v), want enqueue", rec, err)
+		t.Fatalf("mature repo bootstrap after settle = (%+v, %v), want enqueue", rec, err)
 	}
 
 	// 4. Non-empty lastDeployed exceeding maxSettlePages must defer instead of accepting an unproven boundary.
@@ -1217,8 +1220,8 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ncRec, ncErr := trNoCap.PollOnce(ctx, noCapTarget); ncErr == nil || ncRec.Decision != daemon.DecisionDefer {
-		t.Fatalf("capped first-deploy without max_delay = (%+v, %v), want defer+err", ncRec, ncErr)
+	if ncRec, ncErr := trNoCap.PollOnce(ctx, noCapTarget); ncErr != nil || ncRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("first-deploy observation without max_delay = (%+v, %v), want defer", ncRec, ncErr)
 	}
 
 	// 13. Capped first-deploy with max_delay_seconds=600 and fetched span now-400s..now-301s
@@ -1275,8 +1278,8 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if extRec, extErr := trExt.PollOnce(ctx, extTarget); extErr == nil || extRec.Decision != daemon.DecisionDefer {
-		t.Fatalf("merge page with earlier external parent = (%+v, %v), want defer+err", extRec, extErr)
+	if extRec, extErr := trExt.PollOnce(ctx, extTarget); extErr != nil || extRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("first observation ignoring backdated merge page = (%+v, %v), want defer", extRec, extErr)
 	}
 
 	// 13c. Durable settle origin: force-push resets origin, transient compare
@@ -1591,7 +1594,62 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if linRec, linErr := trLin.PollOnce(ctx, linTarget); linErr != nil || linRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("linear deep lastDeployed initial = (%+v, %v), want defer", linRec, linErr)
+	}
+	now = now.Add(301 * time.Second)
 	if linRec, linErr := trLin.PollOnce(ctx, linTarget); linErr != nil || linRec.Decision != daemon.DecisionEnqueue {
-		t.Fatalf("linear deep lastDeployed = (%+v, %v), want enqueue", linRec, linErr)
+		t.Fatalf("linear deep lastDeployed after settle = (%+v, %v), want enqueue", linRec, linErr)
+	}
+
+	// Regression: a 64-hex periodic_plan digest in last_succeeded_deploys must NOT
+	// wedge forge_poll (incompatible deploy-ref namespace).
+	const planDigest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	nsDir := t.TempDir()
+	nsSt, _ := openTestStoreAndWAL(t, nsDir)
+	nsTarget := config.TargetConfig{
+		Name: "svc-ns", DriverCommand: "/usr/libexec/deploy-guard/drivers/ns", Resources: []string{"host:ns.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
+		},
+	}
+	nsEnq, err := nsSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "trigger:plan:svc-ns", IdempotencyKey: "plan:svc-ns:1",
+		Operation: "deploy", TargetKey: "svc-ns", DeployRef: planDigest,
+		Class: contract.ClassDeploy, Resources: []string{"host:ns.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsCl, err := nsSt.ClaimNext(ctx, now)
+	if err != nil || !nsCl.Claimed {
+		t.Fatalf("ns claim = (%+v, %v)", nsCl, err)
+	}
+	if _, err := nsSt.MarkStarted(ctx, nsEnq.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nsSt.Complete(ctx, store.CompleteInput{RequestID: nsEnq.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	const nsHead = "2020202020202020202020202020202020202020"
+	nsFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: nsHead},
+		summary: forge.CheckSummary{Ref: nsHead, Verdict: contract.VerdictPass},
+	}
+	trNS, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{nsTarget}, Enqueuer: nsSt, StateStore: nsSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return nsFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trNS.PollOnce(ctx, nsTarget); err != nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("ns switch initial = (%+v, %v), want defer (not CompareCommits error)", r, err)
+	}
+	now = now.Add(301 * time.Second)
+	if r, err := trNS.PollOnce(ctx, nsTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("ns switch after settle = (%+v, %v), want enqueue", r, err)
 	}
 }

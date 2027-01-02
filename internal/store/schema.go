@@ -99,7 +99,8 @@ var schemaStatements = []string{
 		target_key TEXT PRIMARY KEY,
 		repo TEXT NOT NULL,
 		head_sha TEXT NOT NULL,
-		origin_at TEXT NOT NULL
+		origin_at TEXT NOT NULL,
+		head_seen_at TEXT NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_state_prio ON requests(state, priority, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_join ON requests(join_key, state, created_seq)`,

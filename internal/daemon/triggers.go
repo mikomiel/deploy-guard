@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	maxRetryAttempts    = 100
-	settleCommitPageLen = 50
+	maxRetryAttempts = 100
 )
 
 // DecisionKind classifies one trigger or pre-run admission decision.
@@ -327,10 +326,11 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	}
 
 	var (
-		repos        []policy.RepoChange
-		hasBoundary  bool
-		lastDeployed string
-		epochBefore  uint64
+		repos           []policy.RepoChange
+		hasBoundary     bool
+		lastDeployed    string
+		rawLastDeployed string
+		epochBefore     uint64
 	)
 	if ep, ok := tr.enqueuer.(interface{ StoreEpoch() uint64 }); ok {
 		epochBefore = ep.StoreEpoch()
@@ -338,12 +338,19 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	if fcfg.SettleSeconds > 0 {
 		hasBoundary = true
 		if tr.stateStore != nil {
-			lastDeployed, err = tr.stateStore.LastSucceededRef(ctx, target.Name)
+			rawLastDeployed, err = tr.stateStore.LastSucceededRef(ctx, target.Name)
 			if err != nil {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "last deployed ref unavailable: " + err.Error()}
 				tr.record(rec)
 				return rec, err
 			}
+			lastDeployed = rawLastDeployed
+		}
+		if lastDeployed != "" && !isGitSHA(lastDeployed) {
+			// Ignore non-Git deploy refs (such as a 64-hex periodic_plan digest
+			// from before a target switched to forge_poll) so CompareCommits
+			// never wedges permanently on an incompatible namespace.
+			lastDeployed = ""
 		}
 		if lastDeployed == head.SHA {
 			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
@@ -355,37 +362,30 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			tr.record(rec)
 			return rec, nil
 		}
-		newest, oldest, truncated, empty, seenSHAs, err := readSettleSpan(ctx, fc, head.SHA, lastDeployed, fcfg.MaxDelaySeconds > 0)
-		if err != nil {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
-			tr.record(rec)
-			return rec, err
-		}
-		if empty {
-			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
-				tr.record(rec)
-				return rec, err
-			}
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "no undeployed commits"}
-			tr.record(rec)
-			return rec, nil
-		}
-		repoKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch
-		if truncated {
-			oldest, err = tr.resolveSettleOrigin(ctx, fc, target.Name, repoKey, head.SHA, oldest, seenSHAs)
+		if lastDeployed != "" {
+			empty, err := checkUndeployedSpan(ctx, fc, lastDeployed, head.SHA)
 			if err != nil {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
 				tr.record(rec)
 				return rec, err
 			}
-			newest = now
-		} else {
-			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
+			if empty {
+				if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
+					tr.record(rec)
+					return rec, err
+				}
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "no undeployed commits"}
 				tr.record(rec)
-				return rec, err
+				return rec, nil
 			}
+		}
+		repoKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch
+		oldest, newest, err := tr.resolveSettleOrigin(ctx, fc, target.Name, repoKey, head.SHA, now)
+		if err != nil {
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+			tr.record(rec)
+			return rec, err
 		}
 		repos = []policy.RepoChange{{
 			Name:            fcfg.Owner + "/" + fcfg.Repo,
@@ -424,7 +424,7 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	}
 
 	pins["ref"] = adm.SelectedSHA
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, target.Resources, pins, hasBoundary, lastDeployed, epochBefore)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, target.Resources, pins, hasBoundary, rawLastDeployed, epochBefore)
 }
 
 func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.TargetConfig) (DecisionRecord, error) {
@@ -655,140 +655,89 @@ func (tr *TriggerRunner) clearSettleOrigin(ctx context.Context, target string) e
 	return ost.ClearSettleOrigin(ctx, target)
 }
 
-func (tr *TriggerRunner) resolveSettleOrigin(ctx context.Context, fc forge.Client, target, repoKey, headSHA string, oldest time.Time, seenSHAs map[string]bool) (time.Time, error) {
+func isGitSHA(ref string) bool {
+	if len(ref) != 40 {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		ch := ref[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (tr *TriggerRunner) resolveSettleOrigin(ctx context.Context, fc forge.Client, target, repoKey, headSHA string, now time.Time) (originAt, headSeenAt time.Time, err error) {
 	ost, ok := tr.stateStore.(settleOriginStore)
 	if !ok {
-		return time.Time{}, errors.New("state store lacks durable settle origin persistence")
+		return time.Time{}, time.Time{}, errors.New("state store lacks durable settle origin persistence")
 	}
 	prev, exists, err := ost.GetSettleOrigin(ctx, target)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("read settle origin: %w", err)
+		return time.Time{}, time.Time{}, fmt.Errorf("read settle origin: %w", err)
 	}
 	if !exists || prev.Repo != repoKey {
-		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {
-			return time.Time{}, fmt.Errorf("save settle origin: %w", err)
+		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: now, HeadSeenAt: now}); err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("save settle origin: %w", err)
 		}
-		return oldest, nil
+		return now, now, nil
 	}
-	continuous := prev.HeadSHA == headSHA || seenSHAs[prev.HeadSHA]
-	if !continuous {
-		csr, ok := fc.(compareStatusReader)
-		if !ok {
-			return time.Time{}, fmt.Errorf("settle origin continuity unknown for %s (previous head %s)", headSHA, prev.HeadSHA)
-		}
-		status, cerr := csr.CompareStatus(ctx, prev.HeadSHA, headSHA)
-		if cerr != nil {
-			if errors.Is(cerr, forge.ErrNotFound) {
-				if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {
-					return time.Time{}, fmt.Errorf("reset settle origin: %w", err)
-				}
-				return oldest, nil
+	if prev.HeadSHA == headSHA {
+		return prev.OriginAt, prev.HeadSeenAt, nil
+	}
+	csr, ok := fc.(compareStatusReader)
+	if !ok {
+		return time.Time{}, time.Time{}, fmt.Errorf("settle origin continuity unknown for %s (previous head %s)", headSHA, prev.HeadSHA)
+	}
+	status, cerr := csr.CompareStatus(ctx, prev.HeadSHA, headSHA)
+	if cerr != nil {
+		if errors.Is(cerr, forge.ErrNotFound) {
+			if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: now, HeadSeenAt: now}); err != nil {
+				return time.Time{}, time.Time{}, fmt.Errorf("reset settle origin: %w", err)
 			}
-			return time.Time{}, fmt.Errorf("settle origin continuity unavailable: %w", cerr)
+			return now, now, nil
 		}
-		switch status {
-		case "ahead", "identical":
-			continuous = true
-		case "behind", "diverged":
-			if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {
-				return time.Time{}, fmt.Errorf("reset settle origin: %w", err)
-			}
-			return oldest, nil
-		default:
-			return time.Time{}, fmt.Errorf("settle origin continuity invalid status %q", status)
+		return time.Time{}, time.Time{}, fmt.Errorf("settle origin continuity unavailable: %w", cerr)
+	}
+	switch status {
+	case "ahead", "identical":
+		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: prev.OriginAt, HeadSeenAt: now}); err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("update settle origin: %w", err)
 		}
-	}
-	origin := oldest
-	if prev.OriginAt.Before(origin) {
-		origin = prev.OriginAt
-	}
-	if prev.HeadSHA != headSHA || !origin.Equal(prev.OriginAt) {
-		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: origin}); err != nil {
-			return time.Time{}, fmt.Errorf("update settle origin: %w", err)
+		return prev.OriginAt, now, nil
+	case "behind", "diverged":
+		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: now, HeadSeenAt: now}); err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("reset settle origin: %w", err)
 		}
+		return now, now, nil
+	default:
+		return time.Time{}, time.Time{}, fmt.Errorf("settle origin continuity invalid status %q", status)
 	}
-	return origin, nil
 }
 
 type commitComparer interface {
 	CompareCommits(ctx context.Context, base, head string) ([]forge.CommitInfo, error)
 }
 
-// readSettleSpan returns (newest, oldest) over Ancestors(headSHA) \ Ancestors(lastDeployed).
-// When lastDeployed is non-empty, it delegates exact set difference to the forge
-// compare endpoint (no bounded client-side DAG walk). When lastDeployed is empty
-// (first deploy), it inspects one page and flags truncation for capped bootstrap.
-func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string, allowCappedBootstrap bool) (newest, oldest time.Time, truncated, empty bool, seenSHAs map[string]bool, err error) {
-	var commits []forge.CommitInfo
-	if lastDeployed != "" {
-		cmp, ok := fc.(commitComparer)
-		if !ok {
-			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("forge client lacks CompareCommits for settle boundary %s", lastDeployed)
-		}
-		commits, err = cmp.CompareCommits(ctx, lastDeployed, headSHA)
-		if err != nil {
-			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("compare commits unavailable: %w", err)
-		}
-		if len(commits) == 0 {
-			return time.Time{}, time.Time{}, false, true, nil, nil
-		}
-		foundHead := false
-		for _, c := range commits {
-			if c.SHA == headSHA {
-				foundHead = true
-				break
-			}
-		}
-		if !foundHead {
-			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("compare commits missing requested head %s", headSHA)
-		}
-	} else {
-		commits, err = fc.Commits(ctx, headSHA, settleCommitPageLen)
-		if err != nil {
-			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("commits unavailable: %w", err)
-		}
-		if len(commits) == 0 {
-			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
-		}
-		seenSHAs = make(map[string]bool, len(commits))
-		for _, c := range commits {
-			seenSHAs[c.SHA] = true
-		}
-		hasExternalParent := false
-		for _, c := range commits {
-			for _, p := range c.ParentSHAs {
-				if p != "" && !seenSHAs[p] {
-					hasExternalParent = true
-					break
-				}
-			}
-			if hasExternalParent {
-				break
-			}
-		}
-		if hasExternalParent {
-			if !allowCappedBootstrap {
-				return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("settle bootstrap incomplete for %s without max_delay_seconds", headSHA)
-			}
-			truncated = true
-		}
+// checkUndeployedSpan verifies via the forge compare endpoint whether headSHA
+// has commits beyond lastDeployed without trusting committer-controlled Git timestamps.
+func checkUndeployedSpan(ctx context.Context, fc forge.Client, lastDeployed, headSHA string) (empty bool, err error) {
+	cmp, ok := fc.(commitComparer)
+	if !ok {
+		return false, fmt.Errorf("forge client lacks CompareCommits for settle boundary %s", lastDeployed)
+	}
+	commits, err := cmp.CompareCommits(ctx, lastDeployed, headSHA)
+	if err != nil {
+		return false, fmt.Errorf("compare commits unavailable: %w", err)
+	}
+	if len(commits) == 0 {
+		return true, nil
 	}
 	for _, c := range commits {
-		if c.CommittedAt.IsZero() {
-			return time.Time{}, time.Time{}, false, false, nil, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
-		}
-		ts := c.CommittedAt.UTC()
-		if newest.IsZero() {
-			newest = ts
-			oldest = ts
-		} else {
-			if ts.After(newest) {
-				newest = ts
-			}
-			if ts.Before(oldest) {
-				oldest = ts
-			}
+		if c.SHA == headSHA {
+			return false, nil
 		}
 	}
-	return newest, oldest, truncated, false, seenSHAs, nil
+	return false, fmt.Errorf("compare commits missing requested head %s", headSHA)
 }

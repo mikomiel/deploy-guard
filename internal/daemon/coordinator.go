@@ -1369,9 +1369,10 @@ func mapRunResult(req store.Request, res scope.RunResult, waitErr error) mappedR
 	}
 }
 
-// SavePlan persists a canonical plan through the active Store under
-// walMu -> storeMu.RLock -> mu, failing closed until reconciled.
-func (c *Coordinator) SavePlan(ctx context.Context, p store.SavedPlan) error {
+// withWALWrite executes a WAL-first Store write under walMu -> storeMu.RLock -> mu,
+// marking the coordinator unhealthy if the WAL advances or ErrReconcileRequired
+// is returned so subsequent reads never observe a stale database snapshot.
+func (c *Coordinator) withWALWrite(fn func(*store.Store) error) error {
 	var err error
 	c.walMu.Lock()
 	beforeSeq := c.wal.LastSeq()
@@ -1383,13 +1384,21 @@ func (c *Coordinator) SavePlan(ctx context.Context, p store.SavedPlan) error {
 			return
 		}
 		c.mu.Unlock()
-		err = s.SavePlan(ctx, p)
+		err = fn(s)
 	})
 	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
 		c.markUnhealthy()
 	}
 	c.walMu.Unlock()
 	return err
+}
+
+// SavePlan persists a canonical plan through the active Store under
+// walMu -> storeMu.RLock -> mu, failing closed until reconciled.
+func (c *Coordinator) SavePlan(ctx context.Context, p store.SavedPlan) error {
+	return c.withWALWrite(func(s *store.Store) error {
+		return s.SavePlan(ctx, p)
+	})
 }
 
 // StoreEpoch returns the monotonically increasing store-swap generation.
@@ -1444,16 +1453,18 @@ func (c *Coordinator) GetSettleOrigin(ctx context.Context, targetKey string) (st
 	return o, found, err
 }
 
-// SaveSettleOrigin persists a truncated-bootstrap settle origin via the active Store.
+// SaveSettleOrigin persists a daemon-observed settle origin through the WAL-first
+// write path, marking the coordinator unhealthy if WAL and database diverge.
 func (c *Coordinator) SaveSettleOrigin(ctx context.Context, o store.SettleOrigin) error {
-	return c.withHealthyStore(func(s *store.Store) error {
+	return c.withWALWrite(func(s *store.Store) error {
 		return s.SaveSettleOrigin(ctx, o)
 	})
 }
 
-// ClearSettleOrigin clears any persisted settle origin for targetKey via the active Store.
+// ClearSettleOrigin clears any persisted settle origin through the WAL-first
+// write path, marking the coordinator unhealthy if WAL and database diverge.
 func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) error {
-	return c.withHealthyStore(func(s *store.Store) error {
+	return c.withWALWrite(func(s *store.Store) error {
 		return s.ClearSettleOrigin(ctx, targetKey)
 	})
 }
