@@ -67,13 +67,16 @@ const (
 	EventUncertain    EventKind = "uncertain"
 	EventTerminal     EventKind = "terminal"
 	EventOverride     EventKind = "override"
+	EventRecordHold   EventKind = "record_hold"
+	EventClearHold    EventKind = "clear_hold"
 )
 
 // Valid reports whether k is a recognized event kind.
 func (k EventKind) Valid() bool {
 	switch k {
 	case EventEnqueue, EventJoin, EventApprove, EventCancelCaller,
-		EventClaim, EventReserve, EventStart, EventUncertain, EventTerminal, EventOverride:
+		EventClaim, EventReserve, EventStart, EventUncertain, EventTerminal, EventOverride,
+		EventRecordHold, EventClearHold:
 		return true
 	default:
 		return false
@@ -170,8 +173,19 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	if !ev.Kind.Valid() {
 		return fmt.Errorf("%w: unknown kind %q", ErrInvalidEvent, ev.Kind)
 	}
-	if !validRequestID(ev.RequestID) {
-		return fmt.Errorf("%w: invalid request_id %q", ErrInvalidEvent, ev.RequestID)
+	switch ev.Kind {
+	case EventRecordHold:
+		if ev.RequestID != "" && !validRequestID(ev.RequestID) {
+			return fmt.Errorf("%w: invalid request_id %q", ErrInvalidEvent, ev.RequestID)
+		}
+	case EventClearHold:
+		if ev.RequestID != "" {
+			return fmt.Errorf("%w: clear_hold must not set request_id %q", ErrInvalidEvent, ev.RequestID)
+		}
+	default:
+		if !validRequestID(ev.RequestID) {
+			return fmt.Errorf("%w: invalid request_id %q", ErrInvalidEvent, ev.RequestID)
+		}
 	}
 	if !validOptionalText(ev.TargetKey) {
 		return fmt.Errorf("%w: invalid target_key %q", ErrInvalidEvent, ev.TargetKey)
@@ -180,7 +194,8 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		return fmt.Errorf("%w: invalid deploy_ref %q", ErrInvalidEvent, ev.DeployRef)
 	}
 	if (ev.TargetKey != "" || ev.DeployRef != "") &&
-		ev.Kind != EventReserve && ev.Kind != EventStart && ev.Kind != EventUncertain && ev.Kind != EventTerminal {
+		ev.Kind != EventReserve && ev.Kind != EventStart && ev.Kind != EventUncertain && ev.Kind != EventTerminal &&
+		ev.Kind != EventRecordHold && ev.Kind != EventClearHold {
 		return fmt.Errorf("%w: target_key/deploy_ref not allowed on %q", ErrInvalidEvent, ev.Kind)
 	}
 	if ev.DeployRef != "" && ev.TargetKey == "" {
@@ -318,6 +333,23 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		}
 		if !ev.Outcome.Valid() {
 			return fmt.Errorf("%w: override requires valid outcome, got %q", ErrInvalidEvent, ev.Outcome)
+		}
+	case EventRecordHold:
+		if ev.TargetKey == "" || ev.DeployRef == "" {
+			return fmt.Errorf("%w: record_hold requires target_key and deploy_ref", ErrInvalidEvent)
+		}
+		if strings.TrimSpace(ev.Reason) == "" {
+			return fmt.Errorf("%w: record_hold requires non-empty reason", ErrInvalidEvent)
+		}
+		if ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
+			return fmt.Errorf("%w: record_hold must only set target_key, deploy_ref, reason, and optional request_id", ErrInvalidEvent)
+		}
+	case EventClearHold:
+		if ev.TargetKey == "" || ev.DeployRef == "" {
+			return fmt.Errorf("%w: clear_hold requires target_key and deploy_ref", ErrInvalidEvent)
+		}
+		if ev.Reason != "" || ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
+			return fmt.Errorf("%w: clear_hold must only set target_key and deploy_ref", ErrInvalidEvent)
 		}
 	}
 	return nil

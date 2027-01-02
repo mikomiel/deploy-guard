@@ -686,7 +686,9 @@ func (s *Store) SetDeployRef(ctx context.Context, requestID, ref string, now tim
 }
 
 // RecordFailedDeploy records a rollback refusal hold for (targetKey, ref),
-// preserving any existing hold on the same pair and on all other refs.
+// preserving an existing non-terminal hold on the same pair and all other refs.
+// When a WAL is attached, EventRecordHold is persisted before the DB write, and
+// a new explicit hold supersedes an earlier terminal-latch hold.
 func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string, now time.Time) error {
 	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
 		return err
@@ -700,17 +702,60 @@ func (s *Store) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, 
 	if err := validateOptionalText("ref", ref); err != nil {
 		return err
 	}
+	if err := validateOptionalText("request_id", requestID); err != nil {
+		return err
+	}
 	if err := requireNonEmptyTrimmed("reason", reason); err != nil {
 		return err
 	}
-	nowStr := normalizeNow(now).Format(fixedTimeLayout)
+	if strings.TrimSpace(reason) != reason {
+		return fmt.Errorf("%w: reason has surrounding whitespace", ErrInvalidRequest)
+	}
+	normNow := normalizeNow(now)
+	nowStr := normNow.Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(
-			ctx,
-			s.rebind(`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
-				VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`),
-			targetKey, ref, reason, requestID, nowStr,
-		)
+		cur, exists, err := s.getHoldTx(ctx, tx, targetKey, ref)
+		if err != nil {
+			return err
+		}
+		supersedeTerminal := false
+		if s.wal != nil {
+			want, seen := wal.FoldHoldState(s.wal.Events(), targetKey, ref)
+			if err := checkHoldMatchesWALState(targetKey, ref, want, seen, cur, exists); err != nil {
+				return err
+			}
+			supersedeTerminal = exists && seen && want.Held && want.FromTerminal
+		}
+		if exists && !supersedeTerminal {
+			return nil
+		}
+		if s.wal != nil {
+			if _, err := s.wal.Append(ctx, wal.Event{
+				Time:      normNow,
+				Kind:      wal.EventRecordHold,
+				RequestID: requestID,
+				TargetKey: targetKey,
+				DeployRef: ref,
+				Reason:    reason,
+			}); err != nil {
+				return err
+			}
+		}
+		if supersedeTerminal {
+			_, err = tx.ExecContext(
+				ctx,
+				s.rebind(`UPDATE failed_deploys SET reason = ?, request_id = ?, recorded_at = ?
+					WHERE target_key = ? AND ref = ?`),
+				reason, requestID, nowStr, targetKey, ref,
+			)
+		} else {
+			_, err = tx.ExecContext(
+				ctx,
+				s.rebind(`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at)
+					VALUES (?, ?, ?, ?, ?) ON CONFLICT (target_key, ref) DO NOTHING`),
+				targetKey, ref, reason, requestID, nowStr,
+			)
+		}
 		if err != nil {
 			return fmt.Errorf("record failed deploy: %w", err)
 		}
@@ -773,10 +818,44 @@ func (s *Store) ListFailedDeploys(ctx context.Context, targetKey string) (out []
 }
 
 // ClearFailedDeploy removes the hold for (targetKey, ref) and reports whether a
-// row was deleted.
+// row was deleted. A WAL is required so EventClearHold is persisted before
+// deleting the DB row; nil-WAL stores fail closed with ErrWALRequired.
 func (s *Store) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (bool, error) {
+	if s.wal == nil {
+		return false, ErrWALRequired
+	}
+	if err := requireNonEmptyTrimmed("target_key", targetKey); err != nil {
+		return false, err
+	}
+	if err := validateOptionalText("target_key", targetKey); err != nil {
+		return false, err
+	}
+	if err := requireNonEmptyTrimmed("ref", ref); err != nil {
+		return false, err
+	}
+	if err := validateOptionalText("ref", ref); err != nil {
+		return false, err
+	}
 	var cleared bool
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, exists, err := s.getHoldTx(ctx, tx, targetKey, ref)
+		if err != nil {
+			return err
+		}
+		if err := checkHoldMatchesWAL(s.wal.Events(), targetKey, ref, cur, exists); err != nil {
+			return err
+		}
+		if !exists {
+			return nil
+		}
+		if _, err := s.wal.Append(ctx, wal.Event{
+			Time:      time.Now().UTC(),
+			Kind:      wal.EventClearHold,
+			TargetKey: targetKey,
+			DeployRef: ref,
+		}); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(
 			ctx,
 			s.rebind("DELETE FROM failed_deploys WHERE target_key = ? AND ref = ?"),
@@ -796,6 +875,48 @@ func (s *Store) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (b
 		return false, err
 	}
 	return cleared, nil
+}
+
+func (s *Store) getHoldTx(ctx context.Context, tx *sql.Tx, targetKey, ref string) (wal.DBHold, bool, error) {
+	var (
+		h          wal.DBHold
+		recordedAt string
+	)
+	err := tx.QueryRowContext(
+		ctx,
+		s.rebind("SELECT target_key, ref, reason, request_id, recorded_at FROM failed_deploys WHERE target_key = ? AND ref = ?"),
+		targetKey, ref,
+	).Scan(&h.TargetKey, &h.Ref, &h.Reason, &h.RequestID, &recordedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return wal.DBHold{}, false, nil
+	}
+	if err != nil {
+		return wal.DBHold{}, false, fmt.Errorf("check failed deploy hold: %w", err)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, recordedAt)
+	if err != nil {
+		return wal.DBHold{}, false, fmt.Errorf("parse failed deploy recorded_at: %w", err)
+	}
+	h.RecordedAt = parsed.UTC()
+	return h, true, nil
+}
+
+func checkHoldMatchesWAL(events []wal.Event, targetKey, ref string, cur wal.DBHold, exists bool) error {
+	want, seen := wal.FoldHoldState(events, targetKey, ref)
+	return checkHoldMatchesWALState(targetKey, ref, want, seen, cur, exists)
+}
+
+func checkHoldMatchesWALState(targetKey, ref string, want wal.HoldState, seen bool, cur wal.DBHold, exists bool) error {
+	if !seen {
+		return nil
+	}
+	if want.Held != exists {
+		return recErr("wal hold state ahead for (%s, %s)", targetKey, ref)
+	}
+	if want.Held && (cur.Reason != want.Reason || cur.RequestID != want.RequestID || !cur.RecordedAt.UTC().Equal(want.RecordedAt.UTC())) {
+		return recErr("wal hold metadata ahead for (%s, %s)", targetKey, ref)
+	}
+	return nil
 }
 
 func (s *Store) getRequestTx(ctx context.Context, tx *sql.Tx, requestID string) (Request, error) {

@@ -69,7 +69,7 @@ healthy.
 - [Architecture (planned design)](docs/architecture.md)
 - [Why we do it (decision ledger)](docs/decisions/WHY-WE-DO-IT.md)
 - [Why we won't do it (decision ledger)](docs/decisions/WHY-WE-WONT-DO-IT.md)
-- [Example configuration](examples/deploy-guard.example.yaml)
+- [Example configuration](examples/deploy-guard.example.toml)
 - [Agent skill stub](skills/deploy-guard/SKILL.md)
 - [Contributing](CONTRIBUTING.md)
 - [Security policy and non-claims](SECURITY.md)

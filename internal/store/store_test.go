@@ -19,10 +19,16 @@ import (
 )
 
 func TestStoreSQLite(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "queue.sqlite")
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "queue.sqlite")
+	w, err := wal.Open(filepath.Join(dir, "store.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
 	open := func(t *testing.T) *store.Store {
 		t.Helper()
-		s, err := store.OpenSQLite(context.Background(), dbPath, nil)
+		s, err := store.OpenSQLite(context.Background(), dbPath, w)
 		if err != nil {
 			t.Fatalf("OpenSQLite: %v", err)
 		}
@@ -55,9 +61,14 @@ func TestStorePostgres(t *testing.T) {
 	reset(t)
 	t.Cleanup(func() { reset(t) })
 
+	w, err := wal.Open(filepath.Join(t.TempDir(), "store-pg.wal"))
+	if err != nil {
+		t.Fatalf("wal.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
 	open := func(t *testing.T) *store.Store {
 		t.Helper()
-		s, err := store.OpenPostgres(context.Background(), dsn, nil)
+		s, err := store.OpenPostgres(context.Background(), dsn, w)
 		if err != nil {
 			t.Fatalf("OpenPostgres: %v", err)
 		}

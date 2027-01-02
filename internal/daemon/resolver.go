@@ -1,0 +1,149 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/mikomiel/deploy-guard/internal/config"
+	"github.com/mikomiel/deploy-guard/internal/contract"
+	"github.com/mikomiel/deploy-guard/internal/driver"
+	"github.com/mikomiel/deploy-guard/internal/scope"
+	"github.com/mikomiel/deploy-guard/internal/store"
+)
+
+// ConfigResolver implements TargetResolver and Observer from validated TOML
+// target configuration without shell interpolation or PATH lookup.
+type ConfigResolver struct {
+	targets map[string]config.TargetConfig
+	baseEnv func() []string
+}
+
+var (
+	_ TargetResolver = (*ConfigResolver)(nil)
+	_ Observer       = (*ConfigResolver)(nil)
+)
+
+// NewConfigResolver validates targets and constructs a ConfigResolver.
+func NewConfigResolver(targets []config.TargetConfig) (*ConfigResolver, error) {
+	m := make(map[string]config.TargetConfig, len(targets))
+	for _, t := range targets {
+		if t.Name == "" {
+			return nil, fmt.Errorf("%w: target name is required", ErrInvalidConfig)
+		}
+		if _, dup := m[t.Name]; dup {
+			return nil, fmt.Errorf("%w: duplicate target %q", ErrInvalidConfig, t.Name)
+		}
+		if !filepath.IsAbs(t.DriverCommand) {
+			return nil, fmt.Errorf("%w: target %q driver_command must be an absolute path", ErrInvalidConfig, t.Name)
+		}
+		for _, k := range t.AllowedEnv {
+			if k == "" || strings.ContainsAny(k, "= \t\r\n") {
+				return nil, fmt.Errorf("%w: target %q has invalid allowed_env entry %q", ErrInvalidConfig, t.Name, k)
+			}
+		}
+		canon, err := contract.CanonicalResources(t.Resources...)
+		if err != nil {
+			return nil, fmt.Errorf("%w: target %q resources: %w", ErrInvalidConfig, t.Name, err)
+		}
+		cp := config.TargetConfig{
+			Name:          t.Name,
+			DriverCommand: t.DriverCommand,
+			DriverArgs:    slices.Clone(t.DriverArgs),
+			AllowedEnv:    slices.Clone(t.AllowedEnv),
+			Resources:     canon,
+		}
+		m[t.Name] = cp
+	}
+	return &ConfigResolver{
+		targets: m,
+		baseEnv: os.Environ,
+	}, nil
+}
+
+// HasTarget reports whether targetKey is configured.
+func (r *ConfigResolver) HasTarget(targetKey string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.targets[targetKey]
+	return ok
+}
+
+// Target returns a defensive copy of the configured target, if present.
+func (r *ConfigResolver) Target(targetKey string) (config.TargetConfig, bool) {
+	if r == nil {
+		return config.TargetConfig{}, false
+	}
+	t, ok := r.targets[targetKey]
+	if !ok {
+		return config.TargetConfig{}, false
+	}
+	t.DriverArgs = slices.Clone(t.DriverArgs)
+	t.AllowedEnv = slices.Clone(t.AllowedEnv)
+	t.Resources = slices.Clone(t.Resources)
+	return t, true
+}
+
+// ExecDriverFor constructs a configured ExecDriver for targetKey with an
+// allowlisted environment (stripping unallowed coordinator secrets).
+func (r *ConfigResolver) ExecDriverFor(targetKey string) (*driver.ExecDriver, error) {
+	t, ok := r.Target(targetKey)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownTarget, targetKey)
+	}
+	return &driver.ExecDriver{
+		Command: t.DriverCommand,
+		Args:    t.DriverArgs,
+		Env:     driver.BuildEnv(r.baseEnv(), t.AllowedEnv, nil),
+	}, nil
+}
+
+// Resolve maps req to an absolute-path ExecSpec and driver.Request.
+func (r *ConfigResolver) Resolve(_ context.Context, req store.Request) (TargetSpec, error) {
+	t, ok := r.Target(req.TargetKey)
+	if !ok {
+		return TargetSpec{}, fmt.Errorf("%w: %q", ErrUnknownTarget, req.TargetKey)
+	}
+	resources := t.Resources
+	if len(req.Resources) > 0 {
+		canon, err := contract.CanonicalResources(req.Resources...)
+		if err != nil {
+			return TargetSpec{}, fmt.Errorf("resolve target %q resources: %w", req.TargetKey, err)
+		}
+		resources = canon
+	}
+	var pins map[string]string
+	if req.DeployRef != "" {
+		pins = map[string]string{"ref": req.DeployRef}
+	}
+	return TargetSpec{
+		Exec: scope.ExecSpec{
+			Command: t.DriverCommand,
+			Args:    t.DriverArgs,
+			Env:     driver.BuildEnv(r.baseEnv(), t.AllowedEnv, nil),
+		},
+		DriverReq: driver.Request{
+			Protocol:  driver.ProtocolVersion,
+			Verb:      driver.VerbRun,
+			RequestID: req.ID,
+			Operation: req.Operation,
+			Target:    req.TargetKey,
+			Resources: resources,
+			Pins:      pins,
+		},
+		Ref: req.DeployRef,
+	}, nil
+}
+
+// Observe runs the configured driver's read-only observe verb.
+func (r *ConfigResolver) Observe(ctx context.Context, req driver.Request) (driver.Response, error) {
+	d, err := r.ExecDriverFor(req.Target)
+	if err != nil {
+		return driver.Response{}, err
+	}
+	return d.Observe(ctx, req)
+}

@@ -287,6 +287,8 @@ func FuzzParseRecord(f *testing.F) {
 	f.Add(makeFrame(`{"seq":2,"time":"2026-05-01T12:00:00Z","kind":"reserve","request_id":"req-1","resources":["a","b"]}`))
 	f.Add(makeFrame(`{"seq":3,"time":"2026-05-01T12:00:00Z","kind":"terminal","request_id":"req-1","state":"succeeded","outcome":"ok"}`))
 	f.Add(makeFrame(`{"seq":3,"time":"2026-05-01T12:00:00Z","kind":"terminal","request_id":"req-1","state":"superseded","outcome":"canceled","superseded_by":"req-2"}`))
+	f.Add(makeFrame(`{"seq":4,"time":"2026-05-01T12:00:00Z","kind":"record_hold","request_id":"","target_key":"svc","deploy_ref":"ref-1","reason":"rollback"}`))
+	f.Add(makeFrame(`{"seq":5,"time":"2026-05-01T12:00:00Z","kind":"clear_hold","request_id":"","target_key":"svc","deploy_ref":"ref-1"}`))
 	f.Add([]byte("not-a-valid-frame\n"))
 	f.Add(bytes.TrimSuffix(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1"}`), []byte("\n")))
 	f.Add(makeFrame(`{"seq":1,"time":"2026-05-01T12:00:00Z","kind":"claim","request_id":"req-1","unknown":1}`))
@@ -297,7 +299,8 @@ func FuzzParseRecord(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if ev.Seq == 0 || ev.Time.IsZero() || !ev.Kind.Valid() || ev.RequestID == "" {
+		badReqID := ev.Kind != wal.EventRecordHold && ev.Kind != wal.EventClearHold && ev.RequestID == ""
+		if ev.Seq == 0 || ev.Time.IsZero() || !ev.Kind.Valid() || badReqID || (ev.Kind == wal.EventClearHold && ev.RequestID != "") {
 			t.Fatalf("accepted invalid event: %+v", ev)
 		}
 	})

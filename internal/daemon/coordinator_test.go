@@ -2793,3 +2793,51 @@ func (w *lockedWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
 }
+
+func TestCoordinatorWALBackedHoldsFailover(t *testing.T) {
+	h := newHarness(t, false)
+	ctx := context.Background()
+	if err := h.coord.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if err := h.coord.RecordFailedDeploy(ctx, "svc-w", "ref-keep", "manual rollback", ""); err != nil {
+		t.Fatalf("RecordFailedDeploy(ref-keep): %v", err)
+	}
+	if err := h.coord.RecordFailedDeploy(ctx, "svc-w", "ref-drop", "temporary hold", ""); err != nil {
+		t.Fatalf("RecordFailedDeploy(ref-drop): %v", err)
+	}
+	if cleared, err := h.coord.ClearFailedDeploy(ctx, "svc-w", "ref-drop"); err != nil || !cleared {
+		t.Fatalf("ClearFailedDeploy(ref-drop) = (%t, %v)", cleared, err)
+	}
+
+	// Swap to a lagging standby seeded directly with the cleared hold.
+	db2Path := filepath.Join(h.dir, "queue2.sqlite")
+	db2, err := store.OpenSQLite(ctx, db2Path, h.walLog)
+	if err != nil {
+		t.Fatalf("OpenSQLite(db2): %v", err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	rawDB2, err := sql.Open("sqlite", db2Path)
+	if err != nil {
+		t.Fatalf("sql.Open(db2): %v", err)
+	}
+	defer func() { _ = rawDB2.Close() }()
+	if _, err := rawDB2.ExecContext(ctx,
+		`INSERT INTO failed_deploys (target_key, ref, reason, request_id, recorded_at) VALUES (?, ?, ?, ?, ?)`,
+		"svc-w", "ref-drop", "temporary hold", "", h.now.Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatalf("seed db2 stale hold: %v", err)
+	}
+	if err := h.coord.SwapStore(db2); err != nil {
+		t.Fatalf("SwapStore(db2): %v", err)
+	}
+	if err := h.coord.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile(db2): %v", err)
+	}
+	if held, err := db2.IsFailedDeployHeld(ctx, "svc-w", "ref-keep"); err != nil || !held {
+		t.Fatalf("ref-keep missing after failover: (%t, %v)", held, err)
+	}
+	if held, err := db2.IsFailedDeployHeld(ctx, "svc-w", "ref-drop"); err != nil || held {
+		t.Fatalf("ref-drop resurrected after failover: (%t, %v)", held, err)
+	}
+}

@@ -32,6 +32,9 @@ const (
 // ErrInvalidConfig reports missing or invalid coordinator configuration.
 var ErrInvalidConfig = errors.New("invalid coordinator config")
 
+// ErrUnknownTarget reports an enqueue or resolve request for an unconfigured target.
+var ErrUnknownTarget = errors.New("unknown target")
+
 var errReconcileStale = fmt.Errorf("%w: coordinator state changed during reconcile", store.ErrReconcileRequired)
 
 // Event kind values emitted on Coordinator subscriber channels.
@@ -502,8 +505,12 @@ func (c *Coordinator) SwapStore(s *store.Store) error {
 }
 
 // Enqueue forwards to the active Store under walMu -> storeMu.RLock -> mu,
-// failing closed with store.ErrReconcileRequired until the store is reconciled.
+// failing closed with ErrUnknownTarget for unconfigured targets and with
+// store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store.EnqueueResult, error) {
+	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
+		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
+	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
 	}
@@ -630,10 +637,12 @@ func (c *Coordinator) ListFailedDeploys(ctx context.Context, targetKey string) (
 	return out, err
 }
 
-// RecordFailedDeploy records a rollback-refusal hold under storeMu.RLock -> mu,
+// RecordFailedDeploy records a rollback-refusal hold under walMu -> storeMu.RLock -> mu,
 // failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) RecordFailedDeploy(ctx context.Context, targetKey, ref, reason, requestID string) error {
 	var err error
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
 	c.withStore(func(s *store.Store) {
 		c.mu.Lock()
 		if c.needsReconcile || !c.healthy {
@@ -644,16 +653,22 @@ func (c *Coordinator) RecordFailedDeploy(ctx context.Context, targetKey, ref, re
 		c.mu.Unlock()
 		err = s.RecordFailedDeploy(ctx, targetKey, ref, trimReason(reason), requestID, c.now())
 	})
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
 	return err
 }
 
-// ClearFailedDeploy clears a rollback-refusal hold under storeMu.RLock -> mu,
+// ClearFailedDeploy clears a rollback-refusal hold under walMu -> storeMu.RLock -> mu,
 // failing closed with store.ErrReconcileRequired until the store is reconciled.
 func (c *Coordinator) ClearFailedDeploy(ctx context.Context, targetKey, ref string) (bool, error) {
 	var (
 		cleared bool
 		err     error
 	)
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
 	c.withStore(func(s *store.Store) {
 		c.mu.Lock()
 		if c.needsReconcile || !c.healthy {
@@ -664,6 +679,10 @@ func (c *Coordinator) ClearFailedDeploy(ctx context.Context, targetKey, ref stri
 		c.mu.Unlock()
 		cleared, err = s.ClearFailedDeploy(ctx, targetKey, ref)
 	})
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
 	return cleared, err
 }
 
@@ -718,11 +737,26 @@ func (c *Coordinator) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 // cancellation it leaves live detached scopes running without calling Stop or
 // marking them uncertain, waits for watcher goroutines to exit, and closes
 // subscribers.
+// Wait blocks until all coordinator watcher goroutines have exited.
+func (c *Coordinator) Wait() {
+	c.wg.Wait()
+}
+
+// Run reconciles once and drives the coordinator loop until ctx is canceled.
 func (c *Coordinator) Run(ctx context.Context) error {
+	return c.RunWithReady(ctx, nil)
+}
+
+// RunWithReady reconciles under one shared cancelable watcher context, invokes
+// onReady once reconciled, and drives the coordinator loop. Every exit path
+// cancels and drains all started watchers before returning.
+func (c *Coordinator) RunWithReady(ctx context.Context, onReady func(context.Context) error) error {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
 	c.mu.Lock()
-	c.runCtx = ctx
+	c.runCtx = watchCtx
 	c.mu.Unlock()
 	defer func() {
+		cancelWatch()
 		c.wg.Wait()
 		c.mu.Lock()
 		c.runCtx = nil
@@ -731,11 +765,17 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	}()
 
 	for {
-		err := c.Reconcile(ctx)
+		err := c.Reconcile(watchCtx)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, errReconcileStale) || ctx.Err() != nil {
+		if !errors.Is(err, errReconcileStale) || watchCtx.Err() != nil {
+			return err
+		}
+	}
+
+	if onReady != nil {
+		if err := onReady(watchCtx); err != nil {
 			return err
 		}
 	}
@@ -743,19 +783,19 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	ticker := time.NewTicker(c.poll)
 	defer ticker.Stop()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := watchCtx.Err(); err != nil {
 			return err
 		}
-		claimed, err := c.Step(ctx)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		claimed, err := c.Step(watchCtx)
+		if watchCtx.Err() != nil {
+			return watchCtx.Err()
 		}
 		if claimed && err == nil {
 			continue
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-watchCtx.Done():
+			return watchCtx.Err()
 		case <-ticker.C:
 		}
 	}
