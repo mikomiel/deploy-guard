@@ -44,6 +44,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("api client: invalid https address %q", cfg.Addr)
 	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.TrimRight(u.Path, "/") != "" {
+		return nil, fmt.Errorf("api client: address %q must not include userinfo, path, query, or fragment", cfg.Addr)
+	}
 	reloader, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{
 		CertFile: cfg.CertFile,
 		KeyFile:  cfg.KeyFile,
@@ -66,17 +69,23 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	return &Client{
 		baseURL: strings.TrimRight(u.String(), "/"),
-		http:    &http.Client{Transport: tr, Timeout: timeout},
+		http: &http.Client{
+			Transport: tr,
+			Timeout:   timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}, nil
 }
 
-// Status calls GET /v1/status and verifies required caller fields.
+// Status calls GET /v1/status and verifies required caller and list fields.
 func (c *Client) Status(ctx context.Context) (StatusResponse, error) {
 	var out StatusResponse
 	if err := c.getJSON(ctx, PathStatus, &out); err != nil {
 		return out, err
 	}
-	if out.Caller.Identity == "" || out.Caller.Role == "" {
+	if out.Caller.Identity == "" || out.Caller.Role == "" || out.ActiveRequestIDs == nil || out.Reservations == nil {
 		return out, fmt.Errorf("%s returned incomplete status payload", PathStatus)
 	}
 	return out, nil

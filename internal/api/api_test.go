@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -58,7 +59,10 @@ func (r *stubReader) ReadQueueForCaller(_ context.Context, callerID string) (api
 		return api.QueueResponse{}, r.err
 	}
 	if callerID == "agent-caller" {
-		joined := []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}
+		joined := []store.Request{{
+			ID: "req-joined", CallerID: "original-caller", IdempotencyKey: "secret-idem-key",
+			TargetKey: "svc-a", Reason: "driver stderr secret detail",
+		}}
 		return api.QueueResponse{Queue: joined, Active: joined}, nil
 	}
 	return api.QueueResponse{}, nil
@@ -263,8 +267,30 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent || len(st.ActiveRequestIDs) != 0 {
-		t.Fatalf("agent Status = (%+v, %v), want redacted active IDs", st, err)
+	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent ||
+		len(st.ActiveRequestIDs) != 0 || st.QueueDepth != nil || st.RunningCount != nil || st.UncertainCount != nil {
+		t.Fatalf("agent Status = (%+v, %v), want redacted IDs and omitted global counts", st, err)
+	}
+	// Check raw agent /v1/queue JSON omits cross-caller IDs, idempotency keys, and raw reason.
+	agentReloader, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{CertFile: agentPair.certFile, KeyFile: agentPair.keyFile, CAFile: caFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAgent := &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: agentReloader.ClientTLSConfig("localhost")}}
+	qResp, err := rawAgent.Get("https://" + addr + api.PathQueue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qBody, _ := io.ReadAll(qResp.Body)
+	_ = qResp.Body.Close()
+	bodyStr := string(qBody)
+	if qResp.StatusCode != http.StatusOK || !strings.Contains(bodyStr, "req-joined") {
+		t.Fatalf("agent GET /v1/queue = (%d, %s), want 200 with req-joined", qResp.StatusCode, bodyStr)
+	}
+	for _, forbidden := range []string{"original-caller", "secret-idem-key", "driver stderr secret detail", `"caller_id"`, `"idempotency_key"`, `"reason"`} {
+		if strings.Contains(bodyStr, forbidden) {
+			t.Fatalf("agent /v1/queue leaked %q in body: %s", forbidden, bodyStr)
+		}
 	}
 	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" || len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
 		t.Fatalf("agent Queue = (%+v, %v), want joined request via request_callers", q, err)
@@ -275,8 +301,9 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	if _, err := agentClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("agent Delivery err = %v, want HTTP 403", err)
 	}
-	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator || len(st.ActiveRequestIDs) != 1 {
-		t.Fatalf("operator Status = (%+v, %v), want full active IDs", st, err)
+	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator ||
+		len(st.ActiveRequestIDs) != 1 || st.QueueDepth == nil || *st.QueueDepth != 2 {
+		t.Fatalf("operator Status = (%+v, %v), want full active IDs and global counts", st, err)
 	}
 	if q, err := opClient.Queue(ctx); err != nil || len(q.Queue) != 2 || len(q.Active) != 2 {
 		t.Fatalf("operator Queue = (%+v, %v), want all requests", q, err)
@@ -304,18 +331,52 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 		}
 	}
 
-	// 6. State read failure returns 503 unavailable, never an empty result.
-	reader.err = errors.New("database unreachable")
-	if _, err := opClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Status err = %v, want HTTP 503", err)
+	// 6. State read failure returns generic 503 unavailable without raw internal error text.
+	reader.err = errors.New("database unreachable: secret-dsn")
+	for name, fn := range map[string]func() error{
+		"Status":    func() error { _, err := opClient.Status(ctx); return err },
+		"Queue":     func() error { _, err := opClient.Queue(ctx); return err },
+		"Decisions": func() error { _, err := opClient.Decisions(ctx, "", 10); return err },
+		"Delivery":  func() error { _, err := opClient.Delivery(ctx); return err },
+	} {
+		err := fn()
+		if err == nil || !strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), "secret-dsn") {
+			t.Fatalf("failed %s err = %v, want generic HTTP 503 without internal detail", name, err)
+		}
 	}
-	if _, err := opClient.Queue(ctx); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Queue err = %v, want HTTP 503", err)
+
+	// 7. NewClient rejects userinfo, path, query, and fragment in address.
+	for _, badAddr := range []string{
+		"https://user:pass@127.0.0.1:8443",
+		"https://127.0.0.1:8443/prefix",
+		"https://127.0.0.1:8443?x=1",
+		"https://127.0.0.1:8443#frag",
+	} {
+		if _, err := api.NewClient(api.ClientConfig{
+			Addr: badAddr, CertFile: opPair.certFile, KeyFile: opPair.keyFile, CAFile: caFile,
+		}); err == nil {
+			t.Fatalf("NewClient(%q) succeeded, want rejection", badAddr)
+		}
 	}
-	if _, err := opClient.Decisions(ctx, "", 10); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Decisions err = %v, want HTTP 503", err)
+
+	// 8. Client refuses HTTP redirects instead of forwarding mTLS credentials.
+	redirSrv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://"+addr+api.PathStatus, http.StatusFound)
+	})}
+	redirLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := opClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Delivery err = %v, want HTTP 503", err)
+	redirTLS := tls.NewListener(redirLn, reloader.ServerTLSConfig())
+	go func() { _ = redirSrv.Serve(redirTLS) }()
+	defer func() { _ = redirSrv.Close() }()
+	redirClient, err := api.NewClient(api.ClientConfig{
+		Addr: redirLn.Addr().String(), ServerName: "localhost", CertFile: opPair.certFile, KeyFile: opPair.keyFile, CAFile: caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redirClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("redirect Status err = %v, want HTTP 302 refusal", err)
 	}
 }

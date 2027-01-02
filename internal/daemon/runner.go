@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -397,17 +398,12 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 		autoMode := delivery.AutomationManual
 		timerEnabled := false
 		timerActive := false
-		if t.Trigger != nil {
+		if t.Trigger != nil && t.EffectiveMode() == config.TargetModeExecute {
+			// Shadow targets release nothing on their own, so report manual with
+			// timer fields false and keep ok=true.
+			autoMode = delivery.AutomationAutomatic
 			timerEnabled = true
 			timerActive = true
-			if t.EffectiveMode() == config.TargetModeExecute {
-				autoMode = delivery.AutomationAutomatic
-			} else {
-				// Shadow triggers actively poll without applying changes; mark
-				// automation unknown and clear docOK so ValidateDocument accepts it.
-				autoMode = delivery.AutomationUnknown
-				docOK = false
-			}
 		}
 		readState := delivery.ReadStateOK
 		var detail *string
@@ -441,7 +437,9 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 					owedSet[u] = true
 				}
 				for _, res := range pr.Resources {
-					hostSet[res] = true
+					if host, ok := strings.CutPrefix(res, "host:"); ok && host != "" {
+						hostSet[host] = true
+					}
 				}
 			}
 			for u := range owedSet {

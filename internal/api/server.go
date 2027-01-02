@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/config"
+	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/delivery"
 	"github.com/mikomiel/deploy-guard/internal/secrets"
 	"github.com/mikomiel/deploy-guard/internal/store"
@@ -40,15 +41,37 @@ type Caller struct {
 }
 
 // StatusResponse wraps daemon status with the authenticated caller identity.
+// Global queue counts are omitted for agent callers per WHY-010.
 type StatusResponse struct {
 	Caller           Caller              `json:"caller"`
 	Healthy          bool                `json:"healthy"`
 	NeedsReconcile   bool                `json:"needs_reconcile"`
-	QueueDepth       int                 `json:"queue_depth"`
-	RunningCount     int                 `json:"running_count"`
-	UncertainCount   int                 `json:"uncertain_count"`
+	QueueDepth       *int                `json:"queue_depth,omitzero"`
+	RunningCount     *int                `json:"running_count,omitzero"`
+	UncertainCount   *int                `json:"uncertain_count,omitzero"`
 	ActiveRequestIDs []string            `json:"active_request_ids"`
 	Reservations     []store.Reservation `json:"reservations"`
+}
+
+// AgentRequestView exposes only non-sensitive fields of a caller's own
+// request, omitting other callers' CallerID, IdempotencyKey, and raw Reason.
+type AgentRequestView struct {
+	ID        string                `json:"id"`
+	Operation string                `json:"operation"`
+	TargetKey string                `json:"target_key"`
+	DeployRef string                `json:"deploy_ref,omitzero"`
+	Class     contract.RequestClass `json:"class"`
+	Resources []string              `json:"resources"`
+	State     contract.RequestState `json:"state"`
+	Outcome   contract.Outcome      `json:"outcome,omitzero"`
+	CreatedAt time.Time             `json:"created_at"`
+	UpdatedAt time.Time             `json:"updated_at"`
+}
+
+// AgentQueueResponse returns an agent's own projected queued and active entries.
+type AgentQueueResponse struct {
+	Queue  []AgentRequestView `json:"queue"`
+	Active []AgentRequestView `json:"active"`
 }
 
 // QueueResponse returns queued and active requests.
@@ -221,13 +244,16 @@ func matchClientCert(leaf *x509.Certificate, allowed map[string]string) (Caller,
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	st, err := s.reader.ReadStatus(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "state unavailable: "+err.Error())
+		writeJSONError(w, http.StatusServiceUnavailable, "state unavailable")
 		return
 	}
 	caller := callerFrom(r.Context())
 	activeIDs := []string{}
 	res := []store.Reservation{}
+	var qDepth, runCnt, uncCnt *int
 	if caller.Role == config.ClientRoleOperator {
+		qd, rc, uc := st.QueueDepth, st.RunningCount, st.UncertainCount
+		qDepth, runCnt, uncCnt = &qd, &rc, &uc
 		if st.ActiveRequestIDs != nil {
 			activeIDs = st.ActiveRequestIDs
 		}
@@ -239,38 +265,65 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Caller:           caller,
 		Healthy:          st.Healthy,
 		NeedsReconcile:   st.NeedsReconcile,
-		QueueDepth:       st.QueueDepth,
-		RunningCount:     st.RunningCount,
-		UncertainCount:   st.UncertainCount,
+		QueueDepth:       qDepth,
+		RunningCount:     runCnt,
+		UncertainCount:   uncCnt,
 		ActiveRequestIDs: activeIDs,
 		Reservations:     res,
 	})
 }
 
+func toAgentViews(reqs []store.Request) []AgentRequestView {
+	out := make([]AgentRequestView, 0, len(reqs))
+	for _, r := range reqs {
+		res := r.Resources
+		if res == nil {
+			res = []string{}
+		}
+		out = append(out, AgentRequestView{
+			ID:        r.ID,
+			Operation: r.Operation,
+			TargetKey: r.TargetKey,
+			DeployRef: r.DeployRef,
+			Class:     r.Class,
+			Resources: res,
+			State:     r.State,
+			Outcome:   r.Outcome,
+			CreatedAt: r.CreatedAt,
+			UpdatedAt: r.UpdatedAt,
+		})
+	}
+	return out
+}
+
 func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
 	caller := callerFrom(r.Context())
-	var (
-		q   QueueResponse
-		err error
-	)
 	if caller.Role == config.ClientRoleOperator {
-		q, err = s.reader.ReadQueue(r.Context())
-	} else {
-		// Enforce WHY-010 ownership via non-canceled request_callers rows inside
-		// one consistent healthy-store snapshot.
-		q, err = s.reader.ReadQueueForCaller(r.Context(), caller.Identity)
-	}
-	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable: "+err.Error())
+		q, err := s.reader.ReadQueue(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable")
+			return
+		}
+		if q.Queue == nil {
+			q.Queue = []store.Request{}
+		}
+		if q.Active == nil {
+			q.Active = []store.Request{}
+		}
+		writeJSON(w, http.StatusOK, q)
 		return
 	}
-	if q.Queue == nil {
-		q.Queue = []store.Request{}
+	// Enforce WHY-010 ownership via non-canceled request_callers rows and return
+	// a dedicated agent view with zero cross-caller IDs, keys, or raw reasons.
+	q, err := s.reader.ReadQueueForCaller(r.Context(), caller.Identity)
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable")
+		return
 	}
-	if q.Active == nil {
-		q.Active = []store.Request{}
-	}
-	writeJSON(w, http.StatusOK, q)
+	writeJSON(w, http.StatusOK, AgentQueueResponse{
+		Queue:  toAgentViews(q.Queue),
+		Active: toAgentViews(q.Active),
+	})
 }
 
 func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +344,7 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 	}
 	recs, err := s.reader.ListDecisions(r.Context(), target, limit)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "decisions unavailable: "+err.Error())
+		writeJSONError(w, http.StatusServiceUnavailable, "decisions unavailable")
 		return
 	}
 	if recs == nil {
@@ -307,11 +360,11 @@ func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	doc, err := s.reader.DeliveryStatus(r.Context())
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "delivery status unavailable: "+err.Error())
+		writeJSONError(w, http.StatusServiceUnavailable, "delivery status unavailable")
 		return
 	}
 	if err := delivery.ValidateDocument(doc, time.Now().UTC()); err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "delivery status invalid: "+err.Error())
+		writeJSONError(w, http.StatusServiceUnavailable, "delivery status invalid")
 		return
 	}
 	writeJSON(w, http.StatusOK, doc)

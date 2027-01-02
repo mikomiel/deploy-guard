@@ -72,8 +72,10 @@ decisions without calling `run` or `stop`), and optionally exposes a
 read-only mutual-TLS API (`[api]`) queried by `status`, `queue`, and `delivery`.
 
 1. Copy [examples/deploy-guard.example.toml](examples/deploy-guard.example.toml)
-   to `/etc/deploy-guard/deploy-guard.toml` and point each target at an
-   absolute driver executable implementing `deploy-guard-driver.v1`.
+   to `/etc/deploy-guard/deploy-guard.toml`, point each target at an absolute
+   driver executable implementing `deploy-guard-driver.v1`, and add a
+   `[targets.trigger]` block (`kind = "periodic_plan"` or `"forge_poll"` with
+   `interval`) so the daemon polls the target.
 2. Start the daemon:
 
    ```sh

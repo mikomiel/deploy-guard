@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -266,8 +268,16 @@ func (c *Config) Validate() error {
 }
 
 func validateAPI(a *APIConfig) error {
-	if !validPathText(a.Listen) || !strings.Contains(a.Listen, ":") {
+	if !validPathText(a.Listen) {
 		return fmt.Errorf("config: api.listen must be a valid host:port address")
+	}
+	_, portStr, err := net.SplitHostPort(a.Listen)
+	if err != nil {
+		return fmt.Errorf("config: api.listen must be a valid host:port address: %w", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("config: api.listen port %q must be between 0 and 65535", portStr)
 	}
 	if err := requireAbsPath("api.cert_file", a.CertFile); err != nil {
 		return err

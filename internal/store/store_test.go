@@ -981,6 +981,28 @@ func TestListUnresolvedPartialsSinceLastSuccess(t *testing.T) {
 	if err != nil || len(partials) != 1 || partials[0].ID != p1.Request.ID {
 		t.Fatalf("partials after canceled retry = (%+v, %v), want [%s]", partials, err, p1.Request.ID)
 	}
+	// A non-deploy success (ClassCheck) must not clear prior deploy partial evidence.
+	chk, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "chk-after-partial", Operation: "check", TargetKey: "svc-p",
+		Class: contract.ClassCheck, Resources: []string{"host:p1.example.test"}, Now: t0.Add(5500 * time.Millisecond),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimNext(ctx, t0.Add(5600*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkStarted(ctx, chk.Request.ID, t0.Add(5700*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Complete(ctx, store.CompleteInput{
+		RequestID: chk.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: t0.Add(5800 * time.Millisecond),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := s.ListUnresolvedPartialsSinceLastSuccess(ctx, "svc-p"); err != nil || len(kept) != 1 || kept[0].ID != p1.Request.ID {
+		t.Fatalf("partials after non-deploy success = (%+v, %v), want [%s]", kept, err, p1.Request.ID)
+	}
 	// A subsequent succeeded request clears prior partial evidence.
 	ok3, err := s.Enqueue(ctx, store.EnqueueInput{
 		CallerID: "c1", IdempotencyKey: "p3", Operation: "deploy", TargetKey: "svc-p",

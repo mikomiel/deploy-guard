@@ -165,8 +165,8 @@ interval = "200ms"
 			done <- daemon.RunDaemon(ctx, daemon.RunOptions{
 				ConfigPath:        cfgPath,
 				SupervisorCommand: exe,
-				SupervisorArgs:    []string{"-test.run=^TestSupervisorHelper$"},
-				SupervisorEnv:     []string{"DEPLOY_GUARD_SUPERVISOR_HELPER=1"},
+				SupervisorArgs:    []string{"-test.run=^TestDaemonSupervisorHelper$"},
+				SupervisorEnv:     []string{"DEPLOY_GUARD_SUP_HELPER=1"},
 				PollInterval:      25 * time.Millisecond,
 				OnReady: func(context.Context, config.Config, *daemon.Coordinator, *store.Store, *wal.Log, *daemon.ConfigResolver) error {
 					close(ready)
@@ -211,11 +211,11 @@ interval = "200ms"
 			<-done
 			t.Fatal("expected shadow enqueue decision via mTLS /v1/decisions")
 		}
-		if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.QueueDepth != 0 {
+		if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.QueueDepth == nil || *st.QueueDepth != 0 {
 			t.Fatalf("status = (%+v, %v), want healthy empty queue", st, err)
 		}
-		if doc, err := opClient.Delivery(ctx); err != nil || doc.OK || doc.Targets["svc-shadow-e2e"].Automation.Mode != delivery.AutomationUnknown {
-			t.Fatalf("delivery = (%+v, %v), want valid degraded shadow document", doc, err)
+		if doc, err := opClient.Delivery(ctx); err != nil || !doc.OK || doc.Targets["svc-shadow-e2e"].Automation.Mode != delivery.AutomationManual {
+			t.Fatalf("delivery = (%+v, %v), want valid ok=true manual shadow document", doc, err)
 		}
 		if _, err := agClient.Decisions(ctx, "svc-shadow-e2e", 10); err == nil || !strings.Contains(err.Error(), "403") {
 			t.Fatalf("agent /v1/decisions err = %v, want HTTP 403", err)

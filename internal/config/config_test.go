@@ -448,4 +448,10 @@ resources = ["host:a.example.test"]
 	if _, err := config.Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "allowed_clients") {
 		t.Fatalf("expected invalid role error, got %v", err)
 	}
+	for _, badListen := range []string{":foo:bar", "example.com:", "example.com:99999", "no-port"} {
+		badAddr := strings.Replace(base, `"127.0.0.1:8443"`, fmt.Sprintf("%q", badListen), 1)
+		if _, err := config.Parse([]byte(badAddr)); err == nil || !strings.Contains(err.Error(), "api.listen") {
+			t.Fatalf("expected invalid api.listen error for %q, got %v", badListen, err)
+		}
+	}
 }
