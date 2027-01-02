@@ -2437,6 +2437,21 @@ func TestSettleOriginsSidecarOnlyAndSurviveShadowRestart(t *testing.T) {
 	if r, err := tr2.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
 		t.Fatalf("post-restart shadow poll = (%+v, %v), want shadow enqueue", r, err)
 	}
+	// Polling prunes sidecar entries for targets removed from the configuration.
+	if err := st2.SaveSettleOrigin(ctx, store.SettleOrigin{
+		TargetKey: "svc-removed", Repo: "org/app#main@", HeadSHA: headSHA, OriginAt: now, HeadSeenAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tr2.PollOnce(ctx, target); err != nil || r.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("poll after removed-target sidecar entry = (%+v, %v), want enqueue", r, err)
+	}
+	if _, found, err := st2.GetSettleOrigin(ctx, "svc-removed"); err != nil || found {
+		t.Fatalf("removed target settle origin = (found:%t, err:%v), want pruned", found, err)
+	}
+	if _, found, err := st2.GetSettleOrigin(ctx, target.Name); err != nil || !found {
+		t.Fatalf("active target settle origin after prune = (found:%t, err:%v), want kept", found, err)
+	}
 	if err := st2.ClearSettleOrigin(ctx, target.Name); err != nil {
 		t.Fatal(err)
 	}

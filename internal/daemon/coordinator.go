@@ -1523,6 +1523,13 @@ func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) e
 	})
 }
 
+// PruneSettleOrigins removes sidecar entries for targets no longer configured.
+func (c *Coordinator) PruneSettleOrigins(ctx context.Context, activeTargets []string) error {
+	return c.withWALWrite(func(s *store.Store) error {
+		return s.PruneSettleOrigins(ctx, activeTargets)
+	})
+}
+
 // RecordDecision persists one trigger or shadow decision record through the
 // bounded decision journal and decision_records table, marking the coordinator
 // unhealthy on any non-stale error so a journal/DB divergence reconciles cleanly.

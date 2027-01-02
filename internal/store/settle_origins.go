@@ -6,12 +6,17 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-const settleOriginsFileName = "settle_origins.json"
+const (
+	settleOriginsFileName  = "settle_origins.json"
+	maxSettleOriginsBytes  = 256 << 10
+	maxSettleOriginEntries = 1024
+)
 
 // SettleOrigin durably tracks trusted daemon-observed timestamps for an
 // undeployed forge ref span across restarts, page slides, and force-pushes.
@@ -47,12 +52,23 @@ func (s *Store) settleOriginsPath() (string, error) {
 }
 
 func readSettleOriginsFile(path string) (map[string]SettleOrigin, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]SettleOrigin{}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read settle origins %s: %w", path, err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxSettleOriginsBytes+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read settle origins %s: %w", path, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close settle origins %s: %w", path, closeErr)
+	}
+	if len(data) > maxSettleOriginsBytes {
+		return nil, fmt.Errorf("settle origins %s exceeds %d bytes", path, maxSettleOriginsBytes)
 	}
 	if trimmed := bytes.TrimSpace(data); len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, fmt.Errorf("decode settle origins %s: expected JSON object", path)
@@ -63,6 +79,9 @@ func readSettleOriginsFile(path string) (map[string]SettleOrigin, error) {
 	}
 	if j.Targets == nil {
 		return nil, fmt.Errorf("decode settle origins %s: missing targets object", path)
+	}
+	if len(j.Targets) > maxSettleOriginEntries {
+		return nil, fmt.Errorf("settle origins %s has %d entries, limit %d", path, len(j.Targets), maxSettleOriginEntries)
 	}
 	out := make(map[string]SettleOrigin, len(j.Targets))
 	for target, rec := range j.Targets {
@@ -93,6 +112,9 @@ func readSettleOriginsFile(path string) (map[string]SettleOrigin, error) {
 }
 
 func writeSettleOriginsFile(path string, origins map[string]SettleOrigin) error {
+	if len(origins) > maxSettleOriginEntries {
+		return fmt.Errorf("settle origins %s has %d entries, limit %d", path, len(origins), maxSettleOriginEntries)
+	}
 	j := settleOriginJournal{Targets: make(map[string]settleOriginRecord, len(origins))}
 	for target, o := range origins {
 		j.Targets[target] = settleOriginRecord{
@@ -106,6 +128,9 @@ func writeSettleOriginsFile(path string, origins map[string]SettleOrigin) error 
 	if err != nil {
 		return fmt.Errorf("encode settle origins: %w", err)
 	}
+	if len(data) > maxSettleOriginsBytes {
+		return fmt.Errorf("settle origins %s encode %d bytes, limit %d", path, len(data), maxSettleOriginsBytes)
+	}
 	if err := writeFileAtomic(path, settleOriginsFileName+".tmp.*", data); err != nil {
 		return fmt.Errorf("write settle origins %s: %w", path, err)
 	}
@@ -114,7 +139,7 @@ func writeSettleOriginsFile(path string, origins map[string]SettleOrigin) error 
 
 // GetSettleOrigin returns the persisted settle origin for targetKey, if any.
 // A missing sidecar means no known origin, so the settle timer starts again.
-// An unreadable or corrupt sidecar fails closed with a clear error.
+// An unreadable, corrupt, or oversized sidecar fails closed with a clear error.
 func (s *Store) GetSettleOrigin(ctx context.Context, targetKey string) (SettleOrigin, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return SettleOrigin{}, false, err
@@ -170,6 +195,9 @@ func (s *Store) SaveSettleOrigin(ctx context.Context, o SettleOrigin) error {
 		cur.OriginAt.Equal(at) && cur.HeadSeenAt.Equal(seenAt) {
 		return nil
 	}
+	if _, exists := origins[o.TargetKey]; !exists && len(origins) >= maxSettleOriginEntries {
+		return fmt.Errorf("settle origins %s entry limit %d reached", path, maxSettleOriginEntries)
+	}
 	origins[o.TargetKey] = SettleOrigin{
 		TargetKey:  o.TargetKey,
 		Repo:       o.Repo,
@@ -204,6 +232,43 @@ func (s *Store) ClearSettleOrigin(ctx context.Context, targetKey string) error {
 		return nil
 	}
 	delete(origins, targetKey)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return writeSettleOriginsFile(path, origins)
+}
+
+// PruneSettleOrigins removes sidecar entries for targets that are no longer in
+// activeTargets, keeping the bounded sidecar aligned with current configuration.
+func (s *Store) PruneSettleOrigins(ctx context.Context, activeTargets []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, err := s.settleOriginsPath()
+	if err != nil {
+		return err
+	}
+	origins, err := readSettleOriginsFile(path)
+	if err != nil {
+		return err
+	}
+	keep := make(map[string]struct{}, len(activeTargets))
+	for _, target := range activeTargets {
+		if err := requireNonEmptyTrimmed("target_key", target); err != nil {
+			return err
+		}
+		keep[target] = struct{}{}
+	}
+	changed := false
+	for target := range origins {
+		if _, ok := keep[target]; !ok {
+			delete(origins, target)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
