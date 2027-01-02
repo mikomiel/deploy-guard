@@ -369,8 +369,15 @@ func (r Response) ValidateFor(req Request) error {
 func (r Response) validateForVerb() error {
 	switch r.Verb {
 	case VerbPlan:
-		if r.Outcome == contract.OutcomeOK && r.State != "" {
-			return contra("plan state %q", r.State)
+		if r.Outcome == contract.OutcomeOK {
+			if r.State != "" {
+				return contra("plan state %q", r.State)
+			}
+			// Explicit stages: [] means no work; absent or null stages is invalid
+			// so a buggy driver cannot silently skip deployments forever (WHY-021).
+			if r.Stages == nil {
+				return wrapf(ErrInvalidResponse, "plan ok requires explicit stages array")
+			}
 		}
 		if len(r.Stages) > 0 {
 			ordered, err := OrderStages(r.Stages)
