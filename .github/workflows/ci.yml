@@ -25,7 +25,15 @@ jobs:
       - id: engine
         name: Read the ExactMerge release that merges here
         run: |
-          echo "sha=$(sed -nE 's/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p' .github/workflows/exactmerge.yml | head -n 1)" >> "$GITHUB_OUTPUT"
+          wf=.github/workflows/exactmerge.yml
+          [ -f "$wf" ] || wf=.github/workflows/exactmerge-review.yml
+          [ -f "$wf" ] || { echo "Missing ExactMerge workflow file" >&2; exit 1; }
+          sha=$(sed -nE '/uses: mikomiel\/exactmerge@[0-9a-f]{40}/{s/.*uses: mikomiel\/exactmerge@([0-9a-f]{40}).*/\1/p;q;}' "$wf")
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not read a 40-hex ExactMerge commit from $wf" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: mikomiel/exactmerge
