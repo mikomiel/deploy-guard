@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
@@ -277,7 +276,7 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, i
 		Resources: req.Resources,
 		ScopeID:   req.ID,
 	}
-	if strings.HasPrefix(req.CallerID, "trigger:plan:") && req.DeployRef != "" {
+	if isPlannedTriggerCaller(req.CallerID) && req.DeployRef != "" {
 		var (
 			plan  store.SavedPlan
 			found bool
@@ -381,7 +380,7 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, i
 		return req, nil, nil
 	}
 
-	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
+	if isPlannedTriggerCaller(req.CallerID) {
 		verifyState := eff
 		if reportedEff == contract.StateSucceeded {
 			verifyState = contract.StateSucceeded

@@ -319,6 +319,23 @@ branch = "main"
 			want: "trigger.forge must be omitted",
 		},
 		{
+			name: "invalid target mode",
+			raw: fmt.Sprintf(`
+version = 1
+state_dir = %s
+wal_path = %s
+[store]
+driver = "sqlite"
+sqlite_path = %s
+[[targets]]
+name = "svc-a"
+mode = "dry_run"
+driver_command = %s
+resources = ["host:a.example.test"]
+`, stateDir, walPath, sqlitePath, drvA),
+			want: `targets[0].mode must be "shadow" or "execute"`,
+		},
+		{
 			name: "unknown nested key",
 			raw: fmt.Sprintf(`
 version = 1
@@ -361,5 +378,37 @@ func TestLoadRejectsDirectoryAndOversizedFile(t *testing.T) {
 	}
 	if _, err := config.Load(big); err == nil {
 		t.Fatal("expected error for oversized file")
+	}
+}
+
+func TestTargetModeDefaultsToShadowAndAcceptsExecute(t *testing.T) {
+	dir := t.TempDir()
+	base := fmt.Sprintf(`
+version = 1
+state_dir = %q
+wal_path = %q
+[store]
+driver = "sqlite"
+sqlite_path = %q
+[[targets]]
+name = "svc-default"
+driver_command = %q
+resources = ["host:a.example.test"]
+[[targets]]
+name = "svc-exec"
+mode = "execute"
+driver_command = %q
+resources = ["host:b.example.test"]
+`, filepath.Join(dir, "state"), filepath.Join(dir, "wal.jsonl"), filepath.Join(dir, "state.db"),
+		filepath.Join(dir, "drv-a"), filepath.Join(dir, "drv-b"))
+	cfg, err := config.Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Targets[0].Mode != config.TargetModeShadow || cfg.Targets[0].EffectiveMode() != config.TargetModeShadow {
+		t.Fatalf("default mode = %q, want shadow", cfg.Targets[0].Mode)
+	}
+	if cfg.Targets[1].Mode != config.TargetModeExecute {
+		t.Fatalf("explicit execute mode = %q, want execute", cfg.Targets[1].Mode)
 	}
 }

@@ -51,16 +51,27 @@ const (
 	TriggerKindPeriodicPlan = "periodic_plan"
 	ForgeProviderGitHub     = "github"
 	ForgeProviderForgejo    = "forgejo"
+	TargetModeShadow        = "shadow"
+	TargetModeExecute       = "execute"
 )
 
 // TargetConfig configures one managed deployment target.
 type TargetConfig struct {
 	Name          string         `toml:"name"`
+	Mode          string         `toml:"mode"`
 	DriverCommand string         `toml:"driver_command"`
 	DriverArgs    []string       `toml:"driver_args"`
 	AllowedEnv    []string       `toml:"allowed_env"`
 	Resources     []string       `toml:"resources"`
 	Trigger       *TriggerConfig `toml:"trigger"`
+}
+
+// EffectiveMode returns the target's execution mode, defaulting to shadow.
+func (t TargetConfig) EffectiveMode() string {
+	if t.Mode == "" {
+		return TargetModeShadow
+	}
+	return t.Mode
 }
 
 // TriggerConfig configures automatic admission polling for one target.
@@ -197,6 +208,13 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate target name %q", t.Name)
 		}
 		seen[t.Name] = true
+		switch t.Mode {
+		case "":
+			t.Mode = TargetModeShadow
+		case TargetModeShadow, TargetModeExecute:
+		default:
+			return fmt.Errorf("config: targets[%d].mode must be %q or %q, got %q", i, TargetModeShadow, TargetModeExecute, t.Mode)
+		}
 		if err := requireAbsPath(fmt.Sprintf("targets[%d].driver_command", i), t.DriverCommand); err != nil {
 			return err
 		}

@@ -8,6 +8,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -41,6 +42,9 @@ type EnqueueInput struct {
 	NeedsApproval  bool
 	NotBefore      time.Time
 	Now            time.Time
+	// Decision, when non-nil, is inserted atomically with the new request row
+	// (only when neither replayed nor joined) so enqueue audit cannot be lost.
+	Decision *DecisionRecord
 }
 
 // Request represents a persisted deploy-queue entry.
@@ -100,6 +104,11 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 	}
 	if err := validateOptionalText("caller_id", in.CallerID); err != nil {
 		return EnqueueResult{}, err
+	}
+	if in.Decision != nil {
+		if err := validateDecisionRecord(*in.Decision); err != nil {
+			return EnqueueResult{}, err
+		}
 	}
 	if err := requireNonEmptyTrimmed("idempotency_key", in.IdempotencyKey); err != nil {
 		return EnqueueResult{}, err
@@ -288,8 +297,22 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 		if in.NeedsApproval {
 			state = contract.StateWaitingApproval
 		}
+		var enqWALSeq int64
 		if s.wal != nil {
-			if _, err := s.wal.Append(ctx, wal.Event{
+			var walDec *wal.DecisionPayload
+			if in.Decision != nil {
+				drec := *in.Decision
+				if drec.Reason == "" {
+					drec.Reason = "enqueued request " + id
+				}
+				walDec = &wal.DecisionPayload{
+					Mode:     drec.Mode,
+					Pins:     maps.Clone(drec.Pins),
+					Decision: drec.Decision,
+					Reason:   drec.Reason,
+				}
+			}
+			enqEv, err := s.wal.Append(ctx, wal.Event{
 				Time:      now,
 				Kind:      wal.EventEnqueue,
 				RequestID: id,
@@ -304,10 +327,13 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 					JoinKey:         in.JoinKey,
 					CallerDeployRef: in.DeployRef,
 					NotBefore:       notBefore,
+					Decision:        walDec,
 				},
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
+			enqWALSeq = int64(enqEv.Seq)
 		}
 		_, err = tx.ExecContext(
 			ctx,
@@ -324,6 +350,18 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (EnqueueResult, er
 		}
 		if err := s.insertCallerTx(ctx, tx, id, in.CallerID, in.IdempotencyKey, nowStr); err != nil {
 			return err
+		}
+		if in.Decision != nil {
+			drec := *in.Decision
+			if drec.Time.IsZero() {
+				drec.Time = now
+			}
+			if drec.Reason == "" {
+				drec.Reason = "enqueued request " + id
+			}
+			if err := s.insertDecisionWithSeqTx(ctx, tx, enqWALSeq, drec); err != nil {
+				return err
+			}
 		}
 		result = EnqueueResult{
 			Request: Request{

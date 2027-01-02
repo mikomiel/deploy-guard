@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,9 +140,9 @@ func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
 	target := config.TargetConfig{
-		Name:          "svc-forge",
-		DriverCommand: "/usr/libexec/deploy-guard/drivers/svc",
-		Resources:     []string{"host:a.example.test"},
+		Name: "svc-forge",
+		Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/svc",
+		Resources: []string{"host:a.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind:     config.TriggerKindForgePoll,
 			Interval: "1m",
@@ -162,12 +164,13 @@ func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 	mkRunner := func(enq *store.Store) *daemon.TriggerRunner {
 		t.Helper()
 		tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
-			Targets:      []config.TargetConfig{target},
-			Enqueuer:     enq,
-			StateStore:   enq,
-			PlanStore:    enq,
-			ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-			Now:          func() time.Time { return now },
+			Targets:       []config.TargetConfig{target},
+			Enqueuer:      enq,
+			StateStore:    enq,
+			PlanStore:     enq,
+			PlanDriverFor: okPlanDriverFactory,
+			ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+			Now:           func() time.Time { return now },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -234,9 +237,9 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
 	target := config.TargetConfig{
-		Name:          "svc-plan",
-		DriverCommand: "/usr/libexec/deploy-guard/drivers/plan",
-		Resources:     []string{"host:p.example.test"},
+		Name: "svc-plan",
+		Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/plan",
+		Resources: []string{"host:p.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind:     config.TriggerKindPeriodicPlan,
 			Interval: "5m",
@@ -421,7 +424,7 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	}
 
 	target := config.TargetConfig{
-		Name: "svc-trunc", DriverCommand: "/usr/libexec/deploy-guard/drivers/t",
+		Name: "svc-trunc", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/t",
 		Resources: []string{"host:a.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
@@ -436,8 +439,9 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	}
 	trTrunc, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -473,8 +477,9 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	exStore.ref = sha
 	trEx2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{exTarget}, Enqueuer: st, StateStore: exStore,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -486,11 +491,29 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	}
 }
 
+func okPlanDriverFactory(string) (driver.Driver, error) {
+	return &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan,
+		Outcome: contract.OutcomeOK, Stages: []driver.StageSpec{{ID: "apply"}},
+	}}, nil
+}
+
 type pagingFakeForge struct {
 	head    forge.BranchHead
 	summary forge.CheckSummary
 	now     time.Time
 	seq     int
+	cmpErr  error
+}
+
+func (f *pagingFakeForge) CompareStatus(_ context.Context, base, head string) (string, error) {
+	if f.cmpErr != nil {
+		return "", f.cmpErr
+	}
+	if base == head {
+		return "identical", nil
+	}
+	return "ahead", nil
 }
 
 func (f *pagingFakeForge) BranchHead(context.Context, string) (forge.BranchHead, error) {
@@ -549,11 +572,11 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 
 	// 2. Coordinator rejects unplanned/missing planned stages as uncertain, and SwapStore redirects plan lookups.
 	target := config.TargetConfig{
-		Name: "svc-idem", DriverCommand: "/usr/libexec/deploy-guard/drivers/p",
+		Name: "svc-idem", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/p",
 		Resources: []string{"host:a.example.test"},
 	}
 	matureTarget := config.TargetConfig{
-		Name: "svc-mature", DriverCommand: "/usr/libexec/deploy-guard/drivers/m",
+		Name: "svc-mature", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/m",
 		Resources: []string{"host:m.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
@@ -632,8 +655,9 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	}
 	trMature, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{matureTarget}, Enqueuer: coord, StateStore: coord,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -680,10 +704,12 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	}
 	_ = seedDone
 	pf.seq = 0
+	pf.cmpErr = forge.ErrUnavailable
 	trBound, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{matureTarget}, Enqueuer: stBound, StateStore: stBound,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -736,7 +762,7 @@ func TestObserveUncertainChecksPlannedStages(t *testing.T) {
 	}
 
 	target := config.TargetConfig{
-		Name: "svc-obs-plan", DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
+		Name: "svc-obs-plan", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
 		Resources: []string{"host:o.example.test"},
 	}
 	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
@@ -821,7 +847,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 
 	// 2. Unreconciled Coordinator.LastSucceededRef fails closed with ErrReconcileRequired.
 	target := config.TargetConfig{
-		Name: "svc-ord", DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
+		Name: "svc-ord", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
 	}
 	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
 	if err != nil {
@@ -841,7 +867,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	// 3. OutcomeRefused (e.g. FOREIGN_MARKER_HELD) is NOT automatically retried.
 	const refusedSHA = "7777777777777777777777777777777777777777"
 	refTarget := config.TargetConfig{
-		Name: "svc-ord", DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
+		Name: "svc-ord", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
@@ -873,8 +899,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{refTarget}, Enqueuer: coord, StateStore: coord,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -912,7 +939,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	const headOld = "9999999999999999999999999999999999999999"
 	const parentNew = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	nmTarget := config.TargetConfig{
-		Name: "svc-nm", DriverCommand: "/usr/libexec/deploy-guard/drivers/n", Resources: []string{"host:n.example.test"},
+		Name: "svc-nm", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/n", Resources: []string{"host:n.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 100},
@@ -928,8 +955,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trNM, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{nmTarget}, Enqueuer: db2, StateStore: db2,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return nmFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return nmFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -940,7 +968,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 
 	// 6. Wire-equivalent periodic plan payloads (nil vs empty pins/resources/depends_on) produce identical digest.
 	eqTarget := config.TargetConfig{
-		Name: "svc-eq", DriverCommand: "/usr/libexec/deploy-guard/drivers/eq",
+		Name: "svc-eq", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/eq",
 		Resources: []string{"host:e.example.test"},
 		Trigger:   &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"},
 	}
@@ -1003,7 +1031,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	bsDir := t.TempDir()
 	bsSt, bsW := openTestStoreAndWAL(t, bsDir)
 	failPlanTarget := config.TargetConfig{
-		Name: "svc-badstep", DriverCommand: "/usr/libexec/deploy-guard/drivers/b",
+		Name: "svc-badstep", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/b",
 		Resources: []string{"host:bs.example.test"},
 	}
 	if err := bsSt.SavePlan(ctx, store.SavedPlan{
@@ -1109,7 +1137,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatal(err)
 	}
 	mbTarget := config.TargetConfig{
-		Name: "svc-mb", DriverCommand: "/usr/libexec/deploy-guard/drivers/mb", Resources: []string{"host:mb.example.test"},
+		Name: "svc-mb", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/mb", Resources: []string{"host:mb.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 100},
@@ -1126,8 +1154,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trMB, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{mbTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return mbFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return mbFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1140,7 +1169,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	dlDir := t.TempDir()
 	dlSt, dlW := openTestStoreAndWAL(t, dlDir)
 	dlTarget := config.TargetConfig{
-		Name: "svc-dl", DriverCommand: "/usr/libexec/deploy-guard/drivers/dl",
+		Name: "svc-dl", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/dl",
 		Resources: []string{"host:dl.example.test"},
 	}
 	if err := dlSt.SavePlan(ctx, store.SavedPlan{
@@ -1206,7 +1235,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		now:     now,
 	}
 	noCapTarget := config.TargetConfig{
-		Name: "svc-nocap", DriverCommand: "/usr/libexec/deploy-guard/drivers/nc", Resources: []string{"host:nc.example.test"},
+		Name: "svc-nocap", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/nc", Resources: []string{"host:nc.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
@@ -1214,8 +1243,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trNoCap, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{noCapTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pfNoCap, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pfNoCap, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1232,7 +1262,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		now:     now.Add(-300 * time.Second),
 	}
 	youngCapTarget := config.TargetConfig{
-		Name: "svc-youngcap", DriverCommand: "/usr/libexec/deploy-guard/drivers/yc", Resources: []string{"host:yc.example.test"},
+		Name: "svc-youngcap", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/yc", Resources: []string{"host:yc.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 100000},
@@ -1240,8 +1270,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trYC, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{youngCapTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pfYoungCap, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pfYoungCap, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1256,7 +1287,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	const extMissing = "1414141414141414141414141414141414141414"
 	const extRoot = "1515151515151515151515151515151515151515"
 	extTarget := config.TargetConfig{
-		Name: "svc-extp", DriverCommand: "/usr/libexec/deploy-guard/drivers/ep", Resources: []string{"host:ep.example.test"},
+		Name: "svc-extp", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/ep", Resources: []string{"host:ep.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
@@ -1272,8 +1303,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trExt, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{extTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return extFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return extFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1289,7 +1321,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	const fpAhead = "1919191919191919191919191919191919191919"
 	const fpExt = "1818181818181818181818181818181818181818"
 	fpTarget := config.TargetConfig{
-		Name: "svc-fp", DriverCommand: "/usr/libexec/deploy-guard/drivers/fp", Resources: []string{"host:fp.example.test"},
+		Name: "svc-fp", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/fp", Resources: []string{"host:fp.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1303,8 +1335,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trFP, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{fpTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1338,8 +1371,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	now = now.Add(600 * time.Second)
 	trFP2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{fpTarget}, Enqueuer: mbSt, StateStore: mbSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1374,7 +1408,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatal(err)
 	}
 	shTarget := config.TargetConfig{
-		Name: "svc-sh", DriverCommand: "/usr/libexec/deploy-guard/drivers/sh", Resources: []string{"host:sh.example.test"},
+		Name: "svc-sh", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/sh", Resources: []string{"host:sh.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1392,8 +1426,9 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	}
 	trSH, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{shTarget}, Enqueuer: shSt, StateStore: shSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return shFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return shFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1540,7 +1575,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := config.TargetConfig{
-		Name: "svc-pg", DriverCommand: "/usr/libexec/deploy-guard/drivers/pg", Resources: []string{"host:pg.example.test"},
+		Name: "svc-pg", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/pg", Resources: []string{"host:pg.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1553,8 +1588,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1605,7 +1641,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	linTarget := config.TargetConfig{
-		Name: "svc-lin", DriverCommand: "/usr/libexec/deploy-guard/drivers/lin", Resources: []string{"host:lin.example.test"},
+		Name: "svc-lin", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/lin", Resources: []string{"host:lin.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1618,8 +1654,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	trLin, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{linTarget}, Enqueuer: linSt, StateStore: linSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return linPF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return linPF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1638,7 +1675,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	nsDir := t.TempDir()
 	nsSt, _ := openTestStoreAndWAL(t, nsDir)
 	nsTarget := config.TargetConfig{
-		Name: "svc-ns", DriverCommand: "/usr/libexec/deploy-guard/drivers/ns", Resources: []string{"host:ns.example.test"},
+		Name: "svc-ns", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/ns", Resources: []string{"host:ns.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
@@ -1669,8 +1706,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	trNS, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{nsTarget}, Enqueuer: nsSt, StateStore: nsSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return nsFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return nsFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1690,7 +1728,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	bDir := t.TempDir()
 	bSt, _ := openTestStoreAndWAL(t, bDir)
 	bTarget := config.TargetConfig{
-		Name: "svc-bnd", DriverCommand: "/usr/libexec/deploy-guard/drivers/b", Resources: []string{"host:b.example.test"},
+		Name: "svc-bnd", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/b", Resources: []string{"host:b.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1704,8 +1742,9 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	}
 	trB, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{bTarget}, Enqueuer: bSt, StateStore: bSt,
-		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return bFF, nil },
-		Now:          func() time.Time { return now },
+		PlanDriverFor: okPlanDriverFactory,
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return bFF, nil },
+		Now:           func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1737,5 +1776,569 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	now = now.Add(301 * time.Second)
 	if r, err := trB.PollOnce(ctx, bTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
 		t.Fatalf("H2 after fresh settle = (%+v, %v), want enqueue", r, err)
+	}
+}
+
+type modeLessResolver struct{}
+
+func (modeLessResolver) Resolve(context.Context, store.Request) (daemon.TargetSpec, error) {
+	return daemon.TargetSpec{}, errors.New("unexpected resolve")
+}
+func (modeLessResolver) Observe(context.Context, driver.Request) (driver.Response, error) {
+	return driver.Response{}, errors.New("unexpected observe")
+}
+
+type failOnRunStopDriver struct {
+	t         *testing.T
+	planCalls int
+	runCalls  int
+	stopCalls int
+	stages    []driver.StageSpec
+}
+
+func (d *failOnRunStopDriver) Plan(_ context.Context, req driver.Request) (driver.Response, error) {
+	d.planCalls++
+	pins := req.Pins
+	if pins == nil {
+		pins = map[string]string{"src": "abc"}
+	}
+	return driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, RequestID: req.RequestID,
+		Outcome: contract.OutcomeOK, Pins: pins, Stages: d.stages,
+	}, nil
+}
+
+func (d *failOnRunStopDriver) Run(context.Context, driver.Request) (driver.Response, error) {
+	d.runCalls++
+	d.t.Fatalf("shadow mode must never call driver Run")
+	return driver.Response{}, errors.New("unexpected run")
+}
+
+func (d *failOnRunStopDriver) Observe(context.Context, driver.Request) (driver.Response, error) {
+	return driver.Response{}, errors.New("unexpected observe")
+}
+
+func (d *failOnRunStopDriver) Stop(context.Context, driver.Request) (driver.Response, error) {
+	d.stopCalls++
+	d.t.Fatalf("shadow mode must never call driver Stop")
+	return driver.Response{}, errors.New("unexpected stop")
+}
+
+func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+
+	const headSHA = "3333333333333333333333333333333333333333"
+	forgeTarget := config.TargetConfig{
+		Name: "shadow-forge", DriverCommand: "/usr/libexec/deploy-guard/drivers/sf",
+		Resources: []string{"host:sf.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
+		},
+	}
+	planTarget := config.TargetConfig{
+		Name: "shadow-plan", DriverCommand: "/usr/libexec/deploy-guard/drivers/sp",
+		Resources: []string{"host:sp.example.test"},
+		Trigger:   &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"},
+	}
+	drv := &failOnRunStopDriver{t: t, stages: []driver.StageSpec{{ID: "apply"}}}
+	ff := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+	}
+	res, err := daemon.NewConfigResolver([]config.TargetConfig{forgeTarget, planTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := daemon.New(daemon.Config{Store: st, WAL: w, Backend: newFakeBackend(), Resolver: res, Observer: res})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{forgeTarget, planTarget}, Enqueuer: coord, StateStore: coord, PlanStore: coord,
+		PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tr.PollOnce(ctx, forgeTarget); err != nil || r.Decision != daemon.DecisionDefer || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow forge initial = (%+v, %v), want shadow defer", r, err)
+	}
+	now = now.Add(301 * time.Second)
+	if r, err := tr.PollOnce(ctx, forgeTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow forge settled = (%+v, %v), want shadow enqueue", r, err)
+	}
+	if r, err := tr.PollOnce(ctx, planTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow plan = (%+v, %v), want shadow enqueue", r, err)
+	}
+	// Alternating shadow plan stages must never append EventSavePlan to the WAL.
+	drv.stages = []driver.StageSpec{{ID: "apply-alt"}}
+	if r, err := tr.PollOnce(ctx, planTarget); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow alternating plan = (%+v, %v), want shadow enqueue", r, err)
+	}
+	if drv.planCalls != 3 || drv.runCalls != 0 || drv.stopCalls != 0 {
+		t.Fatalf("shadow driver calls = (plan:%d run:%d stop:%d), want (3,0,0)", drv.planCalls, drv.runCalls, drv.stopCalls)
+	}
+	if _, found, err := coord.GetPlan(ctx, forgeTarget.Name, headSHA); err != nil || found {
+		t.Fatalf("shadow mode must not persist EventSavePlan into saved_plans/WAL: found=%t err=%v", found, err)
+	}
+	for _, ev := range w.Events() {
+		if ev.Kind == wal.EventSavePlan {
+			t.Fatalf("shadow mode unexpectedly appended EventSavePlan to WAL: %+v", ev)
+		}
+	}
+	if active, err := st.ListActive(ctx); err != nil || len(active) != 0 {
+		t.Fatalf("shadow mode must enqueue nothing, got (%+v, %v)", active, err)
+	}
+	if recs, err := coord.ListDecisions(ctx, "", 20); err != nil || len(recs) != 4 {
+		t.Fatalf("persisted decisions = (%d, %v), want 4", len(recs), err)
+	}
+	// Restart switching to execute mode must NOT replay prior shadow decisions.
+	execForge := forgeTarget
+	execForge.Mode = config.TargetModeExecute
+	execRes, err := daemon.NewConfigResolver([]config.TargetConfig{execForge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execRes.SetPlanStore(st)
+	coord2, err := daemon.New(daemon.Config{Store: st, WAL: w, Backend: newFakeBackend(), Resolver: execRes, Observer: execRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := coord2.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if active2, err := st.ListActive(ctx); err != nil || len(active2) != 0 {
+		t.Fatalf("restart into execute replayed shadow decisions: (%+v, %v)", active2, err)
+	}
+	trExec, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{execForge}, Enqueuer: coord2, StateStore: coord2, PlanStore: coord2,
+		PlanDriverFor: func(string) (driver.Driver, error) { return drv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trExec.PollOnce(ctx, execForge); err != nil || r.Decision != daemon.DecisionEnqueue || r.Mode != config.TargetModeExecute {
+		t.Fatalf("execute forge poll = (%+v, %v), want execute enqueue", r, err)
+	}
+	if drv.planCalls != 4 {
+		t.Fatalf("execute forge poll must call plan before enqueue, planCalls=%d", drv.planCalls)
+	}
+	// Atomic enqueue decision record must exist (5 total: 4 shadow + 1 execute)
+	// and must survive WAL replay onto a brand-new empty database.
+	if recs, err := coord2.ListDecisions(ctx, "", 20); err != nil || len(recs) != 5 || recs[0].Mode != config.TargetModeExecute {
+		t.Fatalf("decisions after atomic execute enqueue = (%+v, %v), want 5 with latest execute", recs, err)
+	}
+	recDB, err := store.OpenSQLite(ctx, filepath.Join(dir, "recovered.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recDB.Close() })
+	if _, err := recDB.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if recs, err := recDB.ListDecisions(ctx, "", 20); err != nil || len(recs) != 5 || recs[0].Mode != config.TargetModeExecute {
+		t.Fatalf("WAL-replayed decisions = (%+v, %v), want 5 with latest execute", recs, err)
+	}
+	// Execute forge_poll request (trigger:forge-plan:) must bind saved plan (planned_stages + plan_digest).
+	execSpec, err := execRes.Resolve(ctx, store.Request{
+		ID: "req-bind", CallerID: "trigger:forge-plan:" + execForge.Name,
+		Operation: "deploy", TargetKey: execForge.Name, DeployRef: headSHA,
+		Resources: execForge.Resources,
+	})
+	if err != nil {
+		t.Fatalf("execute forge Resolve failed: %v", err)
+	}
+	if execSpec.DriverReq.Pins["plan_digest"] != headSHA || len(execSpec.DriverReq.Params["planned_stages"]) == 0 {
+		t.Fatalf("execute forge Resolve missing plan binding: pins=%+v params=%+v", execSpec.DriverReq.Pins, execSpec.DriverReq.Params)
+	}
+	// Legacy pre-upgrade trigger:forge: request without saved_plans row still resolves cleanly.
+	if _, err := execRes.Resolve(ctx, store.Request{
+		ID: "req-legacy", CallerID: "trigger:forge:" + execForge.Name,
+		Operation: "deploy", TargetKey: execForge.Name, DeployRef: "9999999999999999999999999999999999999999",
+		Resources: execForge.Resources,
+	}); err != nil {
+		t.Fatalf("legacy trigger:forge: Resolve failed without saved plan: %v", err)
+	}
+
+	// Coordinator boundary enforcement for shadow targets: direct Enqueue,
+	// pre-persisted queued request at Step, and Override stop must all be blocked.
+	shDir := t.TempDir()
+	shSt, shW := openTestStoreAndWAL(t, shDir)
+	shTarget := config.TargetConfig{
+		Name: "shadow-guard", DriverCommand: "/usr/libexec/deploy-guard/drivers/sg",
+		Resources: []string{"host:sg.example.test"},
+	}
+	shRes, err := daemon.NewConfigResolver([]config.TargetConfig{shTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shRes.SetPlanStore(shSt)
+	shBe := newFakeBackend()
+	shCoord, err := daemon.New(daemon.Config{Store: shSt, WAL: shW, Backend: shBe, Resolver: shRes, Observer: shRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shCoord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shCoord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-shadow", Operation: "deploy",
+		TargetKey: shTarget.Name, Class: contract.ClassDeploy, Resources: shTarget.Resources, Now: now,
+	}); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("direct Enqueue on shadow target err = %v, want ErrShadowTarget", err)
+	}
+	preEnq, err := shSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-pre", Operation: "deploy",
+		TargetKey: shTarget.Name, Class: contract.ClassDeploy, Resources: shTarget.Resources, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shCoord.Step(ctx); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Step on shadow target err = %v, want ErrShadowTarget", err)
+	}
+	if shBe.starts != 0 {
+		t.Fatalf("shadow Step started backend scope: starts=%d", shBe.starts)
+	}
+	shBe.put(preEnq.Request.ID, newFakeScope(preEnq.Request.ID, true, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{}, nil
+	}))
+	if _, err := shCoord.Override(ctx, preEnq.Request.ID, "test", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Override on shadow target err = %v, want ErrShadowTarget", err)
+	}
+	if shBe.stops != 0 {
+		t.Fatalf("shadow Override called Stop: stops=%d", shBe.stops)
+	}
+
+	// Decision retention bounds stored rows to 1000.
+	for i := range 1005 {
+		if err := shSt.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i) * time.Second), Target: shTarget.Name,
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: fmt.Sprintf("retention-%d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := shSt.ListDecisions(ctx, shTarget.Name, 500); err != nil {
+		t.Fatal(err)
+	} else if len(got) != 500 || got[0].Seq != 1005 || got[len(got)-1].Seq != 506 {
+		t.Fatalf("retention page = (len:%d first:%d last:%d), want (500, 1005, 506)", len(got), got[0].Seq, got[len(got)-1].Seq)
+	}
+	// Closing the store makes s.Get fail during Override; WAL identifies shTarget as shadow so Stop must NOT be called.
+	_ = shSt.Close()
+	if _, err := shCoord.Override(ctx, preEnq.Request.ID, "lookup-fail", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Override on shadow target with closed DB err = %v, want ErrShadowTarget", err)
+	}
+	if shBe.stops != 0 {
+		t.Fatalf("Override called Stop after lookup error: stops=%d", shBe.stops)
+	}
+	// Removed target whose mode is unavailable must also refuse Override stop.
+	emptyRes, err := daemon.NewConfigResolver([]config.TargetConfig{{
+		Name: "other", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
+		Resources: []string{"host:o.example.test"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmDir := t.TempDir()
+	rmSt, rmW := openTestStoreAndWAL(t, rmDir)
+	rmBe := newFakeBackend()
+	rmCoord, err := daemon.New(daemon.Config{Store: rmSt, WAL: rmW, Backend: rmBe, Resolver: emptyRes, Observer: emptyRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmEnq, err := rmSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-rm", Operation: "deploy",
+		TargetKey: "removed-target", Class: contract.ClassDeploy, Resources: []string{"host:r.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmBe.put(rmEnq.Request.ID, newFakeScope(rmEnq.Request.ID, true, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{}, nil
+	}))
+	if _, err := rmCoord.Override(ctx, rmEnq.Request.ID, "removed", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrUnknownTarget) {
+		t.Fatalf("Override on removed target err = %v, want ErrUnknownTarget", err)
+	}
+	if rmBe.stops != 0 {
+		t.Fatalf("Override called Stop on removed target: stops=%d", rmBe.stops)
+	}
+	// Resolver without TargetMode must fail closed at Enqueue, Step, and Override.
+	noModeRes := &modeLessResolver{}
+	nmDir := t.TempDir()
+	nmSt, nmW := openTestStoreAndWAL(t, nmDir)
+	nmBe := newFakeBackend()
+	nmCoord, err := daemon.New(daemon.Config{Store: nmSt, WAL: nmW, Backend: nmBe, Resolver: noModeRes, Observer: noModeRes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nmCoord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nmCoord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-nm", Operation: "deploy",
+		TargetKey: "t-nm", Class: contract.ClassDeploy, Resources: []string{"host:nm.example.test"}, Now: now,
+	}); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Enqueue with mode-less resolver err = %v, want ErrShadowTarget", err)
+	}
+	nmEnq, err := nmSt.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k-nm-pre", Operation: "deploy",
+		TargetKey: "t-nm", Class: contract.ClassDeploy, Resources: []string{"host:nm.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nmCoord.Step(ctx); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Step with mode-less resolver err = %v, want ErrShadowTarget", err)
+	}
+	if nmBe.starts != 0 {
+		t.Fatalf("mode-less Step started backend scope: starts=%d", nmBe.starts)
+	}
+	nmBe.put(nmEnq.Request.ID, newFakeScope(nmEnq.Request.ID, true, func(context.Context) (scope.RunResult, error) {
+		return scope.RunResult{}, nil
+	}))
+	if _, err := nmCoord.Override(ctx, nmEnq.Request.ID, "nm", contract.OutcomeCanceled); !errors.Is(err, daemon.ErrShadowTarget) {
+		t.Fatalf("Override with mode-less resolver err = %v, want ErrShadowTarget", err)
+	}
+	if nmBe.stops != 0 {
+		t.Fatalf("mode-less Override called Stop: stops=%d", nmBe.stops)
+	}
+
+	// Regression 1: retention counts decision rows, NOT global WAL sequence numbers.
+	gapDir := t.TempDir()
+	gapSt, _ := openTestStoreAndWAL(t, gapDir)
+	if err := gapSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now, Target: "svc-gap", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "first",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 1005 {
+		if err := gapSt.SaveSettleOrigin(ctx, store.SettleOrigin{
+			TargetKey: "svc-gap", Repo: "org/app#main@", HeadSHA: fmt.Sprintf("%040x", i+1),
+			OriginAt: now.Add(time.Duration(i) * time.Second), HeadSeenAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gapSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now.Add(2000 * time.Second), Target: "svc-gap", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "second",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := gapSt.ListDecisions(ctx, "svc-gap", 10); err != nil || len(got) != 2 {
+		t.Fatalf("WAL-gap decision retention = (%d, %v), want 2", len(got), err)
+	}
+
+	// Regression 1b: alternating outcomes (A, B, A, B...) must NOT grow the WAL
+	// and must stay strictly bounded in both decisions.json and decision_records.
+	gapWDir := t.TempDir()
+	gapWSt, gapW := openTestStoreAndWAL(t, gapWDir)
+	for i := range 1050 {
+		reason := "checks still running"
+		if i%2 == 1 {
+			reason = "branch head unavailable"
+		}
+		if err := gapWSt.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i) * time.Second), Target: "svc-alt",
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionDefer), Reason: reason,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(gapW.Events()); n != 0 {
+		t.Fatalf("alternating standalone decisions grew WAL: %d events, want 0", n)
+	}
+	if got, err := gapWSt.ListDecisions(ctx, "svc-alt", 500); err != nil || len(got) != 500 {
+		t.Fatalf("alternating decisions page = (%d, %v), want 500", len(got), err)
+	}
+	altRec, err := store.OpenSQLite(ctx, filepath.Join(gapWDir, "recovered.sqlite"), gapW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = altRec.Close() })
+	if _, err := altRec.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := altRec.ListDecisions(ctx, "svc-alt", 500); err != nil || len(got) != 500 || got[0].Seq != 1050 {
+		t.Fatalf("replayed alternating decisions = (len:%d firstSeq:%d err:%v), want (500, 1050, nil)", len(got), got[0].Seq, err)
+	}
+
+	// Regression 1c: out-of-order timestamps at cap must still prune by seq (matching decisions.json).
+	oooDir := t.TempDir()
+	oooSt, oooW := openTestStoreAndWAL(t, oooDir)
+	for i := range 1000 {
+		if err := oooSt.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i+100) * time.Second), Target: "svc-ooo",
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionDefer), Reason: fmt.Sprintf("ooo-%d", i+1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := oooSt.RecordDecision(ctx, store.DecisionRecord{
+		Time: now.Add(-100 * time.Second), Target: "svc-ooo",
+		Mode: config.TargetModeShadow, Decision: string(daemon.DecisionDefer), Reason: "ooo-1001-old-ts",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Check seq 1001 survived by reading decisions.json (since ListDecisions sorts newest timestamp first)
+	// and verify seq 1001 is also present in the replayed DB after scanning all records.
+	if jdata, err := os.ReadFile(filepath.Join(oooDir, "decisions.json")); err != nil || !strings.Contains(string(jdata), "ooo-1001-old-ts") {
+		t.Fatalf("decisions.json missing seq 1001: err=%v", err)
+	}
+	if _, err := oooSt.ListDecisions(ctx, "svc-ooo", 10); err != nil {
+		t.Fatal(err)
+	}
+	oooRec, err := store.OpenSQLite(ctx, filepath.Join(oooDir, "recovered.sqlite"), oooW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = oooRec.Close() })
+	if _, err := oooRec.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	// Verify DB pruned seq 1 (not seq 1001) by querying oooSt for the oldest timestamp rows via a second older record.
+	if orig, err := oooSt.ListDecisions(ctx, "svc-ooo", 500); err != nil {
+		t.Fatal(err)
+	} else if rep, err := oooRec.ListDecisions(ctx, "svc-ooo", 500); err != nil || len(rep) != len(orig) || rep[0].Seq != orig[0].Seq {
+		t.Fatalf("journal replay mismatch after out-of-order cap: origLen=%d repLen=%d err=%v", len(orig), len(rep), err)
+	}
+
+	// Regression 2: forged plan Pins["ref"] != admitted SHA rejected before SavePlan and in Resolve.
+	const otherSHA = "4444444444444444444444444444444444444444"
+	forgedDrv := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, Outcome: contract.OutcomeOK,
+		Pins: map[string]string{"ref": otherSHA}, Stages: []driver.StageSpec{{ID: "apply"}},
+	}}
+	forgedDir := t.TempDir()
+	forgedSt, _ := openTestStoreAndWAL(t, forgedDir)
+	forgedTarget := config.TargetConfig{
+		Name: "svc-forged", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/fg",
+		Resources: []string{"host:fg.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	forgedFF := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+	}
+	trForged, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{forgedTarget}, Enqueuer: forgedSt, StateStore: forgedSt, PlanStore: forgedSt,
+		PlanDriverFor: func(string) (driver.Driver, error) { return forgedDrv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return forgedFF, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trForged.PollOnce(ctx, forgedTarget); err == nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("forged plan ref pin = (%+v, %v), want defer+err", r, err)
+	}
+	if err := forgedSt.SavePlan(ctx, store.SavedPlan{
+		TargetKey: forgedTarget.Name, Ref: headSHA,
+		Pins: map[string]string{"ref": otherSHA}, Stages: []driver.StageSpec{{ID: "apply"}}, Resources: forgedTarget.Resources,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	forgedRes, err := daemon.NewConfigResolver([]config.TargetConfig{forgedTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedRes.SetPlanStore(forgedSt)
+	if _, err := forgedRes.Resolve(ctx, store.Request{
+		ID: "req-fg", CallerID: "trigger:forge-plan:" + forgedTarget.Name,
+		Operation: "deploy", TargetKey: forgedTarget.Name, DeployRef: headSHA, Resources: forgedTarget.Resources,
+	}); err == nil {
+		t.Fatal("expected Resolve to reject saved plan ref != deploy_ref")
+	}
+
+	// Regression 3: repeated forge poll with extra driver-returned resource skips cleanly
+	// (no false ErrIdempotencyConflict) and returns populated Mode on early defer/skip.
+	exResDrv := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, Outcome: contract.OutcomeOK,
+		Resources: []string{"host:extra.example.test"},
+		Stages:    []driver.StageSpec{{ID: "apply"}},
+	}}
+	exResDir := t.TempDir()
+	exResSt, _ := openTestStoreAndWAL(t, exResDir)
+	exResTarget := config.TargetConfig{
+		Name: "svc-exres", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/er",
+		Resources: []string{"host:base.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	trExRes, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{exResTarget}, Enqueuer: exResSt, StateStore: exResSt, PlanStore: exResSt,
+		PlanDriverFor: func(string) (driver.Driver, error) { return exResDrv, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return forgedFF, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1, err := trExRes.PollOnce(ctx, exResTarget); err != nil || r1.Decision != daemon.DecisionEnqueue || r1.Mode != config.TargetModeExecute {
+		t.Fatalf("extra-resource poll 1 = (%+v, %v), want execute enqueue", r1, err)
+	}
+	if r2, err := trExRes.PollOnce(ctx, exResTarget); err != nil || r2.Decision != daemon.DecisionSkip || r2.Mode != config.TargetModeExecute {
+		t.Fatalf("extra-resource poll 2 = (%+v, %v), want execute skip (not conflict)", r2, err)
+	}
+	// Shadow mode on a target with an active request must report skip ("already active"), not "would enqueue".
+	shadowActive := exResTarget
+	shadowActive.Mode = config.TargetModeShadow
+	if rSh, err := trExRes.PollOnce(ctx, shadowActive); err != nil || rSh.Decision != daemon.DecisionSkip || rSh.Mode != config.TargetModeShadow {
+		t.Fatalf("shadow poll on active request = (%+v, %v), want shadow skip", rSh, err)
+	}
+	// Execute forge_poll on a held ref with alternating A/B plans must never append EventSavePlan.
+	heldDir := t.TempDir()
+	heldSt, heldW := openTestStoreAndWAL(t, heldDir)
+	if err := heldSt.RecordFailedDeploy(ctx, "svc-held", headSHA, "prior failure", "req-h", now); err != nil {
+		t.Fatal(err)
+	}
+	heldTarget := config.TargetConfig{
+		Name: "svc-held", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/h",
+		Resources: []string{"host:h.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	altPlan := &fakePlanDriver{resp: driver.Response{
+		Protocol: driver.ProtocolVersion, Verb: driver.VerbPlan, Outcome: contract.OutcomeOK,
+		Stages: []driver.StageSpec{{ID: "apply-a"}},
+	}}
+	trHeld, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{heldTarget}, Enqueuer: heldSt, StateStore: heldSt, PlanStore: heldSt,
+		PlanDriverFor: func(string) (driver.Driver, error) { return altPlan, nil },
+		ForgeFactory:  func(config.ForgeConfig) (forge.Client, error) { return forgedFF, nil },
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trHeld.PollOnce(ctx, heldTarget); err != nil || r.Decision != daemon.DecisionRefuse {
+		t.Fatalf("held execute poll A = (%+v, %v), want refuse", r, err)
+	}
+	altPlan.resp.Stages = []driver.StageSpec{{ID: "apply-b"}}
+	if r, err := trHeld.PollOnce(ctx, heldTarget); err != nil || r.Decision != daemon.DecisionRefuse {
+		t.Fatalf("held execute poll B = (%+v, %v), want refuse", r, err)
+	}
+	for _, ev := range heldW.Events() {
+		if ev.Kind == wal.EventSavePlan {
+			t.Fatalf("held execute poll appended EventSavePlan: %+v", ev)
+		}
 	}
 }

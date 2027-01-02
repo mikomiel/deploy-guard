@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -94,6 +95,15 @@ type CallerRecord struct {
 	Canceled       bool   `json:"canceled,omitzero"`
 }
 
+// DecisionPayload embeds a trigger enqueue decision inside EventEnqueue so
+// request creation and its enqueue audit record share a single atomic WAL event.
+type DecisionPayload struct {
+	Mode     string            `json:"mode"`
+	Pins     map[string]string `json:"pins,omitzero"`
+	Decision string            `json:"decision"`
+	Reason   string            `json:"reason,omitzero"`
+}
+
 // RequestMetadata preserves full request and caller metadata on EventEnqueue
 // and EventClaim so failover synthesis onto an empty standby retains queue
 // ordering, idempotency, and routing data.
@@ -107,6 +117,7 @@ type RequestMetadata struct {
 	CallerDeployRef string                `json:"caller_deploy_ref,omitzero"`
 	NotBefore       time.Time             `json:"not_before,omitzero"`
 	Callers         []CallerRecord        `json:"callers,omitzero"`
+	Decision        *DecisionPayload      `json:"decision,omitzero"`
 }
 
 // Event is a single committed WAL entry.
@@ -135,6 +146,11 @@ func cloneRequestMeta(m *RequestMetadata) *RequestMetadata {
 	}
 	cp := *m
 	cp.Callers = slices.Clone(m.Callers)
+	if m.Decision != nil {
+		d := *m.Decision
+		d.Pins = maps.Clone(m.Decision.Pins)
+		cp.Decision = &d
+	}
 	return &cp
 }
 
@@ -490,11 +506,17 @@ func ParseRecord(line []byte) (Event, error) {
 // Log is a mutex-guarded, fsynced append-only WAL file.
 type Log struct {
 	mu      sync.Mutex
+	path    string
 	file    *os.File
 	events  []Event
 	lastSeq uint64
 	closed  bool
 	corrupt bool
+}
+
+// Path returns the filesystem path of the opened WAL file.
+func (l *Log) Path() string {
+	return l.path
 }
 
 // Open opens or creates the WAL at path with mode 0600 and replays all records,
@@ -539,6 +561,7 @@ func Open(path string) (*Log, error) {
 		return nil, errors.Join(err, f.Close())
 	}
 	return &Log{
+		path:    path,
 		file:    f,
 		events:  events,
 		lastSeq: expectedSeq - 1,

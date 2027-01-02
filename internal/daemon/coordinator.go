@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mikomiel/deploy-guard/internal/config"
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/driver"
 	"github.com/mikomiel/deploy-guard/internal/scope"
@@ -34,6 +35,13 @@ var ErrInvalidConfig = errors.New("invalid coordinator config")
 
 // ErrUnknownTarget reports an enqueue or resolve request for an unconfigured target.
 var ErrUnknownTarget = errors.New("unknown target")
+
+// ErrShadowTarget reports an attempted enqueue, launch, or stop on a shadow-mode target.
+var ErrShadowTarget = errors.New("target is in shadow mode")
+
+func isPlannedTriggerCaller(callerID string) bool {
+	return strings.HasPrefix(callerID, "trigger:plan:") || strings.HasPrefix(callerID, "trigger:forge-plan:")
+}
 
 var errReconcileStale = fmt.Errorf("%w: coordinator state changed during reconcile", store.ErrReconcileRequired)
 
@@ -511,6 +519,9 @@ func (c *Coordinator) Enqueue(ctx context.Context, in store.EnqueueInput) (store
 	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
 		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
 	}
+	if err := c.requireExecuteMode(in.TargetKey); err != nil {
+		return store.EnqueueResult{}, err
+	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
 	}
@@ -874,6 +885,11 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 
+	if err := c.requireExecuteMode(req.TargetKey); err != nil {
+		reason := fmt.Sprintf("launch blocked for %q: %s", req.TargetKey, err.Error())
+		_, compErr := c.completeOrWAL(ctx, req, contract.StateFailed, contract.OutcomeRefused, reason, nil, "", "", false, false)
+		return true, errors.Join(err, compErr)
+	}
 	spec, err := c.resolver.Resolve(ctx, req)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1145,6 +1161,44 @@ func (c *Coordinator) Override(ctx context.Context, id, reason string, out contr
 		needStop = h != nil || live
 	}
 	if needStop {
+		// Fail closed: never invoke backend.Stop when target ownership or mode
+		// cannot be established. On DB outage, fall back to the WAL's authoritative
+		// request record so execute targets keep WAL override recovery while shadow
+		// targets remain strictly un-stoppable.
+		var (
+			targetKey string
+			lookupErr error
+		)
+		c.withStore(func(s *store.Store) {
+			var r store.Request
+			r, lookupErr = s.Get(ctx, id)
+			if lookupErr == nil {
+				targetKey = r.TargetKey
+			}
+		})
+		if lookupErr != nil && c.wal != nil {
+			events := c.wal.Events()
+			for i := len(events) - 1; i >= 0; i-- {
+				ev := events[i]
+				if ev.RequestID != id {
+					continue
+				}
+				if ev.TargetKey != "" {
+					targetKey = ev.TargetKey
+					break
+				}
+				if ev.RequestMeta != nil && ev.RequestMeta.TargetKey != "" {
+					targetKey = ev.RequestMeta.TargetKey
+					break
+				}
+			}
+		}
+		if targetKey == "" {
+			return store.Request{}, fmt.Errorf("lookup target before override stop %s: %w", id, lookupErr)
+		}
+		if err := c.requireExecuteMode(targetKey); err != nil {
+			return store.Request{}, fmt.Errorf("override stop blocked: %w", err)
+		}
 		c.mu.Lock()
 		ov.guardRisk = true
 		c.mu.Unlock()
@@ -1469,6 +1523,30 @@ func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) e
 	})
 }
 
+// RecordDecision persists one trigger or shadow decision record through the
+// bounded decision journal and decision_records table, marking the coordinator
+// unhealthy on any non-stale error so a journal/DB divergence reconciles cleanly.
+func (c *Coordinator) RecordDecision(ctx context.Context, rec store.DecisionRecord) error {
+	err := c.withWALWrite(func(s *store.Store) error {
+		return s.RecordDecision(ctx, rec)
+	})
+	if err != nil && !errors.Is(err, errReconcileStale) {
+		c.markUnhealthy()
+	}
+	return err
+}
+
+// ListDecisions returns the most recent persisted decision records (newest first).
+func (c *Coordinator) ListDecisions(ctx context.Context, targetKey string, limit int) ([]store.DecisionRecord, error) {
+	var out []store.DecisionRecord
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		out, qErr = s.ListDecisions(ctx, targetKey, limit)
+		return qErr
+	})
+	return out, err
+}
+
 // GetByCallerKey reads a caller-keyed request from the active reconciled Store.
 func (c *Coordinator) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error) {
 	var (
@@ -1504,6 +1582,9 @@ var ErrBoundaryChanged = errors.New("settle boundary changed")
 func (c *Coordinator) EnqueueWithBoundary(ctx context.Context, in store.EnqueueInput, expectedBoundary string, expectedEpoch uint64) (store.EnqueueResult, error) {
 	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
 		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
+	}
+	if err := c.requireExecuteMode(in.TargetKey); err != nil {
+		return store.EnqueueResult{}, err
 	}
 	if in.Now.IsZero() {
 		in.Now = c.now()
@@ -1556,9 +1637,27 @@ func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (s
 	return ref, err
 }
 
+func (c *Coordinator) requireExecuteMode(targetKey string) error {
+	mc, ok := c.resolver.(interface{ TargetMode(string) (string, bool) })
+	if !ok {
+		return fmt.Errorf("%w: target %q mode unavailable (resolver lacks TargetMode)", ErrShadowTarget, targetKey)
+	}
+	mode, found := mc.TargetMode(targetKey)
+	if !found {
+		return fmt.Errorf("%w: %q mode unavailable", ErrUnknownTarget, targetKey)
+	}
+	if mode == config.TargetModeShadow {
+		return fmt.Errorf("%w: %q", ErrShadowTarget, targetKey)
+	}
+	if mode != config.TargetModeExecute {
+		return fmt.Errorf("%w: %q mode %q is not execute", ErrShadowTarget, targetKey, mode)
+	}
+	return nil
+}
+
 func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile, insideReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
-	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
+	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && isPlannedTriggerCaller(req.CallerID) {
 		verifyState := mapped.state
 		if res.Response != nil && res.Response.State == contract.StateSucceeded {
 			verifyState = contract.StateSucceeded

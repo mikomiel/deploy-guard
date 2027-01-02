@@ -102,6 +102,18 @@ var schemaStatements = []string{
 		origin_at TEXT NOT NULL,
 		head_seen_at TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS decision_records (
+		entry_id TEXT PRIMARY KEY,
+		seq BIGINT NOT NULL,
+		recorded_at TEXT NOT NULL,
+		target_key TEXT NOT NULL,
+		mode TEXT NOT NULL,
+		ref TEXT NOT NULL DEFAULT '',
+		pins_json TEXT NOT NULL DEFAULT '{}',
+		decision TEXT NOT NULL,
+		reason TEXT NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_decision_records_target_time ON decision_records(target_key, recorded_at DESC, entry_id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_state_prio ON requests(state, priority, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_join ON requests(join_key, state, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_reservations_request ON reservations(request_id)`,

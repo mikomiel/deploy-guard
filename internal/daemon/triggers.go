@@ -37,6 +37,7 @@ const (
 type DecisionRecord struct {
 	Time     time.Time         `json:"time"`
 	Target   string            `json:"target"`
+	Mode     string            `json:"mode,omitzero"`
 	Ref      string            `json:"ref,omitzero"`
 	Pins     map[string]string `json:"pins,omitzero"`
 	Decision DecisionKind      `json:"decision"`
@@ -62,12 +63,18 @@ type TriggerPlanStore interface {
 	SavePlan(ctx context.Context, p store.SavedPlan) error
 }
 
+// TriggerDecisionStore persists readable trigger and shadow decision records.
+type TriggerDecisionStore interface {
+	RecordDecision(ctx context.Context, rec store.DecisionRecord) error
+}
+
 // TriggerConfig configures TriggerRunner.
 type TriggerConfig struct {
 	Targets       []config.TargetConfig
 	Enqueuer      Enqueuer
 	StateStore    TriggerStateStore
 	PlanStore     TriggerPlanStore
+	DecisionStore TriggerDecisionStore
 	PlanDriverFor func(target string) (driver.Driver, error)
 	ForgeFactory  func(config.ForgeConfig) (forge.Client, error)
 	OnDecision    func(DecisionRecord)
@@ -88,17 +95,18 @@ type compareStatusReader interface {
 }
 
 type TriggerRunner struct {
-	targets      []config.TargetConfig
-	enqueuer     Enqueuer
-	stateStore   TriggerStateStore
-	planStore    TriggerPlanStore
-	planDriver   func(string) (driver.Driver, error)
-	forgeFactory func(config.ForgeConfig) (forge.Client, error)
-	onDecision   func(DecisionRecord)
-	logger       *slog.Logger
-	nowFn        func() time.Time
-	mu           sync.Mutex
-	forgeClients map[string]forge.Client
+	targets       []config.TargetConfig
+	enqueuer      Enqueuer
+	stateStore    TriggerStateStore
+	planStore     TriggerPlanStore
+	decisionStore TriggerDecisionStore
+	planDriver    func(string) (driver.Driver, error)
+	forgeFactory  func(config.ForgeConfig) (forge.Client, error)
+	onDecision    func(DecisionRecord)
+	logger        *slog.Logger
+	nowFn         func() time.Time
+	mu            sync.Mutex
+	forgeClients  map[string]forge.Client
 }
 
 // NewTriggerRunner constructs a TriggerRunner for targets declaring a trigger.
@@ -123,7 +131,7 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 		if t.Trigger == nil {
 			continue
 		}
-		if t.Trigger.Kind == config.TriggerKindPeriodicPlan && cfg.PlanDriverFor == nil {
+		if cfg.PlanDriverFor == nil {
 			return nil, fmt.Errorf("%w: plan driver factory required for %q", ErrInvalidConfig, t.Name)
 		}
 		cp := t
@@ -144,17 +152,26 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 			planStore = ps
 		}
 	}
+	decisionStore := cfg.DecisionStore
+	if decisionStore == nil {
+		if ds, ok := stateStore.(TriggerDecisionStore); ok {
+			decisionStore = ds
+		} else if ds, ok := cfg.Enqueuer.(TriggerDecisionStore); ok {
+			decisionStore = ds
+		}
+	}
 	return &TriggerRunner{
-		targets:      active,
-		enqueuer:     cfg.Enqueuer,
-		stateStore:   stateStore,
-		planStore:    planStore,
-		planDriver:   cfg.PlanDriverFor,
-		forgeFactory: ff,
-		onDecision:   cfg.OnDecision,
-		logger:       logger,
-		nowFn:        nowFn,
-		forgeClients: make(map[string]forge.Client),
+		targets:       active,
+		enqueuer:      cfg.Enqueuer,
+		stateStore:    stateStore,
+		planStore:     planStore,
+		decisionStore: decisionStore,
+		planDriver:    cfg.PlanDriverFor,
+		forgeFactory:  ff,
+		onDecision:    cfg.OnDecision,
+		logger:        logger,
+		nowFn:         nowFn,
+		forgeClients:  make(map[string]forge.Client),
 	}, nil
 }
 
@@ -177,14 +194,32 @@ func defaultForgeClient(fcfg config.ForgeConfig) (forge.Client, error) {
 	return forge.NewForgejoClient(cfg)
 }
 
-func (tr *TriggerRunner) record(rec DecisionRecord) {
+func (tr *TriggerRunner) record(rec DecisionRecord) error {
 	if rec.Time.IsZero() {
 		rec.Time = tr.nowFn().UTC()
 	}
 	rec.Pins = maps.Clone(rec.Pins)
+	var persistErr error
+	if tr.decisionStore != nil && rec.Mode != "" {
+		pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		persistErr = tr.decisionStore.RecordDecision(pctx, store.DecisionRecord{
+			Time:     rec.Time,
+			Target:   rec.Target,
+			Mode:     rec.Mode,
+			Ref:      rec.Ref,
+			Pins:     rec.Pins,
+			Decision: string(rec.Decision),
+			Reason:   rec.Reason,
+		})
+		cancel()
+		if persistErr != nil {
+			tr.logger.Error("decision_record_persist_failed", "target", rec.Target, "mode", rec.Mode, "error", persistErr.Error())
+		}
+	}
 	if tr.onDecision != nil {
 		tr.onDecision(rec)
 	}
+	return persistErr
 }
 
 func (tr *TriggerRunner) forgeFor(target config.TargetConfig) (forge.Client, error) {
@@ -253,6 +288,13 @@ func (tr *TriggerRunner) PollOnce(ctx context.Context, target config.TargetConfi
 	}
 }
 
+func (tr *TriggerRunner) recordFor(target config.TargetConfig, rec *DecisionRecord) error {
+	if rec.Mode == "" {
+		rec.Mode = target.EffectiveMode()
+	}
+	return tr.record(*rec)
+}
+
 func verifyRequiredChecks(required []string, summary forge.CheckSummary) (DecisionKind, string, bool) {
 	if len(required) == 0 {
 		return "", "", true
@@ -285,27 +327,31 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	fc, err := tr.forgeFor(target)
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Decision: DecisionDefer, Reason: "forge client init failed: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, errors.Join(err, rErr)
 	}
 	fcfg := *target.Trigger.Forge
 	head, err := fc.BranchHead(ctx, fcfg.Branch)
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Decision: DecisionDefer, Reason: "branch head unavailable: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, errors.Join(err, rErr)
 	}
 	pins := map[string]string{"branch": fcfg.Branch, "ref": head.SHA}
 	summary, err := fc.CheckVerdict(ctx, head.SHA)
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "check verdict unavailable: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, errors.Join(err, rErr)
 	}
 	if summary.Running {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "checks still running"}
-		tr.record(rec)
-		return rec, nil
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, rErr
 	}
 	if summary.Verdict != contract.VerdictPass {
 		kind := DecisionDefer
@@ -316,13 +362,15 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			Time: now, Target: target.Name, Ref: head.SHA, Pins: pins,
 			Decision: kind, Reason: fmt.Sprintf("check verdict is %s", summary.Verdict),
 		}
-		tr.record(rec)
-		return rec, nil
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, rErr
 	}
 	if kind, reason, ok := verifyRequiredChecks(head.RequiredChecks, summary); !ok {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: kind, Reason: reason}
-		tr.record(rec)
-		return rec, nil
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, rErr
 	}
 
 	var (
@@ -341,8 +389,9 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			rawLastDeployed, err = tr.stateStore.LastSucceededRef(ctx, target.Name)
 			if err != nil {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "last deployed ref unavailable: " + err.Error()}
-				tr.record(rec)
-				return rec, err
+				rErr := tr.recordFor(target, &rec)
+
+				return rec, errors.Join(err, rErr)
 			}
 			lastDeployed = rawLastDeployed
 		}
@@ -355,37 +404,43 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 		if lastDeployed == head.SHA {
 			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
-				tr.record(rec)
-				return rec, err
+				rErr := tr.recordFor(target, &rec)
+
+				return rec, errors.Join(err, rErr)
 			}
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "already deployed"}
-			tr.record(rec)
-			return rec, nil
+			rErr := tr.recordFor(target, &rec)
+
+			return rec, rErr
 		}
 		if lastDeployed != "" {
 			empty, err := checkUndeployedSpan(ctx, fc, lastDeployed, head.SHA)
 			if err != nil {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
-				tr.record(rec)
-				return rec, err
+				rErr := tr.recordFor(target, &rec)
+
+				return rec, errors.Join(err, rErr)
 			}
 			if empty {
 				if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
 					rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
-					tr.record(rec)
-					return rec, err
+					rErr := tr.recordFor(target, &rec)
+
+					return rec, errors.Join(err, rErr)
 				}
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "no undeployed commits"}
-				tr.record(rec)
-				return rec, nil
+				rErr := tr.recordFor(target, &rec)
+
+				return rec, rErr
 			}
 		}
 		originKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch + "@" + lastDeployed
 		oldest, newest, err := tr.resolveSettleOrigin(ctx, fc, target.Name, originKey, head.SHA, now)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
-			tr.record(rec)
-			return rec, err
+			rErr := tr.recordFor(target, &rec)
+
+			return rec, errors.Join(err, rErr)
 		}
 		repos = []policy.RepoChange{{
 			Name:            fcfg.Owner + "/" + fcfg.Repo,
@@ -409,31 +464,95 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	})
 	if err != nil {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionRefuse, Reason: "admission error: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, errors.Join(err, rErr)
 	}
 	if adm.Defer {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: adm.Reason}
-		tr.record(rec)
-		return rec, nil
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, rErr
 	}
 	if adm.Refuse || !adm.Admitted || adm.SelectedSHA == "" {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionRefuse, Reason: adm.Reason}
-		tr.record(rec)
-		return rec, nil
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, rErr
 	}
 
 	pins["ref"] = adm.SelectedSHA
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, target.Resources, pins, hasBoundary, rawLastDeployed, epochBefore)
+	mode := target.EffectiveMode()
+	forgeCallers := []string{"trigger:forge-plan:" + target.Name, "trigger:forge:" + target.Name}
+	baseKey := "forge:" + target.Name + ":" + adm.SelectedSHA
+	// Run read-only hold/dedup/retry eligibility checks before planning in BOTH
+	// shadow and execute modes so held/exhausted refs never persist EventSavePlan
+	// and shadow mode reports the exact same skip/refuse/defer decision as execute.
+	if _, blocked, eRec, eErr := tr.checkEnqueueEligibility(ctx, now, target, forgeCallers, baseKey, adm.SelectedSHA, target.Resources, pins, true); blocked {
+		return eRec, eErr
+	}
+	cp, skip, pRec, pErr := tr.runPlan(ctx, now, target, adm.SelectedSHA, pins)
+	if pErr != nil || skip {
+		return pRec, pErr
+	}
+	if _, blocked, eRec, eErr := tr.checkEnqueueEligibility(ctx, now, target, []string{"trigger:forge-plan:" + target.Name}, baseKey, adm.SelectedSHA, cp.Resources, cp.Pins, false); blocked {
+		return eRec, eErr
+	}
+	if mode == config.TargetModeShadow {
+		if hasBoundary {
+			if ep, ok := tr.enqueuer.(interface{ StoreEpoch() uint64 }); ok && ep.StoreEpoch() != epochBefore {
+				rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins, Decision: DecisionDefer, Reason: "store epoch changed during admission; retrying"}
+				rErr := tr.recordFor(target, &rec)
+				return rec, rErr
+			}
+			if tr.stateStore != nil {
+				curBoundary, bErr := tr.stateStore.LastSucceededRef(ctx, target.Name)
+				if bErr != nil {
+					rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins, Decision: DecisionDefer, Reason: "boundary recheck failed: " + bErr.Error()}
+					rErr := tr.recordFor(target, &rec)
+					return rec, errors.Join(bErr, rErr)
+				}
+				if curBoundary != rawLastDeployed {
+					rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins, Decision: DecisionDefer, Reason: "settle boundary changed during admission; retrying"}
+					rErr := tr.recordFor(target, &rec)
+					return rec, rErr
+				}
+			}
+		}
+		rec := DecisionRecord{
+			Time: now, Target: target.Name, Mode: mode, Ref: adm.SelectedSHA, Pins: cp.Pins,
+			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + adm.SelectedSHA,
+		}
+		rErr := tr.recordFor(target, &rec)
+		return rec, rErr
+	}
+	if sErr, sRec, failed := tr.savePlan(ctx, now, target, adm.SelectedSHA, cp); failed {
+		return sRec, sErr
+	}
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge-plan:"+target.Name, baseKey, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, cp.Resources, cp.Pins, hasBoundary, rawLastDeployed, epochBefore)
 }
 
-func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.TargetConfig) (DecisionRecord, error) {
-	now := tr.nowFn().UTC()
+func (tr *TriggerRunner) runPlan(
+	ctx context.Context,
+	now time.Time,
+	target config.TargetConfig,
+	planRef string,
+	reqPins map[string]string,
+) (store.CanonicalPlanData, bool, DecisionRecord, error) {
+	mode := target.EffectiveMode()
+	if tr.planDriver == nil {
+		err := fmt.Errorf("plan driver required for target %q", target.Name)
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: reqPins, Decision: DecisionDefer, Reason: err.Error()}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
+	}
 	d, err := tr.planDriver(target.Name)
 	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Decision: DecisionDefer, Reason: "plan driver init failed: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: reqPins, Decision: DecisionDefer, Reason: "plan driver init failed: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
 	}
 	resp, err := d.Plan(ctx, driver.Request{
 		Protocol:  driver.ProtocolVersion,
@@ -442,66 +561,219 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 		Operation: "deploy",
 		Target:    target.Name,
 		Resources: slices.Clone(target.Resources),
+		Pins:      maps.Clone(reqPins),
 	})
 	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Decision: DecisionDefer, Reason: "plan failed: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: reqPins, Decision: DecisionDefer, Reason: "plan failed: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
 	}
 	if resp.Outcome != contract.OutcomeOK || resp.Stages == nil {
 		reason := fmt.Sprintf("plan outcome %q without explicit stages", resp.Outcome)
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: reason}
-		tr.record(rec)
-		return rec, fmt.Errorf("%s", reason)
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionDefer, Reason: reason}
+		return store.CanonicalPlanData{}, false, rec, errors.Join(fmt.Errorf("%s", reason), tr.recordFor(target, &rec))
 	}
 	if len(resp.UnresolvedPlans) > 0 {
 		reason := fmt.Sprintf("plan reported unresolved entries (%d)", len(resp.UnresolvedPlans))
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: reason}
-		tr.record(rec)
-		return rec, fmt.Errorf("%s", reason)
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionDefer, Reason: reason}
+		return store.CanonicalPlanData{}, false, rec, errors.Join(fmt.Errorf("%s", reason), tr.recordFor(target, &rec))
 	}
 	// Only outcome: ok with explicit stages: [] means no work.
 	if len(resp.Stages) == 0 {
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionSkip, Reason: "plan returned empty stages"}
-		tr.record(rec)
-		return rec, nil
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionSkip, Reason: "plan returned empty stages"}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, true, rec, rErr
 	}
 
 	extraRes := append(slices.Clone(target.Resources), resp.Resources...)
 	planResources, err := driver.PlanResources(resp.Stages, extraRes...)
 	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan resources invalid: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan resources invalid: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
 	}
 	if _, reserved := resp.Pins["plan_digest"]; reserved {
 		err := fmt.Errorf("plan pin key %q is reserved", "plan_digest")
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: err.Error()}
-		tr.record(rec)
-		return rec, err
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionDefer, Reason: err.Error()}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
 	}
-	cp, err := store.CanonicalPlan(resp.Pins, resp.Stages, planResources)
+	mergedPins := maps.Clone(resp.Pins)
+	if planRef != "" {
+		if mergedPins == nil {
+			mergedPins = maps.Clone(reqPins)
+		} else {
+			for k, v := range reqPins {
+				if existing, exists := mergedPins[k]; exists && existing != v {
+					err := fmt.Errorf("plan pin %q=%q conflicts with admitted value %q", k, existing, v)
+					rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: resp.Pins, Decision: DecisionDefer, Reason: err.Error()}
+					rErr := tr.recordFor(target, &rec)
+
+					return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
+				}
+				mergedPins[k] = v
+			}
+		}
+	}
+	cp, err := store.CanonicalPlan(mergedPins, resp.Stages, planResources)
 	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Pins: resp.Pins, Decision: DecisionDefer, Reason: "plan canonicalization failed: " + err.Error()}
-		tr.record(rec)
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: planRef, Pins: mergedPins, Decision: DecisionDefer, Reason: "plan canonicalization failed: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+
+		return store.CanonicalPlanData{}, false, rec, errors.Join(err, rErr)
+	}
+	return cp, false, DecisionRecord{}, nil
+}
+
+func (tr *TriggerRunner) savePlan(ctx context.Context, now time.Time, target config.TargetConfig, saveRef string, cp store.CanonicalPlanData) (error, DecisionRecord, bool) {
+	if tr.planStore == nil {
+		return nil, DecisionRecord{}, false
+	}
+	if err := tr.planStore.SavePlan(ctx, store.SavedPlan{
+		TargetKey:  target.Name,
+		Ref:        saveRef,
+		Pins:       cp.Pins,
+		Stages:     cp.Stages,
+		Resources:  cp.Resources,
+		RecordedAt: now,
+	}); err != nil {
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: target.EffectiveMode(), Ref: saveRef, Pins: cp.Pins, Decision: DecisionDefer, Reason: "save plan failed: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+		return errors.Join(err, rErr), rec, true
+	}
+	return nil, DecisionRecord{}, false
+}
+
+func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.TargetConfig) (DecisionRecord, error) {
+	now := tr.nowFn().UTC()
+	cp, skip, rec, err := tr.runPlan(ctx, now, target, "", nil)
+	if err != nil || skip {
 		return rec, err
 	}
 	digest := cp.Digest
-	if tr.planStore != nil {
-		if err := tr.planStore.SavePlan(ctx, store.SavedPlan{
-			TargetKey:  target.Name,
-			Ref:        digest,
-			Pins:       cp.Pins,
-			Stages:     cp.Stages,
-			Resources:  cp.Resources,
-			RecordedAt: now,
-		}); err != nil {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: digest, Pins: cp.Pins, Decision: DecisionDefer, Reason: "save plan failed: " + err.Error()}
-			tr.record(rec)
-			return rec, err
+	callerID := "trigger:plan:" + target.Name
+	baseKey := "plan:" + target.Name + ":" + digest
+	if _, blocked, eRec, eErr := tr.checkEnqueueEligibility(ctx, now, target, []string{callerID}, baseKey, digest, cp.Resources, cp.Pins, false); blocked {
+		return eRec, eErr
+	}
+	mode := target.EffectiveMode()
+	if mode == config.TargetModeShadow {
+		sRec := DecisionRecord{
+			Time: now, Target: target.Name, Mode: mode, Ref: digest, Pins: cp.Pins,
+			Decision: DecisionEnqueue, Reason: "shadow: would enqueue " + digest,
+		}
+		rErr := tr.recordFor(target, &sRec)
+		return sRec, rErr
+	}
+	if sErr, sRec, failed := tr.savePlan(ctx, now, target, digest, cp); failed {
+		return sRec, sErr
+	}
+	return tr.enqueueWithRetryCheck(ctx, now, target, callerID, baseKey, baseKey, digest, cp.Resources, cp.Pins, false, "", 0)
+}
+
+func (tr *TriggerRunner) checkEnqueueEligibility(
+	ctx context.Context,
+	now time.Time,
+	target config.TargetConfig,
+	callerIDs []string,
+	baseKey, ref string,
+	resources []string,
+	pins map[string]string,
+	allowSuperset bool,
+) (string, bool, DecisionRecord, error) {
+	canonResources, err := contract.CanonicalResources(resources...)
+	if err != nil {
+		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "invalid resources: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+		return "", true, rec, errors.Join(err, rErr)
+	}
+	if tr.stateStore == nil {
+		return baseKey, false, DecisionRecord{}, nil
+	}
+	held, err := tr.stateStore.IsFailedDeployHeld(ctx, target.Name, ref)
+	if err != nil {
+		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "hold check failed: " + err.Error()}
+		rErr := tr.recordFor(target, &rec)
+		return "", true, rec, errors.Join(err, rErr)
+	}
+	if held {
+		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "deploy ref held"}
+		rErr := tr.recordFor(target, &rec)
+		return "", true, rec, rErr
+	}
+	primaryKey := baseKey
+	for _, callerID := range callerIDs {
+		idemKey := baseKey
+		exhausted := true
+		for range maxRetryAttempts {
+			existing, found, err := tr.stateStore.GetByCallerKey(ctx, callerID, idemKey)
+			if err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "dedup lookup failed: " + err.Error()}
+				rErr := tr.recordFor(target, &rec)
+				return "", true, rec, errors.Join(err, rErr)
+			}
+			if !found {
+				exhausted = false
+				break
+			}
+			mismatch := existing.TargetKey != target.Name || existing.DeployRef != ref
+			if !mismatch {
+				if allowSuperset {
+					for _, r := range canonResources {
+						if !slices.Contains(existing.Resources, r) {
+							mismatch = true
+							break
+						}
+					}
+				} else if !slices.Equal(existing.Resources, canonResources) {
+					mismatch = true
+				}
+			}
+			if mismatch {
+				err := fmt.Errorf("%w: trigger payload changed for %s (%s)", store.ErrIdempotencyConflict, target.Name, ref)
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+				rErr := tr.recordFor(target, &rec)
+				return "", true, rec, errors.Join(err, rErr)
+			}
+			switch existing.State {
+			case contract.StateWaitingApproval, contract.StateQueued, contract.StateRunning, contract.StateUncertain:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already active: " + existing.ID}
+				rErr := tr.recordFor(target, &rec)
+				return "", true, rec, rErr
+			case contract.StateSucceeded:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already succeeded: " + existing.ID}
+				rErr := tr.recordFor(target, &rec)
+				return "", true, rec, rErr
+			case contract.StateFailed:
+				if existing.Outcome == contract.OutcomeInvalidRequest || existing.Outcome == contract.OutcomeRefused {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "previous request refused/invalid: " + existing.ID}
+					rErr := tr.recordFor(target, &rec)
+					return "", true, rec, rErr
+				}
+				idemKey = baseKey + ":after:" + existing.ID
+			case contract.StatePartial, contract.StateCanceled:
+				idemKey = baseKey + ":after:" + existing.ID
+			default:
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "existing request state: " + string(existing.State)}
+				rErr := tr.recordFor(target, &rec)
+				return "", true, rec, rErr
+			}
+		}
+		if exhausted {
+			err := fmt.Errorf("retry limit exhausted after %d attempts for %s (%s)", maxRetryAttempts, target.Name, ref)
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: err.Error()}
+			rErr := tr.recordFor(target, &rec)
+			return "", true, rec, errors.Join(err, rErr)
+		}
+		if callerID == callerIDs[0] {
+			primaryKey = idemKey
 		}
 	}
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, cp.Resources, cp.Pins, false, "", 0)
+	return primaryKey, false, DecisionRecord{}, nil
 }
 
 func (tr *TriggerRunner) enqueueWithRetryCheck(
@@ -515,74 +787,16 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	expectedBoundary string,
 	expectedEpoch uint64,
 ) (DecisionRecord, error) {
-	idemKey := baseKey
-	canonResources, err := contract.CanonicalResources(resources...)
-	if err != nil {
-		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "invalid resources: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+	mode := target.EffectiveMode()
+	if mode != config.TargetModeExecute {
+		err := fmt.Errorf("refusing enqueue in target mode %q", mode)
+		rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: err.Error()}
+		rErr := tr.recordFor(target, &rec)
+		return rec, errors.Join(err, rErr)
 	}
-	if tr.stateStore != nil {
-		held, err := tr.stateStore.IsFailedDeployHeld(ctx, target.Name, ref)
-		if err != nil {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "hold check failed: " + err.Error()}
-			tr.record(rec)
-			return rec, err
-		}
-		if held {
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "deploy ref held"}
-			tr.record(rec)
-			return rec, nil
-		}
-
-		exhausted := true
-		for range maxRetryAttempts {
-			existing, found, err := tr.stateStore.GetByCallerKey(ctx, callerID, idemKey)
-			if err != nil {
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "dedup lookup failed: " + err.Error()}
-				tr.record(rec)
-				return rec, err
-			}
-			if !found {
-				exhausted = false
-				break
-			}
-			if existing.TargetKey != target.Name || existing.DeployRef != ref || !slices.Equal(existing.Resources, canonResources) {
-				err := fmt.Errorf("%w: trigger payload changed for %s (%s)", store.ErrIdempotencyConflict, target.Name, ref)
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
-				tr.record(rec)
-				return rec, err
-			}
-			switch existing.State {
-			case contract.StateWaitingApproval, contract.StateQueued, contract.StateRunning, contract.StateUncertain:
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already active: " + existing.ID}
-				tr.record(rec)
-				return rec, nil
-			case contract.StateSucceeded:
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already succeeded: " + existing.ID}
-				tr.record(rec)
-				return rec, nil
-			case contract.StateFailed:
-				if existing.Outcome == contract.OutcomeInvalidRequest || existing.Outcome == contract.OutcomeRefused {
-					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "previous request refused/invalid: " + existing.ID}
-					tr.record(rec)
-					return rec, nil
-				}
-				idemKey = baseKey + ":after:" + existing.ID
-			case contract.StatePartial, contract.StateCanceled:
-				idemKey = baseKey + ":after:" + existing.ID
-			default:
-				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "existing request state: " + string(existing.State)}
-				tr.record(rec)
-				return rec, nil
-			}
-		}
-		if exhausted {
-			err := fmt.Errorf("retry limit exhausted after %d attempts for %s (%s)", maxRetryAttempts, target.Name, ref)
-			rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: err.Error()}
-			tr.record(rec)
-			return rec, err
-		}
+	idemKey, blocked, eRec, eErr := tr.checkEnqueueEligibility(ctx, now, target, []string{callerID}, baseKey, ref, resources, pins, false)
+	if blocked {
+		return eRec, eErr
 	}
 
 	enqIn := store.EnqueueInput{
@@ -595,8 +809,21 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 		Class:          contract.ClassDeploy,
 		Resources:      slices.Clone(resources),
 		Now:            now,
+		// Committed atomically inside store.Enqueue so a crash cannot lose the
+		// enqueue audit record.
+		Decision: &store.DecisionRecord{
+			Time:     now,
+			Target:   target.Name,
+			Mode:     mode,
+			Ref:      ref,
+			Pins:     maps.Clone(pins),
+			Decision: string(DecisionEnqueue),
+		},
 	}
-	var res store.EnqueueResult
+	var (
+		res store.EnqueueResult
+		err error
+	)
 	if checkBoundary {
 		if atomicEnq, ok := tr.enqueuer.(interface {
 			EnqueueWithBoundary(context.Context, store.EnqueueInput, string, uint64) (store.EnqueueResult, error)
@@ -604,26 +831,30 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 			res, err = atomicEnq.EnqueueWithBoundary(ctx, enqIn, expectedBoundary, expectedEpoch)
 			if errors.Is(err, ErrBoundaryChanged) {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "settle boundary changed during admission; retrying"}
-				tr.record(rec)
-				return rec, nil
+				rErr := tr.recordFor(target, &rec)
+
+				return rec, rErr
 			}
 		} else {
 			if ep, ok := tr.enqueuer.(interface{ StoreEpoch() uint64 }); ok && ep.StoreEpoch() != expectedEpoch {
 				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "store epoch changed during admission; retrying"}
-				tr.record(rec)
-				return rec, nil
+				rErr := tr.recordFor(target, &rec)
+
+				return rec, rErr
 			}
 			if tr.stateStore != nil {
 				curBoundary, bErr := tr.stateStore.LastSucceededRef(ctx, target.Name)
 				if bErr != nil {
 					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "boundary recheck failed: " + bErr.Error()}
-					tr.record(rec)
-					return rec, bErr
+					rErr := tr.recordFor(target, &rec)
+
+					return rec, errors.Join(bErr, rErr)
 				}
 				if curBoundary != expectedBoundary {
 					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "settle boundary changed during admission; retrying"}
-					tr.record(rec)
-					return rec, nil
+					rErr := tr.recordFor(target, &rec)
+
+					return rec, rErr
 				}
 			}
 			res, err = tr.enqueuer.Enqueue(ctx, enqIn)
@@ -634,16 +865,20 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	if err != nil {
 		// Never swallow ErrIdempotencyConflict as a successful skip.
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "enqueue failed: " + err.Error()}
-		tr.record(rec)
-		return rec, err
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, errors.Join(err, rErr)
 	}
 	if res.Reused || res.Joined {
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionSkip, Reason: "already enqueued: " + res.Request.ID}
-		tr.record(rec)
-		return rec, nil
+		rErr := tr.recordFor(target, &rec)
+
+		return rec, rErr
 	}
-	rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionEnqueue, Reason: "enqueued request " + res.Request.ID}
-	tr.record(rec)
+	rec := DecisionRecord{Time: now, Target: target.Name, Mode: mode, Ref: ref, Pins: maps.Clone(pins), Decision: DecisionEnqueue, Reason: "enqueued request " + res.Request.ID}
+	if tr.onDecision != nil {
+		tr.onDecision(rec)
+	}
 	return rec, nil
 }
 
