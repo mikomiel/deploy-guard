@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -58,7 +59,13 @@ func (r *stubReader) ReadQueueForCaller(_ context.Context, callerID string) (api
 		return api.QueueResponse{}, r.err
 	}
 	if callerID == "agent-caller" {
-		joined := []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}
+		ts := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+		joined := []store.Request{{
+			ID: "req-joined", CallerID: "original-caller", IdempotencyKey: "other-idem-key",
+			JoinKey: "shared-join", Reason: "internal-driver-secret", SupersededBy: "req-other",
+			TargetKey: "svc-a", DeployRef: "abcdef1234567890", Resources: []string{"service:api"},
+			CreatedAt: ts, UpdatedAt: ts.Add(time.Minute),
+		}}
 		return api.QueueResponse{Queue: joined, Active: joined}, nil
 	}
 	return api.QueueResponse{}, nil
@@ -263,11 +270,78 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent || len(st.ActiveRequestIDs) != 0 {
-		t.Fatalf("agent Status = (%+v, %v), want redacted active IDs", st, err)
+	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent ||
+		st.QueueDepth != nil || st.RunningCount != nil || st.UncertainCount != nil || len(st.ActiveRequestIDs) != 0 || len(st.Reservations) != 0 {
+		t.Fatalf("agent Status = (%+v, %v), want health-only agent projection", st, err)
 	}
-	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" || len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
-		t.Fatalf("agent Queue = (%+v, %v), want joined request via request_callers", q, err)
+	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" ||
+		q.Queue[0].TargetKey != "svc-a" || q.Queue[0].DeployRef != "abcdef1234567890" ||
+		q.Queue[0].CreatedAt.IsZero() || q.Queue[0].UpdatedAt.IsZero() ||
+		q.Queue[0].CallerID != "" || q.Queue[0].IdempotencyKey != "" || q.Queue[0].Reason != "" ||
+		len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
+		t.Fatalf("agent Queue = (%+v, %v), want projected joined request with target/ref/timestamps preserved", q, err)
+	}
+	// Verify raw JSON bodies omit global counts (status) and cross-caller fields (queue).
+	agentReloader, err := secrets.NewTLSReloader(secrets.TLSConfigSpec{CertFile: agentPair.certFile, KeyFile: agentPair.keyFile, CAFile: caFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAgent := &http.Client{Transport: &http.Transport{Proxy: nil, TLSClientConfig: agentReloader.ClientTLSConfig("localhost")}}
+	if resp, err := rawAgent.Get("https://" + addr + api.PathStatus); err != nil {
+		t.Fatal(err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		for _, forbidden := range []string{"queue_depth", "running_count", "uncertain_count", "req-1"} {
+			if strings.Contains(string(body), forbidden) {
+				t.Fatalf("agent /v1/status leaked %q: %s", forbidden, body)
+			}
+		}
+	}
+	if resp, err := rawAgent.Get("https://" + addr + api.PathQueue); err != nil {
+		t.Fatal(err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		for _, forbidden := range []string{"original-caller", "other-idem-key", "shared-join", "internal-driver-secret", "req-other", "caller_id", "idempotency_key", "join_key", "reason", "superseded_by", "CallerID", "IdempotencyKey", "JoinKey", "Reason", "SupersededBy"} {
+			if strings.Contains(string(body), forbidden) {
+				t.Fatalf("agent /v1/queue leaked %q: %s", forbidden, body)
+			}
+		}
+	}
+	// Client rejects URLs with userinfo, query, fragment, or path, and refuses redirects.
+	for _, badAddr := range []string{
+		"https://user:pass@" + addr,
+		"https://" + addr + "/extra",
+		"https://" + addr + "?a=1",
+		"https://" + addr + "#frag",
+	} {
+		if _, err := api.NewClient(api.ClientConfig{
+			Addr: badAddr, ServerName: "localhost", CertFile: opPair.certFile, KeyFile: opPair.keyFile, CAFile: caFile,
+		}); err == nil {
+			t.Fatalf("NewClient accepted invalid addr %q", badAddr)
+		}
+	}
+	redirLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirSrv := &http.Server{
+		TLSConfig: reloader.ServerTLSConfig(),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://"+addr+api.PathStatus, http.StatusFound)
+		}),
+	}
+	go func() { _ = redirSrv.ServeTLS(redirLn, "", "") }()
+	defer func() { _ = redirSrv.Close() }()
+	redirClient, err := api.NewClient(api.ClientConfig{
+		Addr: redirLn.Addr().String(), ServerName: "localhost", CertFile: opPair.certFile, KeyFile: opPair.keyFile, CAFile: caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := redirClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("redirect Status err = %v, want HTTP 302 (not followed)", err)
 	}
 	if _, err := agentClient.Decisions(ctx, "svc-a", 10); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("agent Decisions err = %v, want HTTP 403", err)
@@ -275,11 +349,12 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	if _, err := agentClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("agent Delivery err = %v, want HTTP 403", err)
 	}
-	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator || len(st.ActiveRequestIDs) != 1 {
-		t.Fatalf("operator Status = (%+v, %v), want full active IDs", st, err)
+	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator ||
+		len(st.ActiveRequestIDs) != 1 || st.QueueDepth == nil || *st.QueueDepth != 2 || st.RunningCount == nil || *st.RunningCount != 1 {
+		t.Fatalf("operator Status = (%+v, %v), want full active IDs and global counts", st, err)
 	}
-	if q, err := opClient.Queue(ctx); err != nil || len(q.Queue) != 2 || len(q.Active) != 2 {
-		t.Fatalf("operator Queue = (%+v, %v), want all requests", q, err)
+	if q, err := opClient.Queue(ctx); err != nil || len(q.Queue) != 2 || len(q.Active) != 2 || q.Queue[0].CallerID == "" {
+		t.Fatalf("operator Queue = (%+v, %v), want all requests with caller fields", q, err)
 	}
 	if d, err := opClient.Decisions(ctx, "svc-a", 10); err != nil || len(d.Decisions) != 1 {
 		t.Fatalf("operator Decisions = (%+v, %v)", d, err)
@@ -304,18 +379,21 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 		}
 	}
 
-	// 6. State read failure returns 503 unavailable, never an empty result.
-	reader.err = errors.New("database unreachable")
-	if _, err := opClient.Status(ctx); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Status err = %v, want HTTP 503", err)
-	}
-	if _, err := opClient.Queue(ctx); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Queue err = %v, want HTTP 503", err)
-	}
-	if _, err := opClient.Decisions(ctx, "", 10); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Decisions err = %v, want HTTP 503", err)
-	}
-	if _, err := opClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "503") {
-		t.Fatalf("failed Delivery err = %v, want HTTP 503", err)
+	// 6. State read failure returns 503 unavailable without leaking raw internal error text.
+	const secretErr = "secret-db-password-leak"
+	reader.err = errors.New(secretErr)
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"Status", func() error { _, err := opClient.Status(ctx); return err }},
+		{"Queue", func() error { _, err := opClient.Queue(ctx); return err }},
+		{"Decisions", func() error { _, err := opClient.Decisions(ctx, "", 10); return err }},
+		{"Delivery", func() error { _, err := opClient.Delivery(ctx); return err }},
+	} {
+		err := call.fn()
+		if err == nil || !strings.Contains(err.Error(), "503") || strings.Contains(err.Error(), secretErr) {
+			t.Fatalf("failed %s err = %v, want HTTP 503 without internal error text", call.name, err)
+		}
 	}
 }

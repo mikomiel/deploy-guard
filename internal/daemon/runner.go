@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -441,7 +442,9 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 					owedSet[u] = true
 				}
 				for _, res := range pr.Resources {
-					hostSet[res] = true
+					if host, ok := strings.CutPrefix(res, "host:"); ok && host != "" {
+						hostSet[host] = true
+					}
 				}
 			}
 			for u := range owedSet {
