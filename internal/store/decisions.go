@@ -139,6 +139,9 @@ func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 		if err != nil {
 			return fmt.Errorf("marshal decision pins: %w", err)
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		jpath := s.decisionJournalPath()
 		var seq int64
 		at := normalizeNow(rec.Time)
@@ -147,8 +150,17 @@ func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 			if err != nil {
 				return err
 			}
-			seq = j.NextSeq
-			j.NextSeq++
+			var dbMaxSeq int64
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) FROM decision_records WHERE entry_id LIKE 'dec-%'").Scan(&dbMaxSeq); err != nil {
+				return fmt.Errorf("max decision seq: %w", err)
+			}
+			seq = max(j.NextSeq, dbMaxSeq+1)
+			for _, existing := range j.Records {
+				if existing.Seq >= seq {
+					seq = existing.Seq + 1
+				}
+			}
+			j.NextSeq = seq + 1
 			entry := DecisionRecord{
 				Seq:      seq,
 				Time:     at,
@@ -164,12 +176,16 @@ func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 				return err
 			}
 		} else {
-			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&seq); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) FROM decision_records WHERE entry_id LIKE 'dec-%'").Scan(&seq); err != nil {
 				return fmt.Errorf("next decision seq: %w", err)
 			}
+			seq++
 		}
 		entryID := fmt.Sprintf("dec-%020d", seq)
-		return s.upsertDecisionTx(ctx, tx, entryID, seq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason)
+		if err := s.upsertDecisionTx(ctx, tx, entryID, seq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason); err != nil {
+			return err
+		}
+		return s.pruneDecisionsTx(ctx, tx, "dec-%")
 	})
 }
 
@@ -189,29 +205,33 @@ func (s *Store) insertDecisionWithSeqTx(ctx context.Context, tx *sql.Tx, walSeq 
 	}
 	at := normalizeNow(rec.Time)
 	entryID := fmt.Sprintf("wal-%020d", walSeq)
-	return s.upsertDecisionTx(ctx, tx, entryID, walSeq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason)
+	if err := s.upsertDecisionTx(ctx, tx, entryID, walSeq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason); err != nil {
+		return err
+	}
+	return s.pruneDecisionsTx(ctx, tx, "wal-%")
 }
 
 func (s *Store) upsertDecisionTx(ctx context.Context, tx *sql.Tx, entryID string, seq int64, ts, target, mode, ref, pinsJSON, decision, reason string) error {
-	if err := s.execTx(
+	return s.execTx(
 		ctx, tx,
 		`INSERT INTO decision_records (entry_id, seq, recorded_at, target_key, mode, ref, pins_json, decision, reason)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (entry_id) DO NOTHING`,
 		entryID, seq, ts, target, mode, ref, pinsJSON, decision, reason,
-	); err != nil {
-		return err
-	}
+	)
+}
+
+func (s *Store) pruneDecisionsTx(ctx context.Context, tx *sql.Tx, prefixes ...string) error {
 	// Prune standalone (dec-*) and WAL-embedded (wal-*) decisions strictly by
 	// insertion sequence (seq DESC), matching decisions.json and WAL order even
 	// when concurrent polls persist out-of-timestamp order.
-	for _, prefix := range []string{"dec-%", "wal-%"} {
+	for _, prefix := range prefixes {
 		if err := s.execTx(
 			ctx, tx,
-			s.rebind(`DELETE FROM decision_records WHERE entry_id LIKE ? AND entry_id NOT IN (
-				SELECT entry_id FROM decision_records WHERE entry_id LIKE ? ORDER BY seq DESC LIMIT ?
-			)`),
-			prefix, prefix, maxRetainedDecisions,
+			s.rebind(`DELETE FROM decision_records WHERE entry_id LIKE ? AND entry_id < COALESCE((
+				SELECT entry_id FROM decision_records WHERE entry_id LIKE ? ORDER BY entry_id DESC LIMIT 1 OFFSET ?
+			), '')`),
+			prefix, prefix, maxRetainedDecisions-1,
 		); err != nil {
 			return fmt.Errorf("prune decision records (%s): %w", prefix, err)
 		}
@@ -242,29 +262,28 @@ func (s *Store) reconcileDecisionsTx(ctx context.Context, tx *sql.Tx, events []w
 	}
 	// 2. Replay bounded standalone decisions from <wal_dir>/decisions.json.
 	jpath := s.decisionJournalPath()
-	if jpath == "" {
-		return nil
-	}
-	j, err := readDecisionJournal(jpath)
-	if err != nil {
-		return err
-	}
-	for _, rec := range j.Records {
-		pins := maps.Clone(rec.Pins)
-		if pins == nil {
-			pins = map[string]string{}
-		}
-		pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+	if jpath != "" {
+		j, err := readDecisionJournal(jpath)
 		if err != nil {
-			return fmt.Errorf("marshal journal decision pins seq=%d: %w", rec.Seq, err)
+			return err
 		}
-		ts := normalizeNow(rec.Time).Format(fixedTimeLayout)
-		entryID := fmt.Sprintf("dec-%020d", rec.Seq)
-		if err := s.upsertDecisionTx(ctx, tx, entryID, rec.Seq, ts, rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason); err != nil {
-			return fmt.Errorf("reconcile journal decision seq=%d: %w", rec.Seq, err)
+		for _, rec := range j.Records {
+			pins := maps.Clone(rec.Pins)
+			if pins == nil {
+				pins = map[string]string{}
+			}
+			pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+			if err != nil {
+				return fmt.Errorf("marshal journal decision pins seq=%d: %w", rec.Seq, err)
+			}
+			ts := normalizeNow(rec.Time).Format(fixedTimeLayout)
+			entryID := fmt.Sprintf("dec-%020d", rec.Seq)
+			if err := s.upsertDecisionTx(ctx, tx, entryID, rec.Seq, ts, rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason); err != nil {
+				return fmt.Errorf("reconcile journal decision seq=%d: %w", rec.Seq, err)
+			}
 		}
 	}
-	return nil
+	return s.pruneDecisionsTx(ctx, tx, "dec-%", "wal-%")
 }
 
 // ListDecisions returns the most recent decision records (newest first). When
