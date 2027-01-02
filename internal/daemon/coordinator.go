@@ -1524,11 +1524,16 @@ func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) e
 }
 
 // RecordDecision persists one trigger or shadow decision record through the
-// WAL-first write path so WAL/DB divergence marks the coordinator unhealthy.
+// bounded decision journal and decision_records table, marking the coordinator
+// unhealthy on any non-stale error so a journal/DB divergence reconciles cleanly.
 func (c *Coordinator) RecordDecision(ctx context.Context, rec store.DecisionRecord) error {
-	return c.withWALWrite(func(s *store.Store) error {
+	err := c.withWALWrite(func(s *store.Store) error {
 		return s.RecordDecision(ctx, rec)
 	})
+	if err != nil && !errors.Is(err, errReconcileStale) {
+		c.markUnhealthy()
+	}
+	return err
 }
 
 // ListDecisions returns the most recent persisted decision records (newest first).

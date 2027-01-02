@@ -2003,8 +2003,8 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 	}
 	if got, err := shSt.ListDecisions(ctx, shTarget.Name, 500); err != nil {
 		t.Fatal(err)
-	} else if len(got) != 500 || got[0].Seq-got[len(got)-1].Seq != 499 {
-		t.Fatalf("retention page = (len:%d first:%d last:%d), want 500 contiguous newest WAL seqs", len(got), got[0].Seq, got[len(got)-1].Seq)
+	} else if len(got) != 500 || got[0].Seq != 1005 || got[len(got)-1].Seq != 506 {
+		t.Fatalf("retention page = (len:%d first:%d last:%d), want (500, 1005, 506)", len(got), got[0].Seq, got[len(got)-1].Seq)
 	}
 	// Closing the store makes s.Get fail during Override; WAL identifies shTarget as shadow so Stop must NOT be called.
 	_ = shSt.Close()
@@ -2040,14 +2040,38 @@ func TestShadowModePlansRecordsDecisionsAndNeverCallsRunOrStop(t *testing.T) {
 		t.Fatalf("WAL-gap decision retention = (%d, %v), want 2", len(got), err)
 	}
 
-	// Regression 1b: repeated identical decision for same target skips duplicate WAL append.
-	if err := gapSt.RecordDecision(ctx, store.DecisionRecord{
-		Time: now.Add(2001 * time.Second), Target: "svc-gap", Mode: config.TargetModeShadow, Decision: string(daemon.DecisionSkip), Reason: "second",
-	}); err != nil {
+	// Regression 1b: alternating outcomes (A, B, A, B...) must NOT grow the WAL
+	// and must stay strictly bounded in both decisions.json and decision_records.
+	gapWDir := t.TempDir()
+	gapWSt, gapW := openTestStoreAndWAL(t, gapWDir)
+	for i := range 1050 {
+		reason := "checks still running"
+		if i%2 == 1 {
+			reason = "branch head unavailable"
+		}
+		if err := gapWSt.RecordDecision(ctx, store.DecisionRecord{
+			Time: now.Add(time.Duration(i) * time.Second), Target: "svc-alt",
+			Mode: config.TargetModeShadow, Decision: string(daemon.DecisionDefer), Reason: reason,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(gapW.Events()); n != 0 {
+		t.Fatalf("alternating standalone decisions grew WAL: %d events, want 0", n)
+	}
+	if got, err := gapWSt.ListDecisions(ctx, "svc-alt", 500); err != nil || len(got) != 500 {
+		t.Fatalf("alternating decisions page = (%d, %v), want 500", len(got), err)
+	}
+	altRec, err := store.OpenSQLite(ctx, filepath.Join(gapWDir, "recovered.sqlite"), gapW)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := gapSt.ListDecisions(ctx, "svc-gap", 10); err != nil || len(got) != 2 {
-		t.Fatalf("duplicate decision was not suppressed = (%d, %v), want 2", len(got), err)
+	t.Cleanup(func() { _ = altRec.Close() })
+	if _, err := altRec.Reconcile(ctx, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := altRec.ListDecisions(ctx, "svc-alt", 500); err != nil || len(got) != 500 || got[0].Seq != 1050 {
+		t.Fatalf("replayed alternating decisions = (len:%d firstSeq:%d err:%v), want (500, 1050, nil)", len(got), got[0].Seq, err)
 	}
 
 	// Regression 2: forged plan Pins["ref"] != admitted SHA rejected before SavePlan and in Resolve.

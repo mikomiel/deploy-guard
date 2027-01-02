@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/mikomiel/deploy-guard/internal/wal"
@@ -16,6 +18,7 @@ const (
 	defaultDecisionLimit = 100
 	maxDecisionLimit     = 500
 	maxRetainedDecisions = 1000
+	decisionJournalName  = "decisions.json"
 )
 
 // DecisionRecord is one persisted trigger or shadow admission decision.
@@ -30,18 +33,96 @@ type DecisionRecord struct {
 	Reason   string            `json:"reason"`
 }
 
-type walDecisionPayload struct {
-	Mode     string            `json:"mode"`
-	Pins     map[string]string `json:"pins,omitzero"`
-	Decision string            `json:"decision"`
-	Reason   string            `json:"reason"`
+type decisionJournal struct {
+	NextSeq int64            `json:"next_seq"`
+	Records []DecisionRecord `json:"records"`
 }
 
-// RecordDecision appends EventRecordDecision to the WAL before inserting into
-// decision_records (keyed by WAL seq for idempotent replay) and prunes rows
-// beyond maxRetainedDecisions. Consecutive identical decisions for the same
-// target (same mode, ref, pins, decision, and reason) are suppressed so idle
-// polling cannot grow the WAL unboundedly.
+func (s *Store) decisionJournalPath() string {
+	if s.wal == nil || s.wal.Path() == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.wal.Path()), decisionJournalName)
+}
+
+func readDecisionJournal(path string) (decisionJournal, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return decisionJournal{NextSeq: 1}, nil
+	}
+	if err != nil {
+		return decisionJournal{}, fmt.Errorf("read decision journal %s: %w", path, err)
+	}
+	var j decisionJournal
+	if err := jsonv2.Unmarshal(data, &j, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return decisionJournal{}, fmt.Errorf("decode decision journal %s: %w", path, err)
+	}
+	if j.NextSeq < 1 {
+		j.NextSeq = 1
+	}
+	return j, nil
+}
+
+func writeDecisionJournal(path string, j decisionJournal) error {
+	if len(j.Records) > maxRetainedDecisions {
+		j.Records = j.Records[len(j.Records)-maxRetainedDecisions:]
+	}
+	data, err := jsonv2.Marshal(j, jsonv2.Deterministic(true))
+	if err != nil {
+		return fmt.Errorf("encode decision journal: %w", err)
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, decisionJournalName+".tmp.*")
+	if err != nil {
+		return fmt.Errorf("create decision journal temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return errors.Join(fmt.Errorf("chmod decision journal temp file: %w", err), tmp.Close())
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return errors.Join(fmt.Errorf("write decision journal temp file: %w", err), tmp.Close())
+	}
+	if err := tmp.Sync(); err != nil {
+		return errors.Join(fmt.Errorf("sync decision journal temp file: %w", err), tmp.Close())
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close decision journal temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("rename decision journal: %w", err)
+	}
+	cleanup = false
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open decision journal dir: %w", err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	return errors.Join(syncErr, closeErr)
+}
+
+func validateDecisionRecord(rec DecisionRecord) error {
+	if err := requireNonEmptyTrimmed("target_key", rec.Target); err != nil {
+		return err
+	}
+	if err := requireNonEmptyTrimmed("mode", rec.Mode); err != nil {
+		return err
+	}
+	return requireNonEmptyTrimmed("decision", rec.Decision)
+}
+
+// RecordDecision persists a standalone trigger/shadow decision into a bounded
+// atomic snapshot file (<wal_dir>/decisions.json, capped at maxRetainedDecisions)
+// before upserting into decision_records. Writing outside the append-only WAL
+// keeps disk, heap, and startup replay strictly O(maxRetainedDecisions) even
+// under alternating poll outcomes forever.
 func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 	if s.wal == nil {
 		return ErrWALRequired
@@ -58,68 +139,41 @@ func (s *Store) RecordDecision(ctx context.Context, rec DecisionRecord) error {
 		if err != nil {
 			return fmt.Errorf("marshal decision pins: %w", err)
 		}
-		var curMode, curRef, curPins, curDec, curReason string
-		qErr := tx.QueryRowContext(
-			ctx,
-			s.rebind("SELECT mode, ref, pins_json, decision, reason FROM decision_records WHERE target_key = ? ORDER BY seq DESC LIMIT 1"),
-			rec.Target,
-		).Scan(&curMode, &curRef, &curPins, &curDec, &curReason)
-		if qErr == nil && curMode == rec.Mode && curRef == rec.Ref && curPins == string(pinsJSON) && curDec == rec.Decision && curReason == rec.Reason {
-			return nil
+		jpath := s.decisionJournalPath()
+		var seq int64
+		at := normalizeNow(rec.Time)
+		if jpath != "" {
+			j, err := readDecisionJournal(jpath)
+			if err != nil {
+				return err
+			}
+			seq = j.NextSeq
+			j.NextSeq++
+			entry := DecisionRecord{
+				Seq:      seq,
+				Time:     at,
+				Target:   rec.Target,
+				Mode:     rec.Mode,
+				Ref:      rec.Ref,
+				Pins:     pins,
+				Decision: rec.Decision,
+				Reason:   rec.Reason,
+			}
+			j.Records = append(j.Records, entry)
+			if err := writeDecisionJournal(jpath, j); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&seq); err != nil {
+				return fmt.Errorf("next decision seq: %w", err)
+			}
 		}
-		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-			return fmt.Errorf("check latest decision for %s: %w", rec.Target, qErr)
-		}
-		return s.insertDecisionTx(ctx, tx, rec)
+		entryID := fmt.Sprintf("dec-%020d", seq)
+		return s.upsertDecisionTx(ctx, tx, entryID, seq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason)
 	})
 }
 
-func validateDecisionRecord(rec DecisionRecord) error {
-	if err := requireNonEmptyTrimmed("target_key", rec.Target); err != nil {
-		return err
-	}
-	if err := requireNonEmptyTrimmed("mode", rec.Mode); err != nil {
-		return err
-	}
-	return requireNonEmptyTrimmed("decision", rec.Decision)
-}
-
-func (s *Store) insertDecisionTx(ctx context.Context, tx *sql.Tx, rec DecisionRecord) error {
-	pins := maps.Clone(rec.Pins)
-	if pins == nil {
-		pins = map[string]string{}
-	}
-	at := normalizeNow(rec.Time)
-	var seq int64
-	if s.wal != nil {
-		payloadJSON, err := jsonv2.Marshal(walDecisionPayload{
-			Mode:     rec.Mode,
-			Pins:     pins,
-			Decision: rec.Decision,
-			Reason:   rec.Reason,
-		}, jsonv2.Deterministic(true))
-		if err != nil {
-			return fmt.Errorf("marshal wal decision: %w", err)
-		}
-		if len(payloadJSON) > maxPlanWALBytes {
-			return fmt.Errorf("%w: decision exceeds %d bytes", ErrInvalidRequest, maxPlanWALBytes)
-		}
-		ev, err := s.wal.Append(ctx, wal.Event{
-			Time:      at,
-			Kind:      wal.EventRecordDecision,
-			TargetKey: rec.Target,
-			DeployRef: rec.Ref,
-			PlanJSON:  string(payloadJSON),
-		})
-		if err != nil {
-			return err
-		}
-		seq = int64(ev.Seq)
-	}
-	return s.insertDecisionWithSeqTx(ctx, tx, seq, rec)
-}
-
-func (s *Store) insertDecisionWithSeqTx(ctx context.Context, tx *sql.Tx, seq int64, rec DecisionRecord) error {
+func (s *Store) insertDecisionWithSeqTx(ctx context.Context, tx *sql.Tx, walSeq int64, rec DecisionRecord) error {
 	pins := maps.Clone(rec.Pins)
 	if pins == nil {
 		pins = map[string]string{}
@@ -128,31 +182,31 @@ func (s *Store) insertDecisionWithSeqTx(ctx context.Context, tx *sql.Tx, seq int
 	if err != nil {
 		return fmt.Errorf("marshal decision pins: %w", err)
 	}
-	if seq == 0 {
-		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&seq); err != nil {
+	if walSeq == 0 {
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) + 1 FROM decision_records").Scan(&walSeq); err != nil {
 			return fmt.Errorf("next decision seq: %w", err)
 		}
 	}
 	at := normalizeNow(rec.Time)
-	return s.upsertDecisionTx(ctx, tx, seq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason)
+	entryID := fmt.Sprintf("wal-%020d", walSeq)
+	return s.upsertDecisionTx(ctx, tx, entryID, walSeq, at.Format(fixedTimeLayout), rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason)
 }
 
-func (s *Store) upsertDecisionTx(ctx context.Context, tx *sql.Tx, seq int64, ts, target, mode, ref, pinsJSON, decision, reason string) error {
+func (s *Store) upsertDecisionTx(ctx context.Context, tx *sql.Tx, entryID string, seq int64, ts, target, mode, ref, pinsJSON, decision, reason string) error {
 	if err := s.execTx(
 		ctx, tx,
-		`INSERT INTO decision_records (seq, recorded_at, target_key, mode, ref, pins_json, decision, reason)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT (seq) DO NOTHING`,
-		seq, ts, target, mode, ref, pinsJSON, decision, reason,
+		`INSERT INTO decision_records (entry_id, seq, recorded_at, target_key, mode, ref, pins_json, decision, reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (entry_id) DO NOTHING`,
+		entryID, seq, ts, target, mode, ref, pinsJSON, decision, reason,
 	); err != nil {
 		return err
 	}
-	// Prune strictly by decision row count (not global WAL seq) so unrelated
-	// queue/lifecycle events never shorten decision retention.
+	// Prune strictly by decision row count, ordered by timestamp and entry_id.
 	if err := s.execTx(
 		ctx, tx,
-		s.rebind(`DELETE FROM decision_records WHERE seq NOT IN (
-			SELECT seq FROM decision_records ORDER BY seq DESC LIMIT ?
+		s.rebind(`DELETE FROM decision_records WHERE entry_id NOT IN (
+			SELECT entry_id FROM decision_records ORDER BY recorded_at DESC, entry_id DESC LIMIT ?
 		)`),
 		maxRetainedDecisions,
 	); err != nil {
@@ -162,31 +216,13 @@ func (s *Store) upsertDecisionTx(ctx context.Context, tx *sql.Tx, seq int64, ts,
 }
 
 func (s *Store) reconcileDecisionsTx(ctx context.Context, tx *sql.Tx, events []wal.Event) error {
+	// 1. Replay enqueue decisions embedded atomically in EventEnqueue.
 	for _, ev := range events {
-		var (
-			target  string
-			ref     string
-			payload walDecisionPayload
-		)
-		switch ev.Kind {
-		case wal.EventRecordDecision:
-			if err := jsonv2.Unmarshal([]byte(ev.PlanJSON), &payload, jsonv2.RejectUnknownMembers(true)); err != nil {
-				return fmt.Errorf("decode wal decision seq=%d: %w", ev.Seq, err)
-			}
-			target = ev.TargetKey
-			ref = ev.DeployRef
-		case wal.EventEnqueue:
-			if ev.RequestMeta == nil || ev.RequestMeta.Decision == nil {
-				continue
-			}
-			d := ev.RequestMeta.Decision
-			payload = walDecisionPayload{Mode: d.Mode, Pins: d.Pins, Decision: d.Decision, Reason: d.Reason}
-			target = ev.RequestMeta.TargetKey
-			ref = ev.RequestMeta.CallerDeployRef
-		default:
+		if ev.Kind != wal.EventEnqueue || ev.RequestMeta == nil || ev.RequestMeta.Decision == nil {
 			continue
 		}
-		pins := maps.Clone(payload.Pins)
+		d := ev.RequestMeta.Decision
+		pins := maps.Clone(d.Pins)
 		if pins == nil {
 			pins = map[string]string{}
 		}
@@ -195,8 +231,33 @@ func (s *Store) reconcileDecisionsTx(ctx context.Context, tx *sql.Tx, events []w
 			return fmt.Errorf("marshal reconciled decision pins seq=%d: %w", ev.Seq, err)
 		}
 		ts := normalizeNow(ev.Time).Format(fixedTimeLayout)
-		if err := s.upsertDecisionTx(ctx, tx, int64(ev.Seq), ts, target, payload.Mode, ref, string(pinsJSON), payload.Decision, payload.Reason); err != nil {
-			return fmt.Errorf("reconcile decision seq=%d: %w", ev.Seq, err)
+		entryID := fmt.Sprintf("wal-%020d", ev.Seq)
+		if err := s.upsertDecisionTx(ctx, tx, entryID, int64(ev.Seq), ts, ev.RequestMeta.TargetKey, d.Mode, ev.RequestMeta.CallerDeployRef, string(pinsJSON), d.Decision, d.Reason); err != nil {
+			return fmt.Errorf("reconcile enqueue decision seq=%d: %w", ev.Seq, err)
+		}
+	}
+	// 2. Replay bounded standalone decisions from <wal_dir>/decisions.json.
+	jpath := s.decisionJournalPath()
+	if jpath == "" {
+		return nil
+	}
+	j, err := readDecisionJournal(jpath)
+	if err != nil {
+		return err
+	}
+	for _, rec := range j.Records {
+		pins := maps.Clone(rec.Pins)
+		if pins == nil {
+			pins = map[string]string{}
+		}
+		pinsJSON, err := jsonv2.Marshal(pins, jsonv2.Deterministic(true))
+		if err != nil {
+			return fmt.Errorf("marshal journal decision pins seq=%d: %w", rec.Seq, err)
+		}
+		ts := normalizeNow(rec.Time).Format(fixedTimeLayout)
+		entryID := fmt.Sprintf("dec-%020d", rec.Seq)
+		if err := s.upsertDecisionTx(ctx, tx, entryID, rec.Seq, ts, rec.Target, rec.Mode, rec.Ref, string(pinsJSON), rec.Decision, rec.Reason); err != nil {
+			return fmt.Errorf("reconcile journal decision seq=%d: %w", rec.Seq, err)
 		}
 	}
 	return nil
@@ -219,14 +280,14 @@ func (s *Store) ListDecisions(ctx context.Context, targetKey string, limit int) 
 		rows, err = s.db.QueryContext(
 			ctx,
 			s.rebind(`SELECT seq, recorded_at, target_key, mode, ref, pins_json, decision, reason
-				FROM decision_records WHERE target_key = ? ORDER BY seq DESC LIMIT ?`),
+				FROM decision_records WHERE target_key = ? ORDER BY recorded_at DESC, entry_id DESC LIMIT ?`),
 			targetKey, limit,
 		)
 	} else {
 		rows, err = s.db.QueryContext(
 			ctx,
 			s.rebind(`SELECT seq, recorded_at, target_key, mode, ref, pins_json, decision, reason
-				FROM decision_records ORDER BY seq DESC LIMIT ?`),
+				FROM decision_records ORDER BY recorded_at DESC, entry_id DESC LIMIT ?`),
 			limit,
 		)
 	}

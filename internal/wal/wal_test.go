@@ -300,8 +300,7 @@ func FuzzParseRecord(f *testing.F) {
 			return
 		}
 		requestless := ev.Kind == wal.EventRecordHold || ev.Kind == wal.EventClearHold ||
-			ev.Kind == wal.EventSavePlan || ev.Kind == wal.EventSettleOrigin ||
-			ev.Kind == wal.EventClearSettleOrigin || ev.Kind == wal.EventRecordDecision
+			ev.Kind == wal.EventSavePlan || ev.Kind == wal.EventSettleOrigin || ev.Kind == wal.EventClearSettleOrigin
 		badReqID := !requestless && ev.RequestID == ""
 		if ev.Seq == 0 || ev.Time.IsZero() || !ev.Kind.Valid() || badReqID || (ev.Kind == wal.EventClearHold && ev.RequestID != "") {
 			t.Fatalf("accepted invalid event: %+v", ev)

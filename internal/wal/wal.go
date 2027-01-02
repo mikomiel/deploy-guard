@@ -74,7 +74,6 @@ const (
 	EventSavePlan          EventKind = "save_plan"
 	EventSettleOrigin      EventKind = "settle_origin"
 	EventClearSettleOrigin EventKind = "clear_settle_origin"
-	EventRecordDecision    EventKind = "record_decision"
 )
 
 // Valid reports whether k is a recognized event kind.
@@ -82,7 +81,7 @@ func (k EventKind) Valid() bool {
 	switch k {
 	case EventEnqueue, EventJoin, EventApprove, EventCancelCaller,
 		EventClaim, EventReserve, EventStart, EventUncertain, EventTerminal, EventOverride,
-		EventRecordHold, EventClearHold, EventSavePlan, EventSettleOrigin, EventClearSettleOrigin, EventRecordDecision:
+		EventRecordHold, EventClearHold, EventSavePlan, EventSettleOrigin, EventClearSettleOrigin:
 		return true
 	default:
 		return false
@@ -200,7 +199,7 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		if ev.RequestID != "" && !validRequestID(ev.RequestID) {
 			return fmt.Errorf("%w: invalid request_id %q", ErrInvalidEvent, ev.RequestID)
 		}
-	case EventClearHold, EventSavePlan, EventSettleOrigin, EventClearSettleOrigin, EventRecordDecision:
+	case EventClearHold, EventSavePlan, EventSettleOrigin, EventClearSettleOrigin:
 		if ev.RequestID != "" {
 			return fmt.Errorf("%w: %s must not set request_id %q", ErrInvalidEvent, ev.Kind, ev.RequestID)
 		}
@@ -218,11 +217,11 @@ func validateEvent(ev Event, requireCanonical bool) error {
 	if (ev.TargetKey != "" || ev.DeployRef != "") &&
 		ev.Kind != EventReserve && ev.Kind != EventStart && ev.Kind != EventUncertain && ev.Kind != EventTerminal &&
 		ev.Kind != EventRecordHold && ev.Kind != EventClearHold && ev.Kind != EventSavePlan &&
-		ev.Kind != EventSettleOrigin && ev.Kind != EventClearSettleOrigin && ev.Kind != EventRecordDecision {
+		ev.Kind != EventSettleOrigin && ev.Kind != EventClearSettleOrigin {
 		return fmt.Errorf("%w: target_key/deploy_ref not allowed on %q", ErrInvalidEvent, ev.Kind)
 	}
-	if ev.PlanJSON != "" && ev.Kind != EventSavePlan && ev.Kind != EventRecordDecision {
-		return fmt.Errorf("%w: plan_json only allowed on %q or %q", ErrInvalidEvent, EventSavePlan, EventRecordDecision)
+	if ev.PlanJSON != "" && ev.Kind != EventSavePlan {
+		return fmt.Errorf("%w: plan_json only allowed on %q", ErrInvalidEvent, EventSavePlan)
 	}
 	if ev.DeployRef != "" && ev.TargetKey == "" {
 		return fmt.Errorf("%w: deploy_ref requires target_key", ErrInvalidEvent)
@@ -401,16 +400,6 @@ func validateEvent(ev Event, requireCanonical bool) error {
 		if ev.Reason != "" || ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
 			return fmt.Errorf("%w: clear_settle_origin must only set target_key", ErrInvalidEvent)
 		}
-	case EventRecordDecision:
-		if ev.TargetKey == "" {
-			return fmt.Errorf("%w: record_decision requires target_key", ErrInvalidEvent)
-		}
-		if ev.PlanJSON == "" || len(ev.PlanJSON) > maxPlanJSONBytes {
-			return fmt.Errorf("%w: record_decision requires plan_json within %d bytes", ErrInvalidEvent, maxPlanJSONBytes)
-		}
-		if ev.Reason != "" || ev.State != "" || ev.Outcome != "" || ev.SupersededBy != "" || ev.LatchFailedDeploy || ev.RequestMeta != nil || ev.Caller != nil || len(ev.Resources) != 0 || len(ev.UnresolvedPlans) != 0 {
-			return fmt.Errorf("%w: record_decision must only set target_key, optional deploy_ref, and plan_json", ErrInvalidEvent)
-		}
 	}
 	return nil
 }
@@ -517,11 +506,17 @@ func ParseRecord(line []byte) (Event, error) {
 // Log is a mutex-guarded, fsynced append-only WAL file.
 type Log struct {
 	mu      sync.Mutex
+	path    string
 	file    *os.File
 	events  []Event
 	lastSeq uint64
 	closed  bool
 	corrupt bool
+}
+
+// Path returns the filesystem path of the opened WAL file.
+func (l *Log) Path() string {
+	return l.path
 }
 
 // Open opens or creates the WAL at path with mode 0600 and replays all records,
@@ -566,6 +561,7 @@ func Open(path string) (*Log, error) {
 		return nil, errors.Join(err, f.Close())
 	}
 	return &Log{
+		path:    path,
 		file:    f,
 		events:  events,
 		lastSeq: expectedSeq - 1,

@@ -256,7 +256,7 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 		}
 		prevSeq = ev.Seq
 		if ev.Kind == EventRecordHold || ev.Kind == EventClearHold || ev.Kind == EventSavePlan ||
-			ev.Kind == EventSettleOrigin || ev.Kind == EventClearSettleOrigin || ev.Kind == EventRecordDecision {
+			ev.Kind == EventSettleOrigin || ev.Kind == EventClearSettleOrigin {
 			continue
 		}
 
