@@ -131,7 +131,6 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("init scope manager: %w", err)
 	}
-	resolver.SetPlanStore(st)
 
 	onEvent := func(ev Event) {
 		level := slog.LevelInfo
@@ -182,12 +181,13 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("init coordinator: %w", err)
 	}
+	resolver.SetPlanStore(coord)
 
 	triggers, err := NewTriggerRunner(TriggerConfig{
 		Targets:    cfg.Targets,
 		Enqueuer:   coord,
-		StateStore: st,
-		PlanStore:  st,
+		StateStore: coord,
+		PlanStore:  coord,
 		PlanDriverFor: func(target string) (driver.Driver, error) {
 			return resolver.ExecDriverFor(target)
 		},

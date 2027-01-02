@@ -3,6 +3,7 @@ package daemon_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/mikomiel/deploy-guard/internal/daemon"
 	"github.com/mikomiel/deploy-guard/internal/driver"
 	"github.com/mikomiel/deploy-guard/internal/forge"
+	"github.com/mikomiel/deploy-guard/internal/scope"
 	"github.com/mikomiel/deploy-guard/internal/store"
 	"github.com/mikomiel/deploy-guard/internal/wal"
 )
@@ -414,5 +416,158 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	recEx, err := trEx2.PollOnce(ctx, exTarget)
 	if err == nil || recEx.Decision != daemon.DecisionRefuse {
 		t.Fatalf("retry exhaustion = (%+v, %v), want refuse+err", recEx, err)
+	}
+}
+
+type pagingFakeForge struct {
+	head    forge.BranchHead
+	summary forge.CheckSummary
+	now     time.Time
+	seq     int
+}
+
+func (f *pagingFakeForge) BranchHead(context.Context, string) (forge.BranchHead, error) {
+	return f.head, nil
+}
+func (f *pagingFakeForge) CheckVerdict(context.Context, string) (forge.CheckSummary, error) {
+	return f.summary, nil
+}
+func (f *pagingFakeForge) Commits(_ context.Context, _ string, limit int) ([]forge.CommitInfo, error) {
+	out := make([]forge.CommitInfo, 0, limit)
+	for range limit {
+		f.seq++
+		sha := fmt.Sprintf("%040x", f.seq)
+		parent := fmt.Sprintf("%040x", f.seq+1)
+		out = append(out, forge.CommitInfo{
+			SHA:         sha,
+			CommittedAt: f.now.Add(-time.Duration(f.seq) * time.Minute),
+			ParentSHAs:  []string{parent},
+		})
+	}
+	return out, nil
+}
+
+func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+
+	// 1. Saving the exact same plan twice emits only one EventSavePlan WAL record.
+	plan := store.SavedPlan{
+		TargetKey: "svc-idem", Ref: "digest-1",
+		Pins:       map[string]string{"src": "abc"},
+		Stages:     []driver.StageSpec{{ID: "apply", Resources: []string{"host:a.example.test"}}},
+		Resources:  []string{"host:a.example.test"},
+		RecordedAt: now,
+	}
+	if err := st.SavePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SavePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	saveEvents := 0
+	for _, ev := range w.Events() {
+		if ev.Kind == wal.EventSavePlan {
+			saveEvents++
+		}
+	}
+	if saveEvents != 1 {
+		t.Fatalf("EventSavePlan count = %d, want 1", saveEvents)
+	}
+
+	// 2. Coordinator rejects unplanned/missing planned stages as uncertain, and SwapStore redirects plan lookups.
+	target := config.TargetConfig{
+		Name: "svc-idem", DriverCommand: "/usr/libexec/deploy-guard/drivers/p",
+		Resources: []string{"host:a.example.test"},
+	}
+	matureTarget := config.TargetConfig{
+		Name: "svc-mature", DriverCommand: "/usr/libexec/deploy-guard/drivers/m",
+		Resources: []string{"host:m.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
+		},
+	}
+	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target, matureTarget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := newFakeBackend()
+	coord, err := daemon.New(daemon.Config{
+		Store: st, WAL: w, Backend: be, Resolver: resolver, Observer: resolver,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver.SetPlanStore(coord)
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	enq, err := coord.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "trigger:plan:svc-idem", IdempotencyKey: "plan:svc-idem:digest-1",
+		Operation: "deploy", TargetKey: "svc-idem", DeployRef: "digest-1",
+		Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run returns ok/succeeded WITHOUT reporting planned stage "apply" -> must become uncertain.
+	be.put(enq.Request.ID, newFakeScope(enq.Request.ID, false, func(context.Context) (scope.RunResult, error) {
+		resp := &driver.Response{
+			Protocol: driver.ProtocolVersion, Verb: driver.VerbRun, RequestID: enq.Request.ID,
+			Outcome: contract.OutcomeOK, State: contract.StateSucceeded,
+			Steps: []driver.StepResult{{StageID: "other", Verdict: contract.VerdictPass}},
+		}
+		return scope.RunResult{RequestID: enq.Request.ID, ExitState: scope.ExitProven, Response: resp}, nil
+	}))
+	if _, err := coord.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ch, unsub := coord.Subscribe(enq.Request.ID)
+	defer unsub()
+	ev := waitEvent(t, ch, func(ev daemon.Event) bool { return ev.Kind == daemon.EventUncertain })
+	if ev.State != contract.StateUncertain {
+		t.Fatalf("expected uncertain on unplanned stage, got %+v", ev)
+	}
+
+	// SwapStore swaps in a recovered DB2; coord.GetPlan must read from DB2 after reconcile.
+	db2, err := store.OpenSQLite(ctx, filepath.Join(dir, "db2.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	if err := coord.SwapStore(db2); err != nil {
+		t.Fatal(err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := coord.GetPlan(ctx, "svc-idem", "digest-1"); err != nil || !found || got.Pins["src"] != "abc" {
+		t.Fatalf("post-swap GetPlan = (%+v, %t, %v), want src=abc from db2", got, found, err)
+	}
+
+	// 3. Mature repository (>1,000 commits, no lastDeployed) bootstraps instead of deferring forever.
+	const headSHA = "5555555555555555555555555555555555555555"
+	pf := &pagingFakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: headSHA},
+		summary: forge.CheckSummary{Ref: headSHA, Verdict: contract.VerdictPass},
+		now:     now,
+	}
+	trMature, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{matureTarget}, Enqueuer: coord, StateStore: coord,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := trMature.PollOnce(ctx, matureTarget)
+	if err != nil || rec.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("mature repo bootstrap = (%+v, %v), want enqueue", rec, err)
 	}
 }

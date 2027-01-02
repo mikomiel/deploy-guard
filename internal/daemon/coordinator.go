@@ -1362,8 +1362,91 @@ func mapRunResult(req store.Request, res scope.RunResult, waitErr error) mappedR
 	}
 }
 
+// SavePlan persists a canonical plan through the active Store under
+// walMu -> storeMu.RLock -> mu, failing closed until reconciled.
+func (c *Coordinator) SavePlan(ctx context.Context, p store.SavedPlan) error {
+	var err error
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
+		err = s.SavePlan(ctx, p)
+	})
+	if err != nil && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
+	return err
+}
+
+// GetPlan reads a saved plan from the active Store.
+func (c *Coordinator) GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error) {
+	var (
+		p     store.SavedPlan
+		found bool
+		err   error
+	)
+	c.withStore(func(s *store.Store) {
+		p, found, err = s.GetPlan(ctx, targetKey, ref)
+	})
+	return p, found, err
+}
+
+// GetByCallerKey reads a caller-keyed request from the active Store.
+func (c *Coordinator) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error) {
+	var (
+		req   store.Request
+		found bool
+		err   error
+	)
+	c.withStore(func(s *store.Store) {
+		req, found, err = s.GetByCallerKey(ctx, callerID, idempotencyKey)
+	})
+	return req, found, err
+}
+
+// IsFailedDeployHeld checks rollback-refusal holds on the active Store.
+func (c *Coordinator) IsFailedDeployHeld(ctx context.Context, targetKey, ref string) (bool, error) {
+	var (
+		held bool
+		err  error
+	)
+	c.withStore(func(s *store.Store) {
+		held, err = s.IsFailedDeployHeld(ctx, targetKey, ref)
+	})
+	return held, err
+}
+
+// LastSucceededRef reads the latest succeeded deploy_ref from the active Store.
+func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
+	var (
+		ref string
+		err error
+	)
+	c.withStore(func(s *store.Store) {
+		ref, err = s.LastSucceededRef(ctx, targetKey)
+	})
+	return ref, err
+}
+
 func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
+	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
+		if mismatch := c.verifyPlannedStages(ctx, req, res.Response, mapped.state); mismatch != "" {
+			mapped = mappedResult{
+				uncertain:  true,
+				reason:     mismatch,
+				detail:     mapped.detail,
+				contention: mapped.contention,
+			}
+		}
+	}
 	if mapped.uncertain {
 		outReq, err := c.markUncertainOrWAL(ctx, req, mapped.reason)
 		if err == nil && mapped.contention != "" {
@@ -1382,6 +1465,37 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 	}
 	recordFailedDeploy := mapped.outcome != contract.OutcomeRefused && mapped.outcome != contract.OutcomeInvalidRequest
 	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, recordFailedDeploy)
+}
+
+func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request, resp *driver.Response, state contract.RequestState) string {
+	plan, found, err := c.GetPlan(ctx, req.TargetKey, req.DeployRef)
+	if err != nil {
+		return "planned stage verification failed: " + trimReason(err.Error())
+	}
+	if !found {
+		return "planned stage verification failed: saved plan missing"
+	}
+	want := make(map[string]bool, len(plan.Stages))
+	for _, st := range plan.Stages {
+		want[st.ID] = false
+	}
+	if resp == nil {
+		return "planned stage verification failed: missing driver response"
+	}
+	for _, step := range resp.Steps {
+		if _, ok := want[step.StageID]; !ok {
+			return fmt.Sprintf("driver executed unplanned stage %q", step.StageID)
+		}
+		want[step.StageID] = true
+	}
+	if state == contract.StateSucceeded {
+		for id, seen := range want {
+			if !seen {
+				return fmt.Sprintf("driver succeeded without reporting planned stage %q", id)
+			}
+		}
+	}
+	return ""
 }
 
 func (c *Coordinator) markStartedOrWAL(ctx context.Context, req store.Request, hEpoch, stEpoch uint64) error {

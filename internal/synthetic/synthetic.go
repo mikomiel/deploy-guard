@@ -147,6 +147,18 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				exitCode = 1
 			default:
 				resp.State = contract.StateSucceeded
+				if rawStages, ok := req.Params["planned_stages"]; ok && len(rawStages) > 0 {
+					var stages []driver.StageSpec
+					if err := jsonv2.Unmarshal(rawStages, &stages); err != nil {
+						fmt.Fprintf(stderr, "synthetic driver: invalid planned_stages: %v\n", err)
+						return 2
+					}
+					steps := make([]driver.StepResult, 0, len(stages))
+					for _, st := range stages {
+						steps = append(steps, driver.StepResult{StageID: st.ID, Verdict: contract.VerdictPass, Summary: "synthetic ok"})
+					}
+					resp.Steps = steps
+				}
 			}
 		case driver.VerbObserve:
 			switch mode {

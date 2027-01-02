@@ -82,17 +82,18 @@ type TriggerConfig struct {
 // TriggerRunner polls forge_poll and periodic_plan targets and enqueues work
 // deterministically without stopping the daemon on transient target errors.
 type TriggerRunner struct {
-	targets      []config.TargetConfig
-	enqueuer     Enqueuer
-	stateStore   TriggerStateStore
-	planStore    TriggerPlanStore
-	planDriver   func(string) (driver.Driver, error)
-	forgeFactory func(config.ForgeConfig) (forge.Client, error)
-	onDecision   func(DecisionRecord)
-	logger       *slog.Logger
-	nowFn        func() time.Time
-	mu           sync.Mutex
-	forgeClients map[string]forge.Client
+	targets         []config.TargetConfig
+	enqueuer        Enqueuer
+	stateStore      TriggerStateStore
+	planStore       TriggerPlanStore
+	planDriver      func(string) (driver.Driver, error)
+	forgeFactory    func(config.ForgeConfig) (forge.Client, error)
+	onDecision      func(DecisionRecord)
+	logger          *slog.Logger
+	nowFn           func() time.Time
+	mu              sync.Mutex
+	forgeClients    map[string]forge.Client
+	firstUndeployed map[string]time.Time
 }
 
 // NewTriggerRunner constructs a TriggerRunner for targets declaring a trigger.
@@ -139,16 +140,17 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 		}
 	}
 	return &TriggerRunner{
-		targets:      active,
-		enqueuer:     cfg.Enqueuer,
-		stateStore:   stateStore,
-		planStore:    planStore,
-		planDriver:   cfg.PlanDriverFor,
-		forgeFactory: ff,
-		onDecision:   cfg.OnDecision,
-		logger:       logger,
-		nowFn:        nowFn,
-		forgeClients: make(map[string]forge.Client),
+		targets:         active,
+		enqueuer:        cfg.Enqueuer,
+		stateStore:      stateStore,
+		planStore:       planStore,
+		planDriver:      cfg.PlanDriverFor,
+		forgeFactory:    ff,
+		onDecision:      cfg.OnDecision,
+		logger:          logger,
+		nowFn:           nowFn,
+		forgeClients:    make(map[string]forge.Client),
+		firstUndeployed: make(map[string]time.Time),
 	}, nil
 }
 
@@ -331,16 +333,33 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			}
 		}
 		if lastDeployed == head.SHA {
+			tr.mu.Lock()
+			delete(tr.firstUndeployed, target.Name)
+			tr.mu.Unlock()
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "already deployed"}
 			tr.record(rec)
 			return rec, nil
 		}
-		newest, oldest, err := walkSettleSpan(ctx, fc, head.SHA, lastDeployed)
+		newest, oldest, truncated, err := walkSettleSpan(ctx, fc, head.SHA, lastDeployed)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
 			tr.record(rec)
 			return rec, err
 		}
+		tr.mu.Lock()
+		if truncated {
+			// Retain earliest observed timestamp when history exceeds the walk cap
+			// so continuous merges cannot move the cap forward and mature repos
+			// can still bootstrap.
+			if prev, ok := tr.firstUndeployed[target.Name]; ok && prev.Before(oldest) {
+				oldest = prev
+			} else {
+				tr.firstUndeployed[target.Name] = oldest
+			}
+		} else {
+			delete(tr.firstUndeployed, target.Name)
+		}
+		tr.mu.Unlock()
 		repos = []policy.RepoChange{{
 			Name:            fcfg.Owner + "/" + fcfg.Repo,
 			LastDeployedSHA: lastDeployed,
@@ -550,18 +569,18 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	return rec, nil
 }
 
-func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string) (newest, oldest time.Time, err error) {
+func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string) (newest, oldest time.Time, truncated bool, err error) {
 	cursor := headSHA
 	visited := map[string]bool{}
 	foundBoundary := false
 	for page := range maxSettlePages {
 		commits, cerr := fc.Commits(ctx, cursor, settleCommitPageLen)
 		if cerr != nil {
-			return time.Time{}, time.Time{}, fmt.Errorf("commits unavailable: %w", cerr)
+			return time.Time{}, time.Time{}, false, fmt.Errorf("commits unavailable: %w", cerr)
 		}
 		if len(commits) == 0 {
 			if page == 0 {
-				return time.Time{}, time.Time{}, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+				return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
 			}
 			break
 		}
@@ -577,7 +596,7 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 				break
 			}
 			if c.CommittedAt.IsZero() {
-				return time.Time{}, time.Time{}, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
+				return time.Time{}, time.Time{}, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
 			}
 			ts := c.CommittedAt.UTC()
 			if page == 0 && i == 0 {
@@ -600,15 +619,18 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 		if !progressed || visited[last.ParentSHAs[0]] {
 			break
 		}
+		if page == maxSettlePages-1 {
+			return newest, oldest, true, nil
+		}
 		cursor = last.ParentSHAs[0]
 	}
 	if newest.IsZero() {
-		return time.Time{}, time.Time{}, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
 	}
 	if !foundBoundary {
-		return time.Time{}, time.Time{}, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
+		return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
 	}
-	return newest, oldest, nil
+	return newest, oldest, false, nil
 }
 
 // planContentDigest hashes pins, stages, and the full canonical resource union

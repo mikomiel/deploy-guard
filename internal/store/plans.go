@@ -84,6 +84,18 @@ func (s *Store) SavePlan(ctx context.Context, p SavedPlan) error {
 	now := normalizeNow(p.RecordedAt)
 	ts := now.Format(fixedTimeLayout)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		var curPins, curStages, curRes string
+		qErr := tx.QueryRowContext(
+			ctx,
+			s.rebind("SELECT pins_json, stages_json, resources_json FROM saved_plans WHERE target_key = ? AND ref = ?"),
+			p.TargetKey, p.Ref,
+		).Scan(&curPins, &curStages, &curRes)
+		if qErr == nil && curPins == string(pinsJSON) && curStages == string(stagesJSON) && curRes == resJSON {
+			return nil
+		}
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return fmt.Errorf("check existing plan (%s, %s): %w", p.TargetKey, p.Ref, qErr)
+		}
 		if _, err := s.wal.Append(ctx, wal.Event{
 			Time:      now,
 			Kind:      wal.EventSavePlan,
