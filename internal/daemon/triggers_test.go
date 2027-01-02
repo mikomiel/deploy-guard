@@ -1150,4 +1150,30 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if ncRec, ncErr := trNoCap.PollOnce(ctx, noCapTarget); ncErr == nil || ncRec.Decision != daemon.DecisionDefer {
 		t.Fatalf("capped first-deploy without max_delay = (%+v, %v), want defer+err", ncRec, ncErr)
 	}
+
+	// 13. Capped first-deploy with max_delay_seconds=600 and fetched span now-400s..now-301s
+	// must NOT admit on ordinary settle while parents remain unfetched.
+	pfYoungCap := &pagingFakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: "ffffffffffffffffffffffffffffffffffffffff"},
+		summary: forge.CheckSummary{Ref: "ffffffffffffffffffffffffffffffffffffffff", Verdict: contract.VerdictPass},
+		now:     now.Add(-300 * time.Second),
+	}
+	youngCapTarget := config.TargetConfig{
+		Name: "svc-youngcap", DriverCommand: "/usr/libexec/deploy-guard/drivers/yc", Resources: []string{"host:yc.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 100000},
+		},
+	}
+	trYC, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{youngCapTarget}, Enqueuer: mbSt, StateStore: mbSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pfYoungCap, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ycRec, ycErr := trYC.PollOnce(ctx, youngCapTarget); ycErr != nil || ycRec.Decision != daemon.DecisionDefer {
+		t.Fatalf("capped first-deploy before max_delay = (%+v, %v), want defer", ycRec, ycErr)
+	}
 }

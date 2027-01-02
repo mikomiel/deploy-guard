@@ -355,13 +355,14 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 		tr.mu.Lock()
 		if truncated {
 			// Retain earliest observed timestamp when history exceeds the walk cap
-			// so continuous merges cannot move the cap forward and mature repos
-			// can still bootstrap.
+			// so continuous merges cannot move the cap forward, and set newest = now
+			// so ordinary settle readiness cannot fire while parents remain unfetched.
 			if prev, ok := tr.firstUndeployed[target.Name]; ok && prev.Before(oldest) {
 				oldest = prev
 			} else {
 				tr.firstUndeployed[target.Name] = oldest
 			}
+			newest = now
 		} else {
 			delete(tr.firstUndeployed, target.Name)
 		}
