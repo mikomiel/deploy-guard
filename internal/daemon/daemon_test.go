@@ -174,7 +174,25 @@ func TestRunDaemonLockAndReattachOnRestart(t *testing.T) {
 		t.Fatalf("first daemon shutdown err = %v, want nil", err)
 	}
 
-	// Restart daemon: it must reattach and finish reqID without launching a second run.
+	// Failing OnReady after reattaching must return promptly, drain watchers,
+	// release daemon.lock, and leave the detached scope running for the next daemon.
+	readyBoom := errors.New("onReady failed")
+	if err := daemon.RunDaemon(context.Background(), daemon.RunOptions{
+		ConfigPath:        cfgPath,
+		SupervisorCommand: exe,
+		SupervisorArgs:    []string{"-test.run=^TestDaemonSupervisorHelper$"},
+		SupervisorEnv:     []string{"DEPLOY_GUARD_SUP_HELPER=1"},
+		Backend:           scope.BackendProcessGroup,
+		PollInterval:      25 * time.Millisecond,
+		Logger:            logger,
+		OnReady: func(context.Context, config.Config, *daemon.Coordinator, *store.Store, *wal.Log, *daemon.ConfigResolver) error {
+			return readyBoom
+		},
+	}); !errors.Is(err, readyBoom) {
+		t.Fatalf("RunDaemon(failing OnReady) err = %v, want readyBoom", err)
+	}
+
+	// Restart daemon: it must reacquire daemon.lock, reattach, and finish reqID without launching a second run.
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	finishedCh := make(chan struct{}, 1)

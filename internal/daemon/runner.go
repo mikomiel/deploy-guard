@@ -170,31 +170,14 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 		return fmt.Errorf("init coordinator: %w", err)
 	}
 
-	watchCtx, cancelWatch := context.WithCancel(ctx)
-	defer func() {
-		cancelWatch()
-		coord.Wait()
-	}()
-
+	var onReady func(context.Context) error
 	if opts.OnReady != nil {
-		for {
-			err := coord.Reconcile(watchCtx)
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, errReconcileStale) || watchCtx.Err() != nil {
-				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-					return nil
-				}
-				return err
-			}
-		}
-		if err := opts.OnReady(watchCtx, cfg, coord, st, walLog, resolver); err != nil {
-			return err
+		onReady = func(readyCtx context.Context) error {
+			return opts.OnReady(readyCtx, cfg, coord, st, walLog, resolver)
 		}
 	}
 
-	runErr := coord.Run(watchCtx)
+	runErr := coord.RunWithReady(ctx, onReady)
 	if runErr != nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
 		return nil
 	}

@@ -742,7 +742,15 @@ func (c *Coordinator) Wait() {
 	c.wg.Wait()
 }
 
+// Run reconciles once and drives the coordinator loop until ctx is canceled.
 func (c *Coordinator) Run(ctx context.Context) error {
+	return c.RunWithReady(ctx, nil)
+}
+
+// RunWithReady reconciles under one shared cancelable watcher context, invokes
+// onReady once reconciled, and drives the coordinator loop. Every exit path
+// cancels and drains all started watchers before returning.
+func (c *Coordinator) RunWithReady(ctx context.Context, onReady func(context.Context) error) error {
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	c.mu.Lock()
 	c.runCtx = watchCtx
@@ -762,6 +770,12 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			break
 		}
 		if !errors.Is(err, errReconcileStale) || watchCtx.Err() != nil {
+			return err
+		}
+	}
+
+	if onReady != nil {
+		if err := onReady(watchCtx); err != nil {
 			return err
 		}
 	}
