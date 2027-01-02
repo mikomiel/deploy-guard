@@ -78,25 +78,28 @@ type TriggerConfig struct {
 
 // TriggerRunner polls forge_poll and periodic_plan targets and enqueues work
 // deterministically without stopping the daemon on transient target errors.
-type firstSeenEntry struct {
-	repo string
-	head string
-	at   time.Time
+type settleOriginStore interface {
+	GetSettleOrigin(ctx context.Context, targetKey string) (store.SettleOrigin, bool, error)
+	SaveSettleOrigin(ctx context.Context, o store.SettleOrigin) error
+	ClearSettleOrigin(ctx context.Context, targetKey string) error
+}
+
+type compareStatusReader interface {
+	CompareStatus(ctx context.Context, base, head string) (string, error)
 }
 
 type TriggerRunner struct {
-	targets         []config.TargetConfig
-	enqueuer        Enqueuer
-	stateStore      TriggerStateStore
-	planStore       TriggerPlanStore
-	planDriver      func(string) (driver.Driver, error)
-	forgeFactory    func(config.ForgeConfig) (forge.Client, error)
-	onDecision      func(DecisionRecord)
-	logger          *slog.Logger
-	nowFn           func() time.Time
-	mu              sync.Mutex
-	forgeClients    map[string]forge.Client
-	firstUndeployed map[string]firstSeenEntry
+	targets      []config.TargetConfig
+	enqueuer     Enqueuer
+	stateStore   TriggerStateStore
+	planStore    TriggerPlanStore
+	planDriver   func(string) (driver.Driver, error)
+	forgeFactory func(config.ForgeConfig) (forge.Client, error)
+	onDecision   func(DecisionRecord)
+	logger       *slog.Logger
+	nowFn        func() time.Time
+	mu           sync.Mutex
+	forgeClients map[string]forge.Client
 }
 
 // NewTriggerRunner constructs a TriggerRunner for targets declaring a trigger.
@@ -143,17 +146,16 @@ func NewTriggerRunner(cfg TriggerConfig) (*TriggerRunner, error) {
 		}
 	}
 	return &TriggerRunner{
-		targets:         active,
-		enqueuer:        cfg.Enqueuer,
-		stateStore:      stateStore,
-		planStore:       planStore,
-		planDriver:      cfg.PlanDriverFor,
-		forgeFactory:    ff,
-		onDecision:      cfg.OnDecision,
-		logger:          logger,
-		nowFn:           nowFn,
-		forgeClients:    make(map[string]forge.Client),
-		firstUndeployed: make(map[string]firstSeenEntry),
+		targets:      active,
+		enqueuer:     cfg.Enqueuer,
+		stateStore:   stateStore,
+		planStore:    planStore,
+		planDriver:   cfg.PlanDriverFor,
+		forgeFactory: ff,
+		onDecision:   cfg.OnDecision,
+		logger:       logger,
+		nowFn:        nowFn,
+		forgeClients: make(map[string]forge.Client),
 	}, nil
 }
 
@@ -344,9 +346,11 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			}
 		}
 		if lastDeployed == head.SHA {
-			tr.mu.Lock()
-			delete(tr.firstUndeployed, target.Name)
-			tr.mu.Unlock()
+			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
+				tr.record(rec)
+				return rec, err
+			}
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "already deployed"}
 			tr.record(rec)
 			return rec, nil
@@ -358,29 +362,31 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			return rec, err
 		}
 		if empty {
-			tr.mu.Lock()
-			delete(tr.firstUndeployed, target.Name)
-			tr.mu.Unlock()
+			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
+				tr.record(rec)
+				return rec, err
+			}
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "no undeployed commits"}
 			tr.record(rec)
 			return rec, nil
 		}
 		repoKey := fcfg.Owner + "/" + fcfg.Repo + "#" + fcfg.Branch
-		tr.mu.Lock()
 		if truncated {
-			// Retain earliest observed timestamp only when repo/branch match and
-			// continuity from the prior head is proven in the returned commit page,
-			// so a force-push before first deploy cannot carry over a stale timestamp.
-			prev, ok := tr.firstUndeployed[target.Name]
-			if ok && prev.repo == repoKey && (prev.head == head.SHA || seenSHAs[prev.head]) && prev.at.Before(oldest) {
-				oldest = prev.at
+			oldest, err = tr.resolveSettleOrigin(ctx, fc, target.Name, repoKey, head.SHA, oldest, seenSHAs)
+			if err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
+				tr.record(rec)
+				return rec, err
 			}
-			tr.firstUndeployed[target.Name] = firstSeenEntry{repo: repoKey, head: head.SHA, at: oldest}
 			newest = now
 		} else {
-			delete(tr.firstUndeployed, target.Name)
+			if err := tr.clearSettleOrigin(ctx, target.Name); err != nil {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: "clear settle origin failed: " + err.Error()}
+				tr.record(rec)
+				return rec, err
+			}
 		}
-		tr.mu.Unlock()
 		repos = []policy.RepoChange{{
 			Name:            fcfg.Owner + "/" + fcfg.Repo,
 			LastDeployedSHA: lastDeployed,
@@ -639,6 +645,69 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionEnqueue, Reason: "enqueued request " + res.Request.ID}
 	tr.record(rec)
 	return rec, nil
+}
+
+func (tr *TriggerRunner) clearSettleOrigin(ctx context.Context, target string) error {
+	ost, ok := tr.stateStore.(settleOriginStore)
+	if !ok {
+		return nil
+	}
+	return ost.ClearSettleOrigin(ctx, target)
+}
+
+func (tr *TriggerRunner) resolveSettleOrigin(ctx context.Context, fc forge.Client, target, repoKey, headSHA string, oldest time.Time, seenSHAs map[string]bool) (time.Time, error) {
+	ost, ok := tr.stateStore.(settleOriginStore)
+	if !ok {
+		return time.Time{}, errors.New("state store lacks durable settle origin persistence")
+	}
+	prev, exists, err := ost.GetSettleOrigin(ctx, target)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read settle origin: %w", err)
+	}
+	if !exists || prev.Repo != repoKey {
+		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {
+			return time.Time{}, fmt.Errorf("save settle origin: %w", err)
+		}
+		return oldest, nil
+	}
+	continuous := prev.HeadSHA == headSHA || seenSHAs[prev.HeadSHA]
+	if !continuous {
+		csr, ok := fc.(compareStatusReader)
+		if !ok {
+			return time.Time{}, fmt.Errorf("settle origin continuity unknown for %s (previous head %s)", headSHA, prev.HeadSHA)
+		}
+		status, cerr := csr.CompareStatus(ctx, prev.HeadSHA, headSHA)
+		if cerr != nil {
+			if errors.Is(cerr, forge.ErrNotFound) {
+				if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {
+					return time.Time{}, fmt.Errorf("reset settle origin: %w", err)
+				}
+				return oldest, nil
+			}
+			return time.Time{}, fmt.Errorf("settle origin continuity unavailable: %w", cerr)
+		}
+		switch status {
+		case "ahead":
+			continuous = true
+		case "behind", "diverged":
+			if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: oldest}); err != nil {
+				return time.Time{}, fmt.Errorf("reset settle origin: %w", err)
+			}
+			return oldest, nil
+		default:
+			return time.Time{}, fmt.Errorf("settle origin continuity invalid status %q", status)
+		}
+	}
+	origin := oldest
+	if prev.OriginAt.Before(origin) {
+		origin = prev.OriginAt
+	}
+	if prev.HeadSHA != headSHA || !origin.Equal(prev.OriginAt) {
+		if err := ost.SaveSettleOrigin(ctx, store.SettleOrigin{TargetKey: target, Repo: repoKey, HeadSHA: headSHA, OriginAt: origin}); err != nil {
+			return time.Time{}, fmt.Errorf("update settle origin: %w", err)
+		}
+	}
+	return origin, nil
 }
 
 type commitComparer interface {

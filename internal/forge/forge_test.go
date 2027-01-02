@@ -494,6 +494,14 @@ func TestCompareCommits(t *testing.T) {
 			t.Fatalf("bad compare %s err = %v, want ErrBadSchema", bad, err)
 		}
 	}
+	body = `{"status":"ahead"}`
+	if st, err := c.CompareStatus(context.Background(), shaA, shaB); err != nil || st != "ahead" {
+		t.Fatalf("CompareStatus = (%q, %v), want ahead", st, err)
+	}
+	body = `{"status":"bogus"}`
+	if _, err := c.CompareStatus(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("bad CompareStatus err = %v, want ErrBadSchema", err)
+	}
 }
 
 func TestCommitsRequiresExplicitParents(t *testing.T) {

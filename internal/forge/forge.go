@@ -390,6 +390,26 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 	}
 }
 
+// CompareStatus returns the forge compare relationship ("ahead", "behind",
+// "identical", or "diverged") from base to head.
+func (c *httpClient) CompareStatus(ctx context.Context, base, head string) (string, error) {
+	if !validSHA(base) || !validSHA(head) {
+		return "", ErrInvalidRef
+	}
+	var raw struct {
+		Status string `json:"status"`
+	}
+	if err := c.getJSON(ctx, c.repoBase+"/compare/"+base+"..."+head, &raw); err != nil {
+		return "", err
+	}
+	switch raw.Status {
+	case "ahead", "behind", "identical", "diverged":
+		return raw.Status, nil
+	default:
+		return "", ErrBadSchema
+	}
+}
+
 // CompareCommits returns the commits reachable from head that are not
 // reachable from base (Ancestors(head) \ Ancestors(base)) via the forge
 // compare endpoint. It fails closed if the response omits commits or truncates

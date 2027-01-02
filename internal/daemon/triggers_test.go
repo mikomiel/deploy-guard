@@ -26,6 +26,18 @@ type fakeForge struct {
 	summaryErr error
 	commits    []forge.CommitInfo
 	commitsErr error
+	cmpStatus  string
+	cmpErr     error
+}
+
+func (f *fakeForge) CompareStatus(context.Context, string, string) (string, error) {
+	if f.cmpErr != nil {
+		return "", f.cmpErr
+	}
+	if f.cmpStatus != "" {
+		return f.cmpStatus, nil
+	}
+	return "diverged", nil
 }
 
 func (f *fakeForge) BranchHead(context.Context, string) (forge.BranchHead, error) {
@@ -1266,10 +1278,11 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatalf("merge page with earlier external parent = (%+v, %v), want defer+err", extRec, extErr)
 	}
 
-	// 13c. Force-push to an unrelated truncated head before first deploy must
-	// reset retained firstUndeployed timestamp instead of firing max_delay early.
+	// 13c. Durable settle origin: force-push resets origin, transient compare
+	// error defers without overwriting, restart + ahead compare preserve origin.
 	const fpOld = "1616161616161616161616161616161616161616"
 	const fpNew = "1717171717171717171717171717171717171717"
+	const fpAhead = "1919191919191919191919191919191919191919"
 	const fpExt = "1818181818181818181818181818181818181818"
 	fpTarget := config.TargetConfig{
 		Name: "svc-fp", DriverCommand: "/usr/libexec/deploy-guard/drivers/fp", Resources: []string{"host:fp.example.test"},
@@ -1279,9 +1292,10 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		},
 	}
 	fpFF := &fakeForge{
-		head:    forge.BranchHead{Branch: "main", SHA: fpOld},
-		summary: forge.CheckSummary{Ref: fpOld, Verdict: contract.VerdictPass},
-		commits: []forge.CommitInfo{{SHA: fpOld, CommittedAt: now.Add(-590 * time.Second), ParentSHAs: []string{fpExt}}},
+		head:      forge.BranchHead{Branch: "main", SHA: fpOld},
+		summary:   forge.CheckSummary{Ref: fpOld, Verdict: contract.VerdictPass},
+		commits:   []forge.CommitInfo{{SHA: fpOld, CommittedAt: now.Add(-590 * time.Second), ParentSHAs: []string{fpExt}}},
+		cmpStatus: "diverged",
 	}
 	trFP, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{fpTarget}, Enqueuer: mbSt, StateStore: mbSt,
@@ -1294,12 +1308,40 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	if r, err := trFP.PollOnce(ctx, fpTarget); err != nil || r.Decision != daemon.DecisionDefer {
 		t.Fatalf("fp initial = (%+v, %v), want defer", r, err)
 	}
+	// Transient compare error must defer without overwriting origin.
 	fpFF.head = forge.BranchHead{Branch: "main", SHA: fpNew}
 	fpFF.summary = forge.CheckSummary{Ref: fpNew, Verdict: contract.VerdictPass}
 	fpFF.commits = []forge.CommitInfo{{SHA: fpNew, CommittedAt: now.Add(-10 * time.Second), ParentSHAs: []string{fpExt}}}
+	fpFF.cmpErr = forge.ErrUnavailable
+	if r, err := trFP.PollOnce(ctx, fpTarget); err == nil || r.Decision != daemon.DecisionDefer {
+		t.Fatalf("transient compare = (%+v, %v), want defer+err", r, err)
+	}
+	if orig, ok, oErr := mbSt.GetSettleOrigin(ctx, fpTarget.Name); oErr != nil || !ok || orig.HeadSHA != fpOld {
+		t.Fatalf("transient error overwrote settle origin: (%+v, %v, %v)", orig, ok, oErr)
+	}
+	// Diverged force-push resets origin cleanly.
+	fpFF.cmpErr = nil
+	fpFF.cmpStatus = "diverged"
 	now = now.Add(20 * time.Second)
 	if r, err := trFP.PollOnce(ctx, fpTarget); err != nil || r.Decision != daemon.DecisionDefer {
 		t.Fatalf("force-pushed unrelated head reused stale max_delay = (%+v, %v), want defer", r, err)
+	}
+	// Restart (new TriggerRunner over same store) + ahead compare retains origin and fires cap.
+	fpFF.head = forge.BranchHead{Branch: "main", SHA: fpAhead}
+	fpFF.summary = forge.CheckSummary{Ref: fpAhead, Verdict: contract.VerdictPass}
+	fpFF.commits = []forge.CommitInfo{{SHA: fpAhead, CommittedAt: now.Add(-1 * time.Second), ParentSHAs: []string{fpExt}}}
+	fpFF.cmpStatus = "ahead"
+	now = now.Add(600 * time.Second)
+	trFP2, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{fpTarget}, Enqueuer: mbSt, StateStore: mbSt,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return fpFF, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := trFP2.PollOnce(ctx, fpTarget); err != nil || r.Decision != daemon.DecisionEnqueue {
+		t.Fatalf("restarted ahead compare lost settle origin = (%+v, %v), want enqueue", r, err)
 	}
 
 	// 14. Shared ancestor P of lastDeployed L and side-branch U must be excluded from Ancestors(head) \ Ancestors(L).

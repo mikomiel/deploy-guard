@@ -255,7 +255,8 @@ func PlanReconciliation(events []Event, db []DBSnapshot, liveScopes map[string]b
 			return nil, fmt.Errorf("%w: got %d after %d", ErrSequenceMismatch, ev.Seq, prevSeq)
 		}
 		prevSeq = ev.Seq
-		if ev.Kind == EventRecordHold || ev.Kind == EventClearHold || ev.Kind == EventSavePlan {
+		if ev.Kind == EventRecordHold || ev.Kind == EventClearHold || ev.Kind == EventSavePlan ||
+			ev.Kind == EventSettleOrigin || ev.Kind == EventClearSettleOrigin {
 			continue
 		}
 

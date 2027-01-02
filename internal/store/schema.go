@@ -95,6 +95,12 @@ var schemaStatements = []string{
 		deploy_ref TEXT NOT NULL,
 		terminal_seq BIGINT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS settle_origins (
+		target_key TEXT PRIMARY KEY,
+		repo TEXT NOT NULL,
+		head_sha TEXT NOT NULL,
+		origin_at TEXT NOT NULL
+	)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_state_prio ON requests(state, priority, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_requests_join ON requests(join_key, state, created_seq)`,
 	`CREATE INDEX IF NOT EXISTS idx_reservations_request ON reservations(request_id)`,

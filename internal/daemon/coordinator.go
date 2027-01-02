@@ -1423,6 +1423,34 @@ func (c *Coordinator) GetPlan(ctx context.Context, targetKey, ref string) (store
 	return p, found, err
 }
 
+// GetSettleOrigin reads the durable truncated-bootstrap settle origin for targetKey.
+func (c *Coordinator) GetSettleOrigin(ctx context.Context, targetKey string) (store.SettleOrigin, bool, error) {
+	var (
+		o     store.SettleOrigin
+		found bool
+	)
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		o, found, qErr = s.GetSettleOrigin(ctx, targetKey)
+		return qErr
+	})
+	return o, found, err
+}
+
+// SaveSettleOrigin persists a truncated-bootstrap settle origin via the active Store.
+func (c *Coordinator) SaveSettleOrigin(ctx context.Context, o store.SettleOrigin) error {
+	return c.withHealthyStore(func(s *store.Store) error {
+		return s.SaveSettleOrigin(ctx, o)
+	})
+}
+
+// ClearSettleOrigin clears any persisted settle origin for targetKey via the active Store.
+func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) error {
+	return c.withHealthyStore(func(s *store.Store) error {
+		return s.ClearSettleOrigin(ctx, targetKey)
+	})
+}
+
 // GetByCallerKey reads a caller-keyed request from the active reconciled Store.
 func (c *Coordinator) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error) {
 	var (
