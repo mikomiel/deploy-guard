@@ -36,7 +36,7 @@ Never rewrite an entry: supersede it with a new one.
 ## WHY-004: Atomic whole-chain sorted resource reservations with no TTL
 
 - **Status:** active, 2026-12-30
-- **Decision:** Reserve all target and shared resources (e.g. `controller-venv:<host>`) atomically in canonical sorted order before start, held until terminal state with no TTL. Split contention into `BUSY_RETRYABLE` and `FOREIGN_MARKER_HELD`. Contracts in force (`internal/contract`, `internal/store`); runtime reporting planned (issue #4). The unused bootstrap `examples/deploy-guard.example.yaml` still carries a stale `lease_ttl` field pending removal.
+- **Decision:** Reserve all target and shared resources (e.g. `controller-venv:<host>`) atomically in canonical sorted order before start, held until terminal state with no TTL. Split contention into `BUSY_RETRYABLE` and `FOREIGN_MARKER_HELD`. Contracts in force (`internal/contract`, `internal/store`); runtime reporting implemented (`internal/api`, `cmd/deploy-guard`). The bootstrap YAML example carrying `lease_ttl` was removed by `WHY-020`.
 - **Why:** Sorted locking prevents partial overlap and deadlocks; non-expiring holds stop slow runs from losing locks.
 - **Rejected:** TTL/heartbeat auto-release (`WONT-003`); one generic busy code.
 - **Evidence:** [types.go](../../internal/contract/types.go), [claim.go](../../internal/store/claim.go), PRs #14, #23; issues #2, #4.
@@ -170,7 +170,7 @@ Never rewrite an entry: supersede it with a new one.
 
 ## WHY-019: Temporary auto-merge of product code until v0.2.0
 
-- **Status:** active, 2027-01-01
+- **Status:** retired (removed ahead of `v0.2.0` release), 2027-01-02
 - **Decision:** Make a time-limited exception to `WHY-016`: `cmd/**`, `internal/**` and `examples/*.toml` are eligible for automatic merge after green required checks and an exact-head app approval. Build and release files, workflows, scripts, `go.mod`, policy, security documents, `docs/decisions/`, release PRs and fork PRs still require a human maintainer merge. The change that removes the exception restores the `WHY-016` list.
 - **Why:** The first runnable daemon path is many small code changes, and a human merge of each one stalls the work. A release still needs a maintainer merge of the release PR.
 - **Rejected:** A permanent exception; auto-merge of `scripts/**`, `.github/**` or `go.mod`, which control the checks and the dependencies.

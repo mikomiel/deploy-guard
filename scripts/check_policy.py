@@ -33,35 +33,28 @@ expected_ordinary = {
     "CHANGELOG.md",
     "docs/*.md",
     "examples/*.yaml",
-    "examples/*.toml",
     "skills/deploy-guard/SKILL.md",
-    # Temporary until v0.2.0 is released (WHY-019).
-    "cmd/**",
-    "internal/**",
 }
 assert set(rules.ordinary_paths) == expected_ordinary
 
-# WHY-019: the v0.2.0 release pull request raises this version, so its checks
-# fail until the temporary entries are gone.
 temporary = {"cmd/**", "internal/**", "examples/*.toml"}
-version = json.loads(Path(".release-please-manifest.json").read_text())["."]
-assert tuple(map(int, version.split("."))) < (0, 2, 0) or not temporary & set(
+assert not temporary & set(
     rules.ordinary_paths
-), "v0.2.0: remove the temporary merge paths of WHY-019"
+), "temporary merge paths of WHY-019 must remain removed"
 
 for path in (
     "README.md",
     "CHANGELOG.md",
     "docs/architecture.md",
     "examples/deploy-guard.example.yaml",
-    "examples/deploy-guard.example.toml",
     "skills/deploy-guard/SKILL.md",
-    "cmd/deploy-guard/main.go",
-    "internal/buildinfo/version.go",
 ):
     assert policy.ordinary(path, rules), path
 
 for path in (
+    "cmd/deploy-guard/main.go",
+    "internal/buildinfo/version.go",
+    "examples/deploy-guard.example.toml",
     "internals/x.go",
     "docs/decisions/WHY-WE-DO-IT.md",
     "Dockerfile",
