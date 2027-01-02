@@ -443,3 +443,35 @@ func TestTransportErrorScrubsProxyUserinfoAndUsesTokenFunc(t *testing.T) {
 		t.Fatalf("tokenFunc error not scrubbed cleanly: %v", err)
 	}
 }
+
+func TestCompareCommits(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/compare/"+shaA+"..."+shaB) {
+			http.NotFound(w, r)
+			return
+		}
+		wri(w, 200, body)
+	}))
+	defer srv.Close()
+
+	c, err := NewGitHubClient(Config{BaseURL: srv.URL, Owner: "org", Repo: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = fmt.Sprintf(`{"total_commits":1,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[{"sha":"%s"}]}]}`, shaB, shaA)
+	got, err := c.CompareCommits(context.Background(), shaA, shaB)
+	if err != nil || len(got) != 1 || got[0].SHA != shaB {
+		t.Fatalf("CompareCommits = (%+v, %v), want [%s]", got, err, shaB)
+	}
+	// Truncated total_commits must fail closed.
+	body = fmt.Sprintf(`{"total_commits":2,"commits":[{"sha":"%s","commit":{"committer":{"date":"2026-01-02T00:00:00Z"}},"parents":[]}]}`, shaB)
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("truncated CompareCommits err = %v, want ErrUnavailable", err)
+	}
+	// Missing commits array fails closed.
+	body = `{"total_commits":0}`
+	if _, err := c.CompareCommits(context.Background(), shaA, shaB); !errors.Is(err, ErrBadSchema) {
+		t.Fatalf("missing commits err = %v, want ErrBadSchema", err)
+	}
+}

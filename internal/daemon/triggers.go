@@ -22,7 +22,6 @@ import (
 const (
 	maxRetryAttempts    = 100
 	settleCommitPageLen = 50
-	maxSettlePages      = 20
 )
 
 // DecisionKind classifies one trigger or pre-run admission decision.
@@ -346,11 +345,19 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 			tr.record(rec)
 			return rec, nil
 		}
-		newest, oldest, truncated, err := walkSettleSpan(ctx, fc, head.SHA, lastDeployed, fcfg.MaxDelaySeconds > 0)
+		newest, oldest, truncated, empty, err := readSettleSpan(ctx, fc, head.SHA, lastDeployed, fcfg.MaxDelaySeconds > 0)
 		if err != nil {
 			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionDefer, Reason: err.Error()}
 			tr.record(rec)
 			return rec, err
+		}
+		if empty {
+			tr.mu.Lock()
+			delete(tr.firstUndeployed, target.Name)
+			tr.mu.Unlock()
+			rec := DecisionRecord{Time: now, Target: target.Name, Ref: head.SHA, Pins: pins, Decision: DecisionSkip, Reason: "no undeployed commits"}
+			tr.record(rec)
+			return rec, nil
 		}
 		tr.mu.Lock()
 		if truncated {
@@ -627,150 +634,47 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	return rec, nil
 }
 
-func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string, allowCappedBootstrap bool) (newest, oldest time.Time, truncated bool, err error) {
-	bySHA := make(map[string]forge.CommitInfo)
-	pagesUsed := 0
-	fetch := func(start string) error {
-		if pagesUsed >= maxSettlePages {
-			return errSettleLimit
-		}
-		pagesUsed++
-		commits, cerr := fc.Commits(ctx, start, settleCommitPageLen)
-		if cerr != nil {
-			return fmt.Errorf("commits unavailable: %w", cerr)
-		}
-		for _, c := range commits {
-			if _, ok := bySHA[c.SHA]; !ok {
-				bySHA[c.SHA] = c
-			}
-		}
-		return nil
-	}
+type commitComparer interface {
+	CompareCommits(ctx context.Context, base, head string) ([]forge.CommitInfo, error)
+}
 
-	if err := fetch(headSHA); err != nil {
-		return time.Time{}, time.Time{}, false, err
-	}
-	if _, ok := bySHA[headSHA]; !ok {
-		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
-	}
-
-	queue := []string{headSHA}
-	queued := map[string]bool{headSHA: true}
-	cand := make(map[string]forge.CommitInfo)
-	foundBoundary := lastDeployed == ""
-	limitHit := false
-
-	for len(queue) > 0 {
-		sha := queue[0]
-		queue = queue[1:]
-		if lastDeployed != "" && sha == lastDeployed {
-			foundBoundary = true
-			continue
-		}
-		c, ok := bySHA[sha]
+// readSettleSpan returns (newest, oldest) over Ancestors(headSHA) \ Ancestors(lastDeployed).
+// When lastDeployed is non-empty, it delegates exact set difference to the forge
+// compare endpoint (no bounded client-side DAG walk). When lastDeployed is empty
+// (first deploy), it inspects one page and flags truncation for capped bootstrap.
+func readSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed string, allowCappedBootstrap bool) (newest, oldest time.Time, truncated, empty bool, err error) {
+	var commits []forge.CommitInfo
+	if lastDeployed != "" {
+		cmp, ok := fc.(commitComparer)
 		if !ok {
-			if limitHit {
-				continue
-			}
-			if ferr := fetch(sha); ferr != nil {
-				if errors.Is(ferr, errSettleLimit) && lastDeployed == "" && allowCappedBootstrap && len(cand) > 0 {
-					limitHit = true
-					continue
-				}
-				return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached): %w", headSHA, lastDeployed, ferr)
-			}
-			c, ok = bySHA[sha]
-			if !ok {
-				return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete: commit %s unavailable", sha)
-			}
+			return time.Time{}, time.Time{}, false, false, fmt.Errorf("forge client lacks CompareCommits for settle boundary %s", lastDeployed)
 		}
-		cand[sha] = c
-		for _, parent := range c.ParentSHAs {
-			if parent == "" || queued[parent] {
-				continue
+		commits, err = cmp.CompareCommits(ctx, lastDeployed, headSHA)
+		if err != nil {
+			return time.Time{}, time.Time{}, false, false, fmt.Errorf("compare commits unavailable: %w", err)
+		}
+		if len(commits) == 0 {
+			return time.Time{}, time.Time{}, false, true, nil
+		}
+	} else {
+		commits, err = fc.Commits(ctx, headSHA, settleCommitPageLen)
+		if err != nil {
+			return time.Time{}, time.Time{}, false, false, fmt.Errorf("commits unavailable: %w", err)
+		}
+		if len(commits) == 0 {
+			return time.Time{}, time.Time{}, false, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
+		}
+		last := commits[len(commits)-1]
+		if len(commits) == settleCommitPageLen && len(last.ParentSHAs) > 0 {
+			if !allowCappedBootstrap {
+				return time.Time{}, time.Time{}, false, false, fmt.Errorf("settle bootstrap incomplete for %s without max_delay_seconds", headSHA)
 			}
-			if lastDeployed != "" && parent == lastDeployed {
-				foundBoundary = true
-				continue
-			}
-			queued[parent] = true
-			queue = append(queue, parent)
+			truncated = true
 		}
 	}
-	if !limitHit && !foundBoundary {
-		return time.Time{}, time.Time{}, false, fmt.Errorf("settle boundary incomplete for %s (last deployed %q not reached)", headSHA, lastDeployed)
-	}
-
-	// Exclude Ancestors(lastDeployed) so shared ancestors reached via a side
-	// branch cannot distort oldest (premature max_delay cap) or newest.
-	// Only run the deployed walk while candidate boundary nodes (nodes in cand
-	// with no path strictly through cand to lastDeployed) remain unresolved, so
-	// linear repos with deep history below lastDeployed never walk to root.
-	deployed := make(map[string]bool)
-	if lastDeployed != "" && !limitHit {
-		reachesL := make(map[string]bool, len(cand))
-		// Mark nodes in cand that have at least one parent == lastDeployed, or
-		// whose parents all stay inside cand reaching lastDeployed.
-		// A node needs deployed-ancestry proof only if it is a candidate leaf
-		// (a node in cand with a missing/root parent other than lastDeployed).
-		unresolved := make(map[string]bool)
-		for sha, c := range cand {
-			if len(c.ParentSHAs) == 0 {
-				unresolved[sha] = true
-				continue
-			}
-			for _, p := range c.ParentSHAs {
-				if p == "" || p == lastDeployed {
-					continue
-				}
-				if _, inCand := cand[p]; !inCand {
-					unresolved[sha] = true
-					break
-				}
-			}
-		}
-		// Any cand node with no direct edge outside cand (aside from L) could
-		// still be an ancestor of L if a side-branch exited through a child of L
-		// or merged past L; if cand has no non-L parent leaves and no node in
-		// cand has a path to a root bypassing L, no ancestor of L can be in cand.
-		_ = reachesL
-		if len(unresolved) > 0 {
-			depQ := []string{lastDeployed}
-			deployed[lastDeployed] = true
-			for len(depQ) > 0 && len(unresolved) > 0 {
-				sha := depQ[0]
-				depQ = depQ[1:]
-				c, ok := bySHA[sha]
-				if !ok {
-					if ferr := fetch(sha); ferr != nil {
-						return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete for %s: %w", lastDeployed, ferr)
-					}
-					c, ok = bySHA[sha]
-					if !ok {
-						return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete: commit %s unavailable", sha)
-					}
-				}
-				for _, parent := range c.ParentSHAs {
-					if parent == "" || deployed[parent] {
-						continue
-					}
-					deployed[parent] = true
-					delete(unresolved, parent)
-					depQ = append(depQ, parent)
-				}
-			}
-			// If depQ exhausted normally, any node still in unresolved is a
-			// genuinely undeployed orphan root (e.g. an unrelated merged history),
-			// so only fetch/limit failures above fail closed.
-		}
-	}
-
-	for sha, c := range cand {
-		if deployed[sha] {
-			continue
-		}
+	for _, c := range commits {
 		if c.CommittedAt.IsZero() {
-			return time.Time{}, time.Time{}, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
+			return time.Time{}, time.Time{}, false, false, fmt.Errorf("undeployed commit timestamp missing for %s", c.SHA)
 		}
 		ts := c.CommittedAt.UTC()
 		if newest.IsZero() {
@@ -785,13 +689,5 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			}
 		}
 	}
-	if newest.IsZero() {
-		return time.Time{}, time.Time{}, false, fmt.Errorf("settle commit timestamp unavailable for %s", headSHA)
-	}
-	if limitHit {
-		return newest, oldest, true, nil
-	}
-	return newest, oldest, false, nil
+	return newest, oldest, truncated, false, nil
 }
-
-var errSettleLimit = errors.New("settle walk page limit reached")

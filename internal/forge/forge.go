@@ -390,6 +390,57 @@ func (c *httpClient) Commits(ctx context.Context, ref string, limit int) ([]Comm
 	}
 }
 
+// CompareCommits returns the commits reachable from head that are not
+// reachable from base (Ancestors(head) \ Ancestors(base)) via the forge
+// compare endpoint. It fails closed if the response omits commits or truncates
+// total_commits.
+func (c *httpClient) CompareCommits(ctx context.Context, base, head string) ([]CommitInfo, error) {
+	if !validSHA(base) || !validSHA(head) {
+		return nil, ErrInvalidRef
+	}
+	var raw struct {
+		TotalCommits *int `json:"total_commits"`
+		Commits      []struct {
+			SHA    string `json:"sha"`
+			Commit struct {
+				Committer struct {
+					Date string `json:"date"`
+				} `json:"committer"`
+			} `json:"commit"`
+			Parents []struct {
+				SHA string `json:"sha"`
+			} `json:"parents"`
+		} `json:"commits"`
+	}
+	if err := c.getJSON(ctx, c.repoBase+"/compare/"+base+"..."+head, &raw); err != nil {
+		return nil, err
+	}
+	if raw.Commits == nil {
+		return nil, ErrBadSchema
+	}
+	if raw.TotalCommits != nil && *raw.TotalCommits != len(raw.Commits) {
+		return nil, fmt.Errorf("%w: compare truncated (%d of %d commits)", ErrUnavailable, len(raw.Commits), *raw.TotalCommits)
+	}
+	seen := make(map[string]bool, len(raw.Commits))
+	out := make([]CommitInfo, 0, len(raw.Commits))
+	for _, it := range raw.Commits {
+		ts, err := time.Parse(time.RFC3339Nano, it.Commit.Committer.Date)
+		if !validSHA(it.SHA) || err != nil || seen[it.SHA] {
+			return nil, ErrBadSchema
+		}
+		seen[it.SHA] = true
+		ps := make([]string, len(it.Parents))
+		for i, p := range it.Parents {
+			if !validSHA(p.SHA) {
+				return nil, ErrBadSchema
+			}
+			ps[i] = p.SHA
+		}
+		out = append(out, CommitInfo{it.SHA, ts.UTC(), ps})
+	}
+	return out, nil
+}
+
 func (c *httpClient) paginate(chkState bool, step func(page int) (int, string, int, error)) error {
 	var expTot, seen int
 	var expState string

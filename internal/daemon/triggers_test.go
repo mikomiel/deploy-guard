@@ -37,6 +37,52 @@ func (f *fakeForge) Commits(context.Context, string, int) ([]forge.CommitInfo, e
 func (f *fakeForge) CheckVerdict(context.Context, string) (forge.CheckSummary, error) {
 	return f.summary, f.summaryErr
 }
+func (f *fakeForge) CompareCommits(_ context.Context, base, head string) ([]forge.CommitInfo, error) {
+	if f.commitsErr != nil {
+		return nil, f.commitsErr
+	}
+	if len(f.commits) == 0 {
+		return nil, nil
+	}
+	bySHA := make(map[string]forge.CommitInfo, len(f.commits))
+	for _, c := range f.commits {
+		bySHA[c.SHA] = c
+	}
+	// Exact Ancestors(head) \ Ancestors(base) over the in-memory fixture graph.
+	dep := map[string]bool{base: true}
+	depQ := []string{base}
+	for len(depQ) > 0 {
+		s := depQ[0]
+		depQ = depQ[1:]
+		for _, p := range bySHA[s].ParentSHAs {
+			if p != "" && !dep[p] {
+				dep[p] = true
+				depQ = append(depQ, p)
+			}
+		}
+	}
+	var out []forge.CommitInfo
+	seen := map[string]bool{}
+	q := []string{head}
+	for len(q) > 0 {
+		s := q[0]
+		q = q[1:]
+		if seen[s] || dep[s] {
+			continue
+		}
+		seen[s] = true
+		c, ok := bySHA[s]
+		if !ok {
+			if s == head {
+				return nil, forge.ErrUnavailable
+			}
+			continue
+		}
+		out = append(out, c)
+		q = append(q, c.ParentSHAs...)
+	}
+	return out, nil
+}
 
 type fakePlanDriver struct {
 	resp driver.Response
@@ -372,11 +418,11 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 60},
 		},
 	}
-	// History does not contain missingBoundary -> fail closed (defer + error).
+	// 1. History does not contain missingBoundary -> CompareCommits returns ErrUnavailable -> defer+error.
 	ff := &fakeForge{
-		head:    forge.BranchHead{Branch: "main", SHA: sha},
-		summary: forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass},
-		commits: []forge.CommitInfo{{SHA: sha, CommittedAt: now.Add(-10 * time.Second)}},
+		head:       forge.BranchHead{Branch: "main", SHA: sha},
+		summary:    forge.CheckSummary{Ref: sha, Verdict: contract.VerdictPass},
+		commitsErr: forge.ErrUnavailable,
 	}
 	trTrunc, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
 		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
@@ -1268,6 +1314,38 @@ func (f *pagedGraphForge) Commits(_ context.Context, start string, limit int) ([
 			break
 		}
 		cur = c.ParentSHAs[0]
+	}
+	return out, nil
+}
+func (f *pagedGraphForge) CompareCommits(_ context.Context, base, head string) ([]forge.CommitInfo, error) {
+	dep := map[string]bool{base: true}
+	depQ := []string{base}
+	for len(depQ) > 0 {
+		s := depQ[0]
+		depQ = depQ[1:]
+		for _, p := range f.graph[s].ParentSHAs {
+			if p != "" && !dep[p] {
+				dep[p] = true
+				depQ = append(depQ, p)
+			}
+		}
+	}
+	var out []forge.CommitInfo
+	seen := map[string]bool{}
+	q := []string{head}
+	for len(q) > 0 {
+		s := q[0]
+		q = q[1:]
+		if seen[s] || dep[s] {
+			continue
+		}
+		seen[s] = true
+		c, ok := f.graph[s]
+		if !ok {
+			return nil, forge.ErrUnavailable
+		}
+		out = append(out, c)
+		q = append(q, c.ParentSHAs...)
 	}
 	return out, nil
 }
