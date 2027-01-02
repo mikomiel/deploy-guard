@@ -1014,7 +1014,7 @@ func (c *Coordinator) Step(ctx context.Context) (bool, error) {
 		RequestID: req.ID,
 		State:     contract.StateRunning,
 	})
-	c.startWatcher(c.runCtxOr(ctx), req, handle, false)
+	c.startWatcher(c.runCtxOr(ctx), req, handle, false, nil)
 	return true, nil
 }
 
@@ -1040,7 +1040,7 @@ func prepareDriverRequest(dreq driver.Request, req store.Request) driver.Request
 	return dreq
 }
 
-func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, handle ScopeHandle, viaReconcile bool) {
+func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, handle ScopeHandle, viaReconcile bool, reconcileDone <-chan struct{}) {
 	c.mu.Lock()
 	if _, exists := c.watchers[req.ID]; exists {
 		c.mu.Unlock()
@@ -1065,6 +1065,13 @@ func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, 
 		if watchCtx.Err() != nil {
 			// Leave detached scope alive for the next daemon restart.
 			return
+		}
+		if reconcileDone != nil {
+			select {
+			case <-reconcileDone:
+			case <-watchCtx.Done():
+				return
+			}
 		}
 		c.mu.Lock()
 		ov := c.overriding[req.ID]

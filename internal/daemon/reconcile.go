@@ -60,6 +60,8 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 	}
 
 	activeSet := make(map[string]bool, len(active))
+	reconcileDone := make(chan struct{})
+	defer close(reconcileDone)
 	var firstErr error
 	for _, req := range active {
 		if !c.healthEpochCurrent(epoch) {
@@ -111,7 +113,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 			}
 			switch {
 			case h != nil && isLive:
-				c.startWatcher(c.runCtxOr(ctx), req, h, true)
+				c.startWatcher(c.runCtxOr(ctx), req, h, true, reconcileDone)
 				c.emit(Event{
 					Time:      c.now(),
 					Kind:      EventReattached,

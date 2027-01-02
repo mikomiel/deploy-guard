@@ -617,6 +617,7 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 	if err := coord.Reconcile(ctx); err != nil {
 		t.Fatal(err)
 	}
+	coord.Wait()
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
