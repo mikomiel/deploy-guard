@@ -437,6 +437,60 @@ func (s *Store) ListQueue(ctx context.Context) (out []Request, err error) {
 	return out, nil
 }
 
+// ListQueueForCaller returns waiting_approval and queued requests linked to a
+// non-canceled request_callers association for callerID.
+func (s *Store) ListQueueForCaller(ctx context.Context, callerID string) ([]Request, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind(`SELECT `+requestColumns+` FROM requests
+			WHERE state IN (?, ?)
+			AND EXISTS (SELECT 1 FROM request_callers rc WHERE rc.request_id = requests.id AND rc.caller_id = ? AND rc.canceled = 0)
+			ORDER BY priority ASC, created_seq ASC`),
+		string(contract.StateWaitingApproval),
+		string(contract.StateQueued),
+		callerID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list queue for caller: %w", err)
+	}
+	return scanRequestRows(rows)
+}
+
+// ListActiveForCaller returns running and uncertain requests linked to a
+// non-canceled request_callers association for callerID.
+func (s *Store) ListActiveForCaller(ctx context.Context, callerID string) ([]Request, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind(`SELECT `+requestColumns+` FROM requests
+			WHERE state IN (?, ?)
+			AND EXISTS (SELECT 1 FROM request_callers rc WHERE rc.request_id = requests.id AND rc.caller_id = ? AND rc.canceled = 0)
+			ORDER BY created_seq ASC`),
+		string(contract.StateRunning),
+		string(contract.StateUncertain),
+		callerID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list active for caller: %w", err)
+	}
+	return scanRequestRows(rows)
+}
+
+func scanRequestRows(rows *sql.Rows) ([]Request, error) {
+	defer func() { _ = rows.Close() }()
+	out := make([]Request, 0)
+	for rows.Next() {
+		req, err := scanRequest(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, req)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ListActive returns running and uncertain requests ordered by created_seq
 // ascending.
 func (s *Store) ListActive(ctx context.Context) ([]Request, error) {

@@ -57,6 +57,28 @@ func (r *stubReader) ListActive(context.Context) ([]store.Request, error) {
 	}, nil
 }
 
+func (r *stubReader) ListQueueForCaller(_ context.Context, callerID string) ([]store.Request, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	// Simulate request_callers join + partial cancel: original caller canceled,
+	// joined "agent-caller" remains active.
+	if callerID == "agent-caller" {
+		return []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}, nil
+	}
+	return []store.Request{}, nil
+}
+
+func (r *stubReader) ListActiveForCaller(_ context.Context, callerID string) ([]store.Request, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	if callerID == "agent-caller" {
+		return []store.Request{{ID: "req-joined", CallerID: "original-caller", TargetKey: "svc-a"}}, nil
+	}
+	return []store.Request{}, nil
+}
+
 func (r *stubReader) ListDecisions(context.Context, string, int) ([]store.DecisionRecord, error) {
 	if r.err != nil {
 		return nil, r.err
@@ -246,14 +268,14 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	if st, err := agentClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleAgent || len(st.ActiveRequestIDs) != 0 {
 		t.Fatalf("agent Status = (%+v, %v), want redacted active IDs", st, err)
 	}
-	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].CallerID != "agent-caller" || len(q.Active) != 1 || q.Active[0].CallerID != "agent-caller" {
-		t.Fatalf("agent Queue = (%+v, %v), want only own requests", q, err)
+	if q, err := agentClient.Queue(ctx); err != nil || len(q.Queue) != 1 || q.Queue[0].ID != "req-joined" || len(q.Active) != 1 || q.Active[0].ID != "req-joined" {
+		t.Fatalf("agent Queue = (%+v, %v), want joined request via request_callers", q, err)
 	}
 	if _, err := agentClient.Decisions(ctx, "svc-a", 10); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("agent Decisions err = %v, want HTTP 403", err)
 	}
-	if doc, err := agentClient.Delivery(ctx); err != nil || doc.Schema != delivery.SchemaVersion {
-		t.Fatalf("agent Delivery = (%+v, %v)", doc, err)
+	if _, err := agentClient.Delivery(ctx); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("agent Delivery err = %v, want HTTP 403", err)
 	}
 	if st, err := opClient.Status(ctx); err != nil || !st.Healthy || st.Caller.Role != config.ClientRoleOperator || len(st.ActiveRequestIDs) != 1 {
 		t.Fatalf("operator Status = (%+v, %v), want full active IDs", st, err)
@@ -263,6 +285,9 @@ func TestReadOnlyMTLSAPIAuthMethodsAndFailureClosed(t *testing.T) {
 	}
 	if d, err := opClient.Decisions(ctx, "svc-a", 10); err != nil || len(d.Decisions) != 1 {
 		t.Fatalf("operator Decisions = (%+v, %v)", d, err)
+	}
+	if doc, err := opClient.Delivery(ctx); err != nil || doc.Schema != delivery.SchemaVersion {
+		t.Fatalf("operator Delivery = (%+v, %v)", doc, err)
 	}
 
 	// 5. Non-GET method is refused with 405 Method Not Allowed.

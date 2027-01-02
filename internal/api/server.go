@@ -79,6 +79,8 @@ type StateReader interface {
 	ReadStatus(ctx context.Context) (StatusView, error)
 	ListQueue(ctx context.Context) ([]store.Request, error)
 	ListActive(ctx context.Context) ([]store.Request, error)
+	ListQueueForCaller(ctx context.Context, callerID string) ([]store.Request, error)
+	ListActiveForCaller(ctx context.Context, callerID string) ([]store.Request, error)
 	ListDecisions(ctx context.Context, targetKey string, limit int) ([]store.DecisionRecord, error)
 	DeliveryStatus(ctx context.Context) (delivery.Document, error)
 }
@@ -247,30 +249,36 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request) {
-	queue, err := s.reader.ListQueue(r.Context())
+	caller := callerFrom(r.Context())
+	var (
+		queue  []store.Request
+		active []store.Request
+		err    error
+	)
+	if caller.Role == config.ClientRoleOperator {
+		queue, err = s.reader.ListQueue(r.Context())
+		if err == nil {
+			active, err = s.reader.ListActive(r.Context())
+		}
+	} else {
+		// Enforce WHY-010 ownership via non-canceled request_callers rows so joined
+		// agents see their requests and canceled original callers lose access.
+		queue, err = s.reader.ListQueueForCaller(r.Context(), caller.Identity)
+		if err == nil {
+			active, err = s.reader.ListActiveForCaller(r.Context(), caller.Identity)
+		}
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "queue unavailable: "+err.Error())
 		return
 	}
-	active, err := s.reader.ListActive(r.Context())
-	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "active requests unavailable: "+err.Error())
-		return
+	if queue == nil {
+		queue = []store.Request{}
 	}
-	caller := callerFrom(r.Context())
-	outQ := make([]store.Request, 0, len(queue))
-	outA := make([]store.Request, 0, len(active))
-	for _, req := range queue {
-		if caller.Role == config.ClientRoleOperator || req.CallerID == caller.Identity {
-			outQ = append(outQ, req)
-		}
+	if active == nil {
+		active = []store.Request{}
 	}
-	for _, req := range active {
-		if caller.Role == config.ClientRoleOperator || req.CallerID == caller.Identity {
-			outA = append(outA, req)
-		}
-	}
-	writeJSON(w, http.StatusOK, QueueResponse{Queue: outQ, Active: outA})
+	writeJSON(w, http.StatusOK, QueueResponse{Queue: queue, Active: active})
 }
 
 func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
@@ -301,6 +309,10 @@ func (s *Server) handleDecisions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDelivery(w http.ResponseWriter, r *http.Request) {
+	if callerFrom(r.Context()).Role != config.ClientRoleOperator {
+		writeJSONError(w, http.StatusForbidden, "delivery endpoint requires operator role")
+		return
+	}
 	doc, err := s.reader.DeliveryStatus(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "delivery status unavailable: "+err.Error())

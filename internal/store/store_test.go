@@ -877,3 +877,55 @@ func TestSchemaMigrationPostgres(t *testing.T) {
 		t.Fatalf("Get after pg migration = (%+v, %v)", reloaded, err)
 	}
 }
+
+func TestListQueueAndActiveForCallerHonorsJoinAndPartialCancel(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	w, err := wal.Open(filepath.Join(dir, "wal.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	s, err := store.OpenSQLite(ctx, filepath.Join(dir, "state.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	enq1, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "caller-orig", IdempotencyKey: "k1", Operation: "deploy", TargetKey: "svc-j",
+		JoinKey: "join-1", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enq2, err := s.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "caller-joined", IdempotencyKey: "k2", Operation: "deploy", TargetKey: "svc-j",
+		JoinKey: "join-1", Class: contract.ClassDeploy, Resources: []string{"host:j.example.test"}, Now: t0,
+	}); err != nil || !enq2.Joined || enq2.Request.ID != enq1.Request.ID {
+		t.Fatalf("join failed: (%+v, %v)", enq2, err)
+	}
+	// Original caller partially cancels; joined caller stays active.
+	if _, err := s.CancelCaller(ctx, enq1.Request.ID, "caller-orig", "k1", t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if origQ, err := s.ListQueueForCaller(ctx, "caller-orig"); err != nil || len(origQ) != 0 {
+		t.Fatalf("canceled original caller still sees queue: (%+v, %v)", origQ, err)
+	}
+	if joinQ, err := s.ListQueueForCaller(ctx, "caller-joined"); err != nil || len(joinQ) != 1 || joinQ[0].ID != enq1.Request.ID {
+		t.Fatalf("joined caller missing queue entry: (%+v, %v)", joinQ, err)
+	}
+	if _, err := s.ClaimNext(ctx, t0.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkStarted(ctx, enq1.Request.ID, t0.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if origA, err := s.ListActiveForCaller(ctx, "caller-orig"); err != nil || len(origA) != 0 {
+		t.Fatalf("canceled original caller still sees active: (%+v, %v)", origA, err)
+	}
+	if joinA, err := s.ListActiveForCaller(ctx, "caller-joined"); err != nil || len(joinA) != 1 || joinA[0].ID != enq1.Request.ID {
+		t.Fatalf("joined caller missing active entry: (%+v, %v)", joinA, err)
+	}
+}

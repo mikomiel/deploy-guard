@@ -13,6 +13,7 @@ import (
 
 	"github.com/mikomiel/deploy-guard/internal/api"
 	"github.com/mikomiel/deploy-guard/internal/config"
+	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/delivery"
 	"github.com/mikomiel/deploy-guard/internal/driver"
 	"github.com/mikomiel/deploy-guard/internal/scope"
@@ -288,11 +289,43 @@ func (r *daemonAPIReader) ReadStatus(ctx context.Context) (api.StatusView, error
 }
 
 func (r *daemonAPIReader) ListQueue(ctx context.Context) ([]store.Request, error) {
-	return r.coord.ListQueue(ctx)
+	var out []store.Request
+	err := r.coord.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		out, qErr = s.ListQueue(ctx)
+		return qErr
+	})
+	return out, err
 }
 
 func (r *daemonAPIReader) ListActive(ctx context.Context) ([]store.Request, error) {
-	return r.coord.ListActive(ctx)
+	var out []store.Request
+	err := r.coord.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		out, qErr = s.ListActive(ctx)
+		return qErr
+	})
+	return out, err
+}
+
+func (r *daemonAPIReader) ListQueueForCaller(ctx context.Context, callerID string) ([]store.Request, error) {
+	var out []store.Request
+	err := r.coord.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		out, qErr = s.ListQueueForCaller(ctx, callerID)
+		return qErr
+	})
+	return out, err
+}
+
+func (r *daemonAPIReader) ListActiveForCaller(ctx context.Context, callerID string) ([]store.Request, error) {
+	var out []store.Request
+	err := r.coord.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		out, qErr = s.ListActiveForCaller(ctx, callerID)
+		return qErr
+	})
+	return out, err
 }
 
 func (r *daemonAPIReader) ListDecisions(ctx context.Context, targetKey string, limit int) ([]store.DecisionRecord, error) {
@@ -300,41 +333,103 @@ func (r *daemonAPIReader) ListDecisions(ctx context.Context, targetKey string, l
 }
 
 func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document, error) {
-	active, err := r.coord.ListActive(ctx)
-	if err != nil {
+	var (
+		active []store.Request
+		lastBy = make(map[string]string, len(r.targets))
+		heldBy = make(map[string][]store.FailedDeploy, len(r.targets))
+	)
+	if err := r.coord.withHealthyStore(func(s *store.Store) error {
+		var err error
+		active, err = s.ListActive(ctx)
+		if err != nil {
+			return err
+		}
+		for _, t := range r.targets {
+			ref, err := s.LastSucceededRef(ctx, t.Name)
+			if err != nil {
+				return err
+			}
+			lastBy[t.Name] = ref
+			holds, err := s.ListFailedDeploys(ctx, t.Name)
+			if err != nil {
+				return err
+			}
+			heldBy[t.Name] = holds
+		}
+		return nil
+	}); err != nil {
 		return delivery.Document{}, err
 	}
-	activeByTarget := make(map[string]string, len(active))
+
+	activeByTarget := make(map[string]store.Request, len(active))
 	for _, req := range active {
-		if req.DeployRef != "" && activeByTarget[req.TargetKey] == "" {
-			activeByTarget[req.TargetKey] = req.DeployRef
+		if _, exists := activeByTarget[req.TargetKey]; !exists {
+			activeByTarget[req.TargetKey] = req
 		}
 	}
+	docOK := true
 	targets := make(map[string]delivery.TargetStatus, len(r.targets))
 	for _, t := range r.targets {
-		lastRef, err := r.coord.LastSucceededRef(ctx, t.Name)
-		if err != nil {
-			return delivery.Document{}, err
-		}
+		lastRef := lastBy[t.Name]
+		actReq, hasAct := activeByTarget[t.Name]
 		autoMode := delivery.AutomationManual
 		timerOn := false
 		if t.Trigger != nil && t.EffectiveMode() == config.TargetModeExecute {
 			autoMode = delivery.AutomationAutomatic
 			timerOn = true
 		}
+		readState := delivery.ReadStateOK
+		var detail *string
 		releases := make(map[string]delivery.ReleaseStatus)
-		if lastRef != "" && isGitSHA(lastRef) {
-			ref := lastRef
-			releases["default"] = delivery.ReleaseStatus{Ref: &ref}
+		if lastRef != "" {
+			if isGitSHA(lastRef) {
+				ref := lastRef
+				releases["default"] = delivery.ReleaseStatus{Ref: &ref}
+			} else {
+				msg := "non-git deploy ref cannot be represented in delivery-status.v1"
+				readState = delivery.ReadStateUnknown
+				detail = &msg
+				docOK = false
+			}
 		}
-		activeRef := activeByTarget[t.Name]
-		if !isGitSHA(activeRef) {
-			activeRef = ""
+		var (
+			activeRef     string
+			waitingReason *delivery.WaitingReason
+		)
+		if hasAct {
+			if actReq.DeployRef != "" {
+				if isGitSHA(actReq.DeployRef) {
+					activeRef = actReq.DeployRef
+				} else {
+					msg := "non-git active deploy ref cannot be represented in delivery-status.v1"
+					readState = delivery.ReadStateUnknown
+					detail = &msg
+					docOK = false
+				}
+			}
+			if actReq.State == contract.StateUncertain {
+				wr := delivery.WaitingPendingAttempt
+				waitingReason = &wr
+				msg := "active request is uncertain; observation or override required"
+				readState = delivery.ReadStateUnknown
+				detail = &msg
+				docOK = false
+			}
+		}
+		if waitingReason == nil && len(heldBy[t.Name]) > 0 {
+			wr := delivery.WaitingFailedDeploy
+			waitingReason = &wr
+			msg := fmt.Sprintf("%d failed deploy hold(s) present", len(heldBy[t.Name]))
+			if detail == nil {
+				detail = &msg
+			}
 		}
 		targets[t.Name] = delivery.TargetStatus{
-			ReadState: delivery.ReadStateOK,
-			Releases:  releases,
-			ActiveRef: activeRef,
+			ReadState:     readState,
+			Detail:        detail,
+			Releases:      releases,
+			WaitingReason: waitingReason,
+			ActiveRef:     activeRef,
 			Automation: delivery.AutomationState{
 				Mode:         autoMode,
 				TimerEnabled: &timerOn,
@@ -345,7 +440,7 @@ func (r *daemonAPIReader) DeliveryStatus(ctx context.Context) (delivery.Document
 	doc := delivery.Document{
 		Schema:      delivery.SchemaVersion,
 		GeneratedAt: r.coord.now().UTC().Format(time.RFC3339),
-		OK:          true,
+		OK:          docOK,
 		Targets:     targets,
 	}
 	if err := delivery.ValidateDocument(doc, r.coord.now().UTC()); err != nil {
