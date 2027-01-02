@@ -697,13 +697,10 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 
 	// Exclude Ancestors(lastDeployed) so shared ancestors reached via a side
 	// branch cannot distort oldest (premature max_delay cap) or newest.
+	// Fetch every missing deployed ancestor within the walk bound, failing closed
+	// if the deployed ancestry cannot be proven complete.
 	deployed := make(map[string]bool)
 	if lastDeployed != "" {
-		if _, haveL := bySHA[lastDeployed]; !haveL && pagesUsed < maxSettlePages {
-			if ferr := fetch(lastDeployed); ferr != nil && !errors.Is(ferr, errSettleLimit) {
-				return time.Time{}, time.Time{}, false, fmt.Errorf("deployed boundary %s unavailable: %w", lastDeployed, ferr)
-			}
-		}
 		depQ := []string{lastDeployed}
 		deployed[lastDeployed] = true
 		for len(depQ) > 0 {
@@ -711,7 +708,13 @@ func walkSettleSpan(ctx context.Context, fc forge.Client, headSHA, lastDeployed 
 			depQ = depQ[1:]
 			c, ok := bySHA[sha]
 			if !ok {
-				continue
+				if ferr := fetch(sha); ferr != nil {
+					return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete for %s: %w", lastDeployed, ferr)
+				}
+				c, ok = bySHA[sha]
+				if !ok {
+					return time.Time{}, time.Time{}, false, fmt.Errorf("deployed ancestry incomplete: commit %s unavailable", sha)
+				}
 			}
 			for _, parent := range c.ParentSHAs {
 				if parent == "" || deployed[parent] {

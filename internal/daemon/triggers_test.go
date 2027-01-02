@@ -1231,3 +1231,102 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatalf("shared ancient deployed ancestor triggered cap early = (%+v, %v), want defer", shRec, shErr)
 	}
 }
+
+type pagedGraphForge struct {
+	head    forge.BranchHead
+	summary forge.CheckSummary
+	graph   map[string]forge.CommitInfo
+}
+
+func (f *pagedGraphForge) BranchHead(context.Context, string) (forge.BranchHead, error) {
+	return f.head, nil
+}
+func (f *pagedGraphForge) CheckVerdict(context.Context, string) (forge.CheckSummary, error) {
+	return f.summary, nil
+}
+func (f *pagedGraphForge) Commits(_ context.Context, start string, limit int) ([]forge.CommitInfo, error) {
+	var out []forge.CommitInfo
+	cur := start
+	for len(out) < limit && cur != "" {
+		c, ok := f.graph[cur]
+		if !ok {
+			break
+		}
+		out = append(out, c)
+		if len(c.ParentSHAs) == 0 {
+			break
+		}
+		cur = c.ParentSHAs[0]
+	}
+	return out, nil
+}
+
+func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	const (
+		pgM = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+		pgU = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+		pgL = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+		pgP = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4"
+	)
+	graph := map[string]forge.CommitInfo{
+		pgM: {SHA: pgM, CommittedAt: now.Add(-10 * time.Second), ParentSHAs: []string{pgL, pgU}},
+		pgU: {SHA: pgU, CommittedAt: now.Add(-20 * time.Second), ParentSHAs: []string{pgP}},
+		pgP: {SHA: pgP, CommittedAt: now.Add(-5000 * time.Second)},
+	}
+	// Put 55 commits between pgL and shared ancient ancestor pgP (>1 page of 50).
+	prev := pgL
+	for i := 1; i <= 55; i++ {
+		next := fmt.Sprintf("e%039x", i)
+		if i == 55 {
+			next = pgP
+		}
+		graph[prev] = forge.CommitInfo{SHA: prev, CommittedAt: now.Add(-time.Duration(500+i) * time.Second), ParentSHAs: []string{next}}
+		prev = next
+	}
+
+	dir := t.TempDir()
+	st, _ := openTestStoreAndWAL(t, dir)
+	seed, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "seed-pg", IdempotencyKey: "seed-pg", Operation: "deploy", TargetKey: "svc-pg",
+		DeployRef: pgL, Class: contract.ClassDeploy, Resources: []string{"host:pg.example.test"}, Now: now.Add(-10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkStarted(ctx, seed.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Complete(ctx, store.CompleteInput{
+		RequestID: seed.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(-9 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target := config.TargetConfig{
+		Name: "svc-pg", DriverCommand: "/usr/libexec/deploy-guard/drivers/pg", Resources: []string{"host:pg.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
+		},
+	}
+	pf := &pagedGraphForge{
+		head:    forge.BranchHead{Branch: "main", SHA: pgM},
+		summary: forge.CheckSummary{Ref: pgM, Verdict: contract.VerdictPass},
+		graph:   graph,
+	}
+	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{target}, Enqueuer: st, StateStore: st,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return pf, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := tr.PollOnce(ctx, target); err != nil || rec.Decision != daemon.DecisionDefer {
+		t.Fatalf("paged shared ancestor = (%+v, %v), want defer", rec, err)
+	}
+}
