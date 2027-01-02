@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	jsonv2 "encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -321,9 +322,17 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 		return rec, nil
 	}
 
-	var repos []policy.RepoChange
+	var (
+		repos        []policy.RepoChange
+		hasBoundary  bool
+		lastDeployed string
+		epochBefore  uint64
+	)
+	if ep, ok := tr.enqueuer.(interface{ StoreEpoch() uint64 }); ok {
+		epochBefore = ep.StoreEpoch()
+	}
 	if fcfg.SettleSeconds > 0 {
-		var lastDeployed string
+		hasBoundary = true
 		if tr.stateStore != nil {
 			lastDeployed, err = tr.stateStore.LastSucceededRef(ctx, target.Name)
 			if err != nil {
@@ -397,7 +406,7 @@ func (tr *TriggerRunner) pollForge(ctx context.Context, target config.TargetConf
 	}
 
 	pins["ref"] = adm.SelectedSHA
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, target.Resources, pins)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:forge:"+target.Name, "forge:"+target.Name+":"+adm.SelectedSHA, "deploy:"+target.Name+":"+adm.SelectedSHA, adm.SelectedSHA, target.Resources, pins, hasBoundary, lastDeployed, epochBefore)
 }
 
 func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.TargetConfig) (DecisionRecord, error) {
@@ -461,7 +470,7 @@ func (tr *TriggerRunner) pollPeriodicPlan(ctx context.Context, target config.Tar
 			return rec, err
 		}
 	}
-	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, planResources, resp.Pins)
+	return tr.enqueueWithRetryCheck(ctx, now, target, "trigger:plan:"+target.Name, "plan:"+target.Name+":"+digest, "plan:"+target.Name+":"+digest, digest, planResources, resp.Pins, false, "", 0)
 }
 
 func (tr *TriggerRunner) enqueueWithRetryCheck(
@@ -471,6 +480,9 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 	callerID, baseKey, joinKey, ref string,
 	resources []string,
 	pins map[string]string,
+	checkBoundary bool,
+	expectedBoundary string,
+	expectedEpoch uint64,
 ) (DecisionRecord, error) {
 	idemKey := baseKey
 	canonResources, err := contract.CanonicalResources(resources...)
@@ -520,8 +532,8 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 				tr.record(rec)
 				return rec, nil
 			case contract.StateFailed:
-				if existing.Outcome == contract.OutcomeInvalidRequest {
-					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "previous request invalid: " + existing.ID}
+				if existing.Outcome == contract.OutcomeInvalidRequest || existing.Outcome == contract.OutcomeRefused {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionRefuse, Reason: "previous request refused/invalid: " + existing.ID}
 					tr.record(rec)
 					return rec, nil
 				}
@@ -542,7 +554,7 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 		}
 	}
 
-	res, err := tr.enqueuer.Enqueue(ctx, store.EnqueueInput{
+	enqIn := store.EnqueueInput{
 		CallerID:       callerID,
 		IdempotencyKey: idemKey,
 		Operation:      "deploy",
@@ -552,7 +564,42 @@ func (tr *TriggerRunner) enqueueWithRetryCheck(
 		Class:          contract.ClassDeploy,
 		Resources:      slices.Clone(resources),
 		Now:            now,
-	})
+	}
+	var res store.EnqueueResult
+	if checkBoundary {
+		if atomicEnq, ok := tr.enqueuer.(interface {
+			EnqueueWithBoundary(context.Context, store.EnqueueInput, string, uint64) (store.EnqueueResult, error)
+		}); ok {
+			res, err = atomicEnq.EnqueueWithBoundary(ctx, enqIn, expectedBoundary, expectedEpoch)
+			if errors.Is(err, ErrBoundaryChanged) {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "settle boundary changed during admission; retrying"}
+				tr.record(rec)
+				return rec, nil
+			}
+		} else {
+			if ep, ok := tr.enqueuer.(interface{ StoreEpoch() uint64 }); ok && ep.StoreEpoch() != expectedEpoch {
+				rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "store epoch changed during admission; retrying"}
+				tr.record(rec)
+				return rec, nil
+			}
+			if tr.stateStore != nil {
+				curBoundary, bErr := tr.stateStore.LastSucceededRef(ctx, target.Name)
+				if bErr != nil {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "boundary recheck failed: " + bErr.Error()}
+					tr.record(rec)
+					return rec, bErr
+				}
+				if curBoundary != expectedBoundary {
+					rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "settle boundary changed during admission; retrying"}
+					tr.record(rec)
+					return rec, nil
+				}
+			}
+			res, err = tr.enqueuer.Enqueue(ctx, enqIn)
+		}
+	} else {
+		res, err = tr.enqueuer.Enqueue(ctx, enqIn)
+	}
 	if err != nil {
 		// Never swallow ErrIdempotencyConflict as a successful skip.
 		rec := DecisionRecord{Time: now, Target: target.Name, Ref: ref, Pins: pins, Decision: DecisionDefer, Reason: "enqueue failed: " + err.Error()}

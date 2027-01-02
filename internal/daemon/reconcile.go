@@ -81,7 +81,7 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 			}
 			if err != nil {
 				if errors.Is(err, scope.ErrScopeNotFound) {
-					if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
+					if _, _, uErr := c.reconcileUncertain(ctx, req, true); uErr != nil && firstErr == nil {
 						firstErr = uErr
 					}
 					return false
@@ -123,11 +123,11 @@ func (c *Coordinator) Reconcile(ctx context.Context) error {
 				if !c.healthEpochCurrent(epoch) {
 					return true
 				}
-				if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true); fErr != nil && firstErr == nil {
+				if _, fErr := c.finalizeRunResult(ctx, req, res, waitErr, true, true); fErr != nil && firstErr == nil {
 					firstErr = fErr
 				}
 			default:
-				if _, _, uErr := c.reconcileUncertain(ctx, req); uErr != nil && firstErr == nil {
+				if _, _, uErr := c.reconcileUncertain(ctx, req, true); uErr != nil && firstErr == nil {
 					firstErr = uErr
 				}
 			}
@@ -239,7 +239,7 @@ func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.
 	if req.State != contract.StateRunning && req.State != contract.StateUncertain {
 		return store.Request{}, fmt.Errorf("%w: request %s is in state %s", contract.ErrInvalidTransition, id, req.State)
 	}
-	out, obsErr, storeErr := c.reconcileUncertain(ctx, req)
+	out, obsErr, storeErr := c.reconcileUncertain(ctx, req, false)
 	if storeErr != nil {
 		return out, storeErr
 	}
@@ -249,7 +249,7 @@ func (c *Coordinator) ReconcileUncertain(ctx context.Context, id string) (store.
 // reconcileUncertain returns (request, obsErr, storeErr) so Reconcile can
 // stay healthy on inconclusive observations while failing closed on store or
 // WAL write errors.
-func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request) (store.Request, error, error) {
+func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request, insideReconcile bool) (store.Request, error, error) {
 	if req.State == contract.StateRunning {
 		updated, err := c.markUncertainOrWAL(ctx, req, "scope missing during reconcile")
 		if err != nil {
@@ -260,11 +260,11 @@ func (c *Coordinator) reconcileUncertain(ctx context.Context, req store.Request)
 	if c.observer == nil {
 		return req, nil, nil
 	}
-	out, obsErr, storeErr := c.observeUncertain(ctx, req)
+	out, obsErr, storeErr := c.observeUncertain(ctx, req, insideReconcile)
 	return out, obsErr, storeErr
 }
 
-func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (store.Request, error, error) {
+func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request, insideReconcile bool) (store.Request, error, error) {
 	obsReq := driver.Request{
 		Protocol:  driver.ProtocolVersion,
 		Verb:      driver.VerbObserve,
@@ -349,7 +349,7 @@ func (c *Coordinator) observeUncertain(ctx context.Context, req store.Request) (
 	}
 
 	if strings.HasPrefix(req.CallerID, "trigger:plan:") {
-		mismatch, vErr := c.verifyPlannedStages(ctx, req, &obs, eff, true)
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, &obs, eff, insideReconcile)
 		if vErr != nil {
 			return req, nil, vErr
 		}

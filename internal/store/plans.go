@@ -211,9 +211,20 @@ func (s *Store) GetPlan(ctx context.Context, targetKey, ref string) (SavedPlan, 
 	}, true, nil
 }
 
-// LastSucceededRef returns the most recent deploy_ref that completed in state
-// succeeded for targetKey, or empty string if none exists.
+// LastSucceededRef returns the most recently completed succeeded deploy_ref
+// for targetKey, ordered by immutable WAL terminal sequence when a WAL is
+// attached so failover replay timestamps never invert completion order.
 func (s *Store) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
+	if s.wal != nil {
+		events := s.wal.Events()
+		for i := len(events) - 1; i >= 0; i-- {
+			ev := events[i]
+			if ev.Kind == wal.EventTerminal && ev.TargetKey == targetKey && ev.State == contract.StateSucceeded && ev.DeployRef != "" {
+				return ev.DeployRef, nil
+			}
+		}
+		return "", nil
+	}
 	var ref string
 	err := s.db.QueryRowContext(
 		ctx,

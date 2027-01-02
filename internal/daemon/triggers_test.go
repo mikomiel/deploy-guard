@@ -685,3 +685,125 @@ func TestObserveUncertainChecksPlannedStages(t *testing.T) {
 		t.Fatalf("observe without planned steps = (%+v, %v), want uncertain", got, err)
 	}
 }
+
+func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 8, 5, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	st, w := openTestStoreAndWAL(t, dir)
+
+	// 1. Out-of-order completion: req1 created first completes LAST -> must win after failover.
+	r1, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "k1", Operation: "deploy", TargetKey: "svc-ord",
+		DeployRef: "ref-first-created-last-done", Class: contract.ClassDeploy, Resources: []string{"host:1.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c2", IdempotencyKey: "k2", Operation: "deploy", TargetKey: "svc-ord",
+		DeployRef: "ref-second-created-first-done", Class: contract.ClassDeploy, Resources: []string{"host:2.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkStarted(ctx, r1.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.MarkStarted(ctx, r2.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	// Complete r2 first, then r1.
+	if _, err := st.Complete(ctx, store.CompleteInput{
+		RequestID: r2.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Complete(ctx, store.CompleteInput{
+		RequestID: r1.Request.ID, State: contract.StateSucceeded, Outcome: contract.OutcomeOK, Now: now.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db2, err := store.OpenSQLite(ctx, filepath.Join(dir, "ord2.sqlite"), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db2.Close() })
+	if _, err := db2.Reconcile(ctx, nil, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if gotRef, err := db2.LastSucceededRef(ctx, "svc-ord"); err != nil || gotRef != "ref-first-created-last-done" {
+		t.Fatalf("LastSucceededRef = (%q, %v), want ref-first-created-last-done", gotRef, err)
+	}
+
+	// 2. Unreconciled Coordinator.LastSucceededRef fails closed with ErrReconcileRequired.
+	target := config.TargetConfig{
+		Name: "svc-ord", DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
+	}
+	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := daemon.New(daemon.Config{Store: db2, WAL: w, Backend: newFakeBackend(), Resolver: resolver, Observer: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.LastSucceededRef(ctx, "svc-ord"); !errors.Is(err, store.ErrReconcileRequired) {
+		t.Fatalf("unreconciled LastSucceededRef err = %v, want ErrReconcileRequired", err)
+	}
+	if err := coord.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. OutcomeRefused (e.g. FOREIGN_MARKER_HELD) is NOT automatically retried.
+	const refusedSHA = "7777777777777777777777777777777777777777"
+	refTarget := config.TargetConfig{
+		Name: "svc-ord", DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
+		Trigger: &config.TriggerConfig{
+			Kind: config.TriggerKindForgePoll, Interval: "1m",
+			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
+		},
+	}
+	refReq, err := db2.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "trigger:forge:svc-ord", IdempotencyKey: "forge:svc-ord:" + refusedSHA,
+		Operation: "deploy", TargetKey: "svc-ord", DeployRef: refusedSHA,
+		Class: contract.ClassDeploy, Resources: []string{"host:1.example.test"}, Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.ClaimNext(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.MarkStarted(ctx, refReq.Request.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.Complete(ctx, store.CompleteInput{
+		RequestID: refReq.Request.ID, State: contract.StateFailed, Outcome: contract.OutcomeRefused,
+		Reason: "foreign marker held", RecordFailedDeploy: false, Now: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ff := &fakeForge{
+		head:    forge.BranchHead{Branch: "main", SHA: refusedSHA},
+		summary: forge.CheckSummary{Ref: refusedSHA, Verdict: contract.VerdictPass},
+	}
+	tr, err := daemon.NewTriggerRunner(daemon.TriggerConfig{
+		Targets: []config.TargetConfig{refTarget}, Enqueuer: coord, StateStore: coord,
+		ForgeFactory: func(config.ForgeConfig) (forge.Client, error) { return ff, nil },
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := tr.PollOnce(ctx, refTarget)
+	if err != nil || rec.Decision != daemon.DecisionRefuse {
+		t.Fatalf("refused outcome retry = (%+v, %v), want refuse (no auto-retry)", rec, err)
+	}
+}

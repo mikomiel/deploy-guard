@@ -1075,7 +1075,7 @@ func (c *Coordinator) startWatcher(watchCtx context.Context, req store.Request, 
 		if ov != nil {
 			return
 		}
-		if _, err := c.finalizeRunResult(watchCtx, req, res, waitErr, viaReconcile); err != nil {
+		if _, err := c.finalizeRunResult(watchCtx, req, res, waitErr, viaReconcile, false); err != nil {
 			c.markUnhealthy()
 		}
 	}()
@@ -1385,60 +1385,135 @@ func (c *Coordinator) SavePlan(ctx context.Context, p store.SavedPlan) error {
 	return err
 }
 
-// GetPlan reads a saved plan from the active Store.
+// StoreEpoch returns the monotonically increasing store-swap generation.
+func (c *Coordinator) StoreEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.storeEpoch
+}
+
+func (c *Coordinator) withHealthyStore(fn func(*store.Store) error) error {
+	var err error
+	c.walMu.Lock()
+	c.withStore(func(s *store.Store) {
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		c.mu.Unlock()
+		err = fn(s)
+	})
+	c.walMu.Unlock()
+	return err
+}
+
+// GetPlan reads a saved plan from the active reconciled Store.
 func (c *Coordinator) GetPlan(ctx context.Context, targetKey, ref string) (store.SavedPlan, bool, error) {
 	var (
 		p     store.SavedPlan
 		found bool
-		err   error
 	)
-	c.withStore(func(s *store.Store) {
-		p, found, err = s.GetPlan(ctx, targetKey, ref)
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		p, found, qErr = s.GetPlan(ctx, targetKey, ref)
+		return qErr
 	})
 	return p, found, err
 }
 
-// GetByCallerKey reads a caller-keyed request from the active Store.
+// GetByCallerKey reads a caller-keyed request from the active reconciled Store.
 func (c *Coordinator) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error) {
 	var (
 		req   store.Request
 		found bool
-		err   error
 	)
-	c.withStore(func(s *store.Store) {
-		req, found, err = s.GetByCallerKey(ctx, callerID, idempotencyKey)
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		req, found, qErr = s.GetByCallerKey(ctx, callerID, idempotencyKey)
+		return qErr
 	})
 	return req, found, err
 }
 
-// IsFailedDeployHeld checks rollback-refusal holds on the active Store.
+// IsFailedDeployHeld checks rollback-refusal holds on the active reconciled Store.
 func (c *Coordinator) IsFailedDeployHeld(ctx context.Context, targetKey, ref string) (bool, error) {
-	var (
-		held bool
-		err  error
-	)
-	c.withStore(func(s *store.Store) {
-		held, err = s.IsFailedDeployHeld(ctx, targetKey, ref)
+	var held bool
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		held, qErr = s.IsFailedDeployHeld(ctx, targetKey, ref)
+		return qErr
 	})
 	return held, err
 }
 
-// LastSucceededRef reads the latest succeeded deploy_ref from the active Store.
-func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
+// ErrBoundaryChanged reports that the settle boundary or store epoch changed
+// between admission evaluation and enqueue.
+var ErrBoundaryChanged = errors.New("settle boundary changed")
+
+// EnqueueWithBoundary atomically verifies storeEpoch and LastSucceededRef under
+// walMu before enqueuing in, preventing stale forge admission across Complete or
+// SwapStore.
+func (c *Coordinator) EnqueueWithBoundary(ctx context.Context, in store.EnqueueInput, expectedBoundary string, expectedEpoch uint64) (store.EnqueueResult, error) {
+	if v, ok := c.resolver.(interface{ HasTarget(string) bool }); ok && !v.HasTarget(in.TargetKey) {
+		return store.EnqueueResult{}, fmt.Errorf("%w: %q", ErrUnknownTarget, in.TargetKey)
+	}
+	if in.Now.IsZero() {
+		in.Now = c.now()
+	}
 	var (
-		ref string
+		res store.EnqueueResult
 		err error
 	)
+	c.walMu.Lock()
+	beforeSeq := c.wal.LastSeq()
 	c.withStore(func(s *store.Store) {
-		ref, err = s.LastSucceededRef(ctx, targetKey)
+		c.mu.Lock()
+		if c.needsReconcile || !c.healthy {
+			c.mu.Unlock()
+			err = errReconcileStale
+			return
+		}
+		if c.storeEpoch != expectedEpoch {
+			c.mu.Unlock()
+			err = ErrBoundaryChanged
+			return
+		}
+		c.mu.Unlock()
+		cur, bErr := s.LastSucceededRef(ctx, in.TargetKey)
+		if bErr != nil {
+			err = bErr
+			return
+		}
+		if cur != expectedBoundary {
+			err = ErrBoundaryChanged
+			return
+		}
+		res, err = s.Enqueue(ctx, in)
+	})
+	if err != nil && !errors.Is(err, ErrBoundaryChanged) && (c.wal.LastSeq() != beforeSeq || (errors.Is(err, store.ErrReconcileRequired) && !errors.Is(err, errReconcileStale))) {
+		c.markUnhealthy()
+	}
+	c.walMu.Unlock()
+	return res, err
+}
+
+// LastSucceededRef reads the latest succeeded deploy_ref from the active reconciled Store.
+func (c *Coordinator) LastSucceededRef(ctx context.Context, targetKey string) (string, error) {
+	var ref string
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		ref, qErr = s.LastSucceededRef(ctx, targetKey)
+		return qErr
 	})
 	return ref, err
 }
 
-func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile bool) (store.Request, error) {
+func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, res scope.RunResult, waitErr error, viaReconcile, insideReconcile bool) (store.Request, error) {
 	mapped := mapRunResult(req, res, waitErr)
 	if !mapped.uncertain && mapped.outcome == contract.OutcomeOK && strings.HasPrefix(req.CallerID, "trigger:plan:") {
-		mismatch, vErr := c.verifyPlannedStages(ctx, req, res.Response, mapped.state, viaReconcile)
+		mismatch, vErr := c.verifyPlannedStages(ctx, req, res.Response, mapped.state, insideReconcile)
 		if vErr != nil {
 			return store.Request{}, vErr
 		}
@@ -1471,7 +1546,7 @@ func (c *Coordinator) finalizeRunResult(ctx context.Context, req store.Request, 
 	return c.completeOrWAL(ctx, req, mapped.state, mapped.outcome, mapped.reason, mapped.plans, mapped.contention, mapped.detail, viaReconcile, recordFailedDeploy)
 }
 
-func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request, resp *driver.Response, state contract.RequestState, viaReconcile bool) (string, error) {
+func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request, resp *driver.Response, state contract.RequestState, insideReconcile bool) (string, error) {
 	var (
 		plan  store.SavedPlan
 		found bool
@@ -1479,10 +1554,11 @@ func (c *Coordinator) verifyPlannedStages(ctx context.Context, req store.Request
 	)
 	// Synchronize with SwapStore/Reconcile so completion never reads a
 	// pre-replay standby snapshot and falsely marks a valid run uncertain.
-	// During Reconcile itself, Pass 5 has already replayed saved_plans.
+	// Only synchronous callers inside Reconcile (after Pass 5) skip the
+	// healthy check; asynchronous reattached watchers still enforce it.
 	c.walMu.Lock()
 	c.withStore(func(s *store.Store) {
-		if !viaReconcile {
+		if !insideReconcile {
 			c.mu.Lock()
 			if c.needsReconcile || !c.healthy {
 				c.mu.Unlock()
