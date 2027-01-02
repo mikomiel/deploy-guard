@@ -11,7 +11,9 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
+	"github.com/mikomiel/deploy-guard/internal/api"
 	"github.com/mikomiel/deploy-guard/internal/buildinfo"
 	"github.com/mikomiel/deploy-guard/internal/daemon"
 	"github.com/mikomiel/deploy-guard/internal/scope"
@@ -78,6 +80,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return doctorSubcommand(rest[1:], stdout, stderr)
 	case "daemon":
 		return daemonSubcommand(ctx, rest[1:], stdout, stderr)
+	case "status":
+		return querySubcommand(ctx, "status", rest[1:], stdout, stderr)
+	case "queue":
+		return querySubcommand(ctx, "queue", rest[1:], stdout, stderr)
+	case "delivery":
+		return querySubcommand(ctx, "delivery", rest[1:], stdout, stderr)
 	case daemon.SupervisorSubcommand:
 		return supervisorSubcommand(rest[1:], stderr)
 	case "help":
@@ -200,6 +208,89 @@ func supervisorSubcommand(args []string, stderr io.Writer) int {
 	return 0
 }
 
+func querySubcommand(ctx context.Context, kind string, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet(binaryName+" "+kind, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {}
+	addr := fs.String("addr", "", "daemon HTTPS address (host:port or https://host:port)")
+	certFile := fs.String("cert", "", "path to client TLS certificate PEM")
+	keyFile := fs.String("key", "", "path to client TLS private key PEM")
+	caFile := fs.String("ca", "", "path to daemon CA certificate bundle PEM")
+	serverName := fs.String("server-name", "", "optional TLS server name override")
+	timeout := fs.Duration("timeout", 10*time.Second, "request timeout")
+	asJSON := fs.Bool("json", false, "output raw JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintf(stdout, "Usage: %s %s --addr HOST:PORT --cert FILE --key FILE --ca FILE [--server-name NAME] [--timeout DUR] [--json]\n", binaryName, kind)
+			return 0
+		}
+		return 2
+	}
+	if len(fs.Args()) != 0 {
+		fmt.Fprintf(stderr, "%s %s: unexpected arguments: %v\n", binaryName, kind, fs.Args())
+		return 2
+	}
+	if *addr == "" || *certFile == "" || *keyFile == "" || *caFile == "" {
+		fmt.Fprintf(stderr, "%s %s: --addr, --cert, --key, and --ca are required\n", binaryName, kind)
+		return 2
+	}
+	client, err := api.NewClient(api.ClientConfig{
+		Addr: *addr, ServerName: *serverName, CertFile: *certFile, KeyFile: *keyFile, CAFile: *caFile, Timeout: *timeout,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "%s %s: %v\n", binaryName, kind, err)
+		return 1
+	}
+	var payload any
+	switch kind {
+	case "status":
+		st, err := client.Status(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s status: %v\n", binaryName, err)
+			return 1
+		}
+		if !*asJSON {
+			fmt.Fprintf(stdout, "healthy=%t needs_reconcile=%t queue=%d running=%d uncertain=%d caller=%s(%s)\n",
+				st.Healthy, st.NeedsReconcile, st.QueueDepth, st.RunningCount, st.UncertainCount, st.Caller.Identity, st.Caller.Role)
+			return 0
+		}
+		payload = st
+	case "queue":
+		q, err := client.Queue(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s queue: %v\n", binaryName, err)
+			return 1
+		}
+		if !*asJSON {
+			fmt.Fprintf(stdout, "queued=%d active=%d\n", len(q.Queue), len(q.Active))
+			for _, req := range q.Active {
+				fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", req.ID, req.TargetKey, req.State, req.DeployRef)
+			}
+			return 0
+		}
+		payload = q
+	case "delivery":
+		doc, err := client.Delivery(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s delivery: %v\n", binaryName, err)
+			return 1
+		}
+		if !*asJSON {
+			fmt.Fprintf(stdout, "schema=%s ok=%t targets=%d\n", doc.Schema, doc.OK, len(doc.Targets))
+			for name, t := range doc.Targets {
+				fmt.Fprintf(stdout, "%s\t%s\tmode=%s\tactive=%s\n", name, t.ReadState, t.Automation.Mode, t.ActiveRef)
+			}
+			return 0
+		}
+		payload = doc
+	}
+	if err := json.NewEncoder(stdout).Encode(payload); err != nil {
+		fmt.Fprintf(stderr, "%s %s: encode json: %v\n", binaryName, kind, err)
+		return 1
+	}
+	return 0
+}
+
 func writeVersionJSON(stdout, stderr io.Writer) int {
 	out := versionOutput{
 		Name:    binaryName,
@@ -219,6 +310,9 @@ func writeUsage(out, stderr io.Writer) int {
 			"  version    Print version information as JSON (use -short for plain text)\n"+
 			"  doctor     Check local readiness and print JSON status\n"+
 			"  daemon     Run the coordinator daemon (--config FILE)\n"+
+			"  status     Query read-only daemon status over mTLS\n"+
+			"  queue      Query read-only queued and active requests over mTLS\n"+
+			"  delivery   Query read-only delivery-status.v1 projection over mTLS\n"+
 			"  help       Print this usage message\n\n"+
 			"Options:\n"+
 			"  -version, --version    Print version information as JSON\n"+
