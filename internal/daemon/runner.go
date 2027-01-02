@@ -133,7 +133,7 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 	onEvent := func(ev Event) {
 		attrs := []any{
 			"event", ev.Kind,
-			"time", ev.Time.UTC().Format(time.RFC3339Nano),
+			"event_time", ev.Time.UTC().Format(time.RFC3339Nano),
 		}
 		if ev.RequestID != "" {
 			attrs = append(attrs, "request_id", ev.RequestID)
@@ -170,25 +170,31 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 		return fmt.Errorf("init coordinator: %w", err)
 	}
 
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer func() {
+		cancelWatch()
+		coord.Wait()
+	}()
+
 	if opts.OnReady != nil {
 		for {
-			err := coord.Reconcile(ctx)
+			err := coord.Reconcile(watchCtx)
 			if err == nil {
 				break
 			}
-			if !errors.Is(err, errReconcileStale) || ctx.Err() != nil {
+			if !errors.Is(err, errReconcileStale) || watchCtx.Err() != nil {
 				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 					return nil
 				}
 				return err
 			}
 		}
-		if err := opts.OnReady(ctx, cfg, coord, st, walLog, resolver); err != nil {
+		if err := opts.OnReady(watchCtx, cfg, coord, st, walLog, resolver); err != nil {
 			return err
 		}
 	}
 
-	runErr := coord.Run(ctx)
+	runErr := coord.Run(watchCtx)
 	if runErr != nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
 		return nil
 	}

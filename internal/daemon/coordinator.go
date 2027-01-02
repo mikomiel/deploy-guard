@@ -737,11 +737,18 @@ func (c *Coordinator) Snapshot(ctx context.Context) (StatusSnapshot, error) {
 // cancellation it leaves live detached scopes running without calling Stop or
 // marking them uncertain, waits for watcher goroutines to exit, and closes
 // subscribers.
+// Wait blocks until all coordinator watcher goroutines have exited.
+func (c *Coordinator) Wait() {
+	c.wg.Wait()
+}
+
 func (c *Coordinator) Run(ctx context.Context) error {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
 	c.mu.Lock()
-	c.runCtx = ctx
+	c.runCtx = watchCtx
 	c.mu.Unlock()
 	defer func() {
+		cancelWatch()
 		c.wg.Wait()
 		c.mu.Lock()
 		c.runCtx = nil
@@ -750,11 +757,11 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	}()
 
 	for {
-		err := c.Reconcile(ctx)
+		err := c.Reconcile(watchCtx)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, errReconcileStale) || ctx.Err() != nil {
+		if !errors.Is(err, errReconcileStale) || watchCtx.Err() != nil {
 			return err
 		}
 	}
@@ -762,19 +769,19 @@ func (c *Coordinator) Run(ctx context.Context) error {
 	ticker := time.NewTicker(c.poll)
 	defer ticker.Stop()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := watchCtx.Err(); err != nil {
 			return err
 		}
-		claimed, err := c.Step(ctx)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		claimed, err := c.Step(watchCtx)
+		if watchCtx.Err() != nil {
+			return watchCtx.Err()
 		}
 		if claimed && err == nil {
 			continue
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-watchCtx.Done():
+			return watchCtx.Err()
 		case <-ticker.C:
 		}
 	}

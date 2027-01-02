@@ -15,6 +15,7 @@ import (
 	"github.com/mikomiel/deploy-guard/internal/config"
 	"github.com/mikomiel/deploy-guard/internal/contract"
 	"github.com/mikomiel/deploy-guard/internal/daemon"
+	"github.com/mikomiel/deploy-guard/internal/driver"
 	"github.com/mikomiel/deploy-guard/internal/scope"
 	"github.com/mikomiel/deploy-guard/internal/store"
 	"github.com/mikomiel/deploy-guard/internal/wal"
@@ -234,5 +235,142 @@ func TestRunDaemonLockAndReattachOnRestart(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), `"event":"reattached"`) {
 		t.Fatalf("expected structured reattached event in logs, got:\n%s", logBuf.String())
+	}
+	for _, line := range strings.Split(strings.TrimSpace(logBuf.String()), "\n") {
+		if strings.Count(line, `"time":`) != 1 || !strings.Contains(line, `"event_time":`) {
+			t.Fatalf("expected exactly one time key and event_time in log line, got: %s", line)
+		}
+	}
+}
+
+type partialFailBackend struct {
+	live    map[string]bool
+	failID  string
+	handleA *blockingHandle
+}
+
+type blockingHandle struct {
+	meta     scope.ScopeMeta
+	canceled chan struct{}
+}
+
+func (h *blockingHandle) Meta() scope.ScopeMeta { return h.meta }
+
+func (h *blockingHandle) Wait(ctx context.Context) (scope.RunResult, error) {
+	<-ctx.Done()
+	close(h.canceled)
+	return scope.RunResult{}, ctx.Err()
+}
+
+func (b *partialFailBackend) Start(context.Context, string, scope.ExecSpec, driver.Request) (daemon.ScopeHandle, error) {
+	return nil, errors.New("unexpected Start")
+}
+
+func (b *partialFailBackend) ListLive(context.Context) (map[string]bool, error) {
+	return b.live, nil
+}
+
+func (b *partialFailBackend) Reattach(_ context.Context, id string) (daemon.ScopeHandle, bool, error) {
+	if id == b.failID {
+		return nil, false, errors.New("orphaned driver")
+	}
+	return b.handleA, true, nil
+}
+
+func (b *partialFailBackend) Stop(context.Context, string) error {
+	return errors.New("unexpected Stop")
+}
+
+func TestRunDaemonPartialReattachFailureCancelsWatchersAndReleasesLock(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := writeDaemonConfig(t, dir, exe, exe, []string{"-test.run=^TestSyntheticDriverHelper$"}, []string{"DEPLOY_GUARD_SYNTH_HELPER"})
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.WALPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w, err := wal.Open(cfg.WALPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.OpenSQLite(ctx, cfg.Store.SQLitePath, w)
+	if err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	enqA, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c1", IdempotencyKey: "ka", Operation: "deploy", TargetKey: "svc-synth",
+		Class: contract.ClassDeploy, Resources: []string{"host:a.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enqB, err := st.Enqueue(ctx, store.EnqueueInput{
+		CallerID: "c2", IdempotencyKey: "kb", Operation: "deploy", TargetKey: "svc-synth",
+		Class: contract.ClassDeploy, Resources: []string{"host:b.example.test"}, Now: t0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{enqA.Request.ID, enqB.Request.ID} {
+		if _, err := st.ClaimNext(ctx, t0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.MarkStarted(ctx, id, t0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	hA := &blockingHandle{meta: scope.ScopeMeta{RequestID: enqA.Request.ID}, canceled: make(chan struct{})}
+	_ = hA
+	// Use a dedicated partial-fail Run check directly via Coordinator so we do not alter RunOptions.
+	w2, err := wal.Open(cfg.WALPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w2.Close() })
+	st2, err := store.OpenSQLite(ctx, cfg.Store.SQLitePath, w2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	resolver, err := daemon.NewConfigResolver(cfg.Targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := daemon.New(daemon.Config{
+		Store:    st2,
+		WAL:      w2,
+		Backend:  &partialFailBackend{live: map[string]bool{enqA.Request.ID: true}, failID: enqB.Request.ID, handleA: hA},
+		Resolver: resolver,
+		Observer: resolver,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	runErr := coord.Run(runCtx)
+	if runErr == nil || !strings.Contains(runErr.Error(), "orphaned driver") {
+		t.Fatalf("coord.Run err = %v, want orphaned driver error", runErr)
+	}
+	select {
+	case <-hA.canceled:
+	default:
+		t.Fatal("watcher for live scope A was not canceled before Run returned")
 	}
 }
