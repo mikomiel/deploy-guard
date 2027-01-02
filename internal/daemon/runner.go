@@ -194,6 +194,7 @@ func RunDaemon(ctx context.Context, opts RunOptions) (retErr error) {
 		OnDecision: func(rec DecisionRecord) {
 			logger.Info("trigger_decision",
 				"target", rec.Target,
+				"mode", rec.Mode,
 				"decision", string(rec.Decision),
 				"ref", rec.Ref,
 				"reason", rec.Reason,

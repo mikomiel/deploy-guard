@@ -14,5 +14,6 @@ sqlite_path = "/var/lib/deploy-guard/state.db"
 
 [[targets]]
 name = "svc-example"
+mode = "shadow"
 driver_command = "/usr/libexec/deploy-guard/drivers/example-driver"
 resources = ["host:app-01.example.test"]

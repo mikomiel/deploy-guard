@@ -138,9 +138,9 @@ func TestTriggerRunnerForgePollRequiredChecksSettleAndRetry(t *testing.T) {
 	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
 	target := config.TargetConfig{
-		Name:          "svc-forge",
-		DriverCommand: "/usr/libexec/deploy-guard/drivers/svc",
-		Resources:     []string{"host:a.example.test"},
+		Name: "svc-forge",
+		Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/svc",
+		Resources: []string{"host:a.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind:     config.TriggerKindForgePoll,
 			Interval: "1m",
@@ -234,9 +234,9 @@ func TestTriggerRunnerPeriodicPlanResourcesPersistAndResolve(t *testing.T) {
 	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
 	target := config.TargetConfig{
-		Name:          "svc-plan",
-		DriverCommand: "/usr/libexec/deploy-guard/drivers/plan",
-		Resources:     []string{"host:p.example.test"},
+		Name: "svc-plan",
+		Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/plan",
+		Resources: []string{"host:p.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind:     config.TriggerKindPeriodicPlan,
 			Interval: "5m",
@@ -421,7 +421,7 @@ func TestTriggerRunnerTruncatedSettleAndRetryExhaustion(t *testing.T) {
 	}
 
 	target := config.TargetConfig{
-		Name: "svc-trunc", DriverCommand: "/usr/libexec/deploy-guard/drivers/t",
+		Name: "svc-trunc", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/t",
 		Resources: []string{"host:a.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
@@ -549,11 +549,11 @@ func TestSavePlanIdempotentPlannedStageCheckSwapAndMatureBootstrap(t *testing.T)
 
 	// 2. Coordinator rejects unplanned/missing planned stages as uncertain, and SwapStore redirects plan lookups.
 	target := config.TargetConfig{
-		Name: "svc-idem", DriverCommand: "/usr/libexec/deploy-guard/drivers/p",
+		Name: "svc-idem", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/p",
 		Resources: []string{"host:a.example.test"},
 	}
 	matureTarget := config.TargetConfig{
-		Name: "svc-mature", DriverCommand: "/usr/libexec/deploy-guard/drivers/m",
+		Name: "svc-mature", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/m",
 		Resources: []string{"host:m.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
@@ -736,7 +736,7 @@ func TestObserveUncertainChecksPlannedStages(t *testing.T) {
 	}
 
 	target := config.TargetConfig{
-		Name: "svc-obs-plan", DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
+		Name: "svc-obs-plan", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o",
 		Resources: []string{"host:o.example.test"},
 	}
 	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
@@ -821,7 +821,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 
 	// 2. Unreconciled Coordinator.LastSucceededRef fails closed with ErrReconcileRequired.
 	target := config.TargetConfig{
-		Name: "svc-ord", DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
+		Name: "svc-ord", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
 	}
 	resolver, err := daemon.NewConfigResolver([]config.TargetConfig{target})
 	if err != nil {
@@ -841,7 +841,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	// 3. OutcomeRefused (e.g. FOREIGN_MARKER_HELD) is NOT automatically retried.
 	const refusedSHA = "7777777777777777777777777777777777777777"
 	refTarget := config.TargetConfig{
-		Name: "svc-ord", DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
+		Name: "svc-ord", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/o", Resources: []string{"host:1.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main"},
@@ -912,7 +912,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	const headOld = "9999999999999999999999999999999999999999"
 	const parentNew = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	nmTarget := config.TargetConfig{
-		Name: "svc-nm", DriverCommand: "/usr/libexec/deploy-guard/drivers/n", Resources: []string{"host:n.example.test"},
+		Name: "svc-nm", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/n", Resources: []string{"host:n.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 100},
@@ -940,7 +940,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 
 	// 6. Wire-equivalent periodic plan payloads (nil vs empty pins/resources/depends_on) produce identical digest.
 	eqTarget := config.TargetConfig{
-		Name: "svc-eq", DriverCommand: "/usr/libexec/deploy-guard/drivers/eq",
+		Name: "svc-eq", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/eq",
 		Resources: []string{"host:e.example.test"},
 		Trigger:   &config.TriggerConfig{Kind: config.TriggerKindPeriodicPlan, Interval: "1m"},
 	}
@@ -1003,7 +1003,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	bsDir := t.TempDir()
 	bsSt, bsW := openTestStoreAndWAL(t, bsDir)
 	failPlanTarget := config.TargetConfig{
-		Name: "svc-badstep", DriverCommand: "/usr/libexec/deploy-guard/drivers/b",
+		Name: "svc-badstep", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/b",
 		Resources: []string{"host:bs.example.test"},
 	}
 	if err := bsSt.SavePlan(ctx, store.SavedPlan{
@@ -1109,7 +1109,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatal(err)
 	}
 	mbTarget := config.TargetConfig{
-		Name: "svc-mb", DriverCommand: "/usr/libexec/deploy-guard/drivers/mb", Resources: []string{"host:mb.example.test"},
+		Name: "svc-mb", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/mb", Resources: []string{"host:mb.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 100},
@@ -1140,7 +1140,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	dlDir := t.TempDir()
 	dlSt, dlW := openTestStoreAndWAL(t, dlDir)
 	dlTarget := config.TargetConfig{
-		Name: "svc-dl", DriverCommand: "/usr/libexec/deploy-guard/drivers/dl",
+		Name: "svc-dl", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/dl",
 		Resources: []string{"host:dl.example.test"},
 	}
 	if err := dlSt.SavePlan(ctx, store.SavedPlan{
@@ -1206,7 +1206,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		now:     now,
 	}
 	noCapTarget := config.TargetConfig{
-		Name: "svc-nocap", DriverCommand: "/usr/libexec/deploy-guard/drivers/nc", Resources: []string{"host:nc.example.test"},
+		Name: "svc-nocap", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/nc", Resources: []string{"host:nc.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
@@ -1232,7 +1232,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		now:     now.Add(-300 * time.Second),
 	}
 	youngCapTarget := config.TargetConfig{
-		Name: "svc-youngcap", DriverCommand: "/usr/libexec/deploy-guard/drivers/yc", Resources: []string{"host:yc.example.test"},
+		Name: "svc-youngcap", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/yc", Resources: []string{"host:yc.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 100000},
@@ -1256,7 +1256,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	const extMissing = "1414141414141414141414141414141414141414"
 	const extRoot = "1515151515151515151515151515151515151515"
 	extTarget := config.TargetConfig{
-		Name: "svc-extp", DriverCommand: "/usr/libexec/deploy-guard/drivers/ep", Resources: []string{"host:ep.example.test"},
+		Name: "svc-extp", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/ep", Resources: []string{"host:ep.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
@@ -1289,7 +1289,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 	const fpAhead = "1919191919191919191919191919191919191919"
 	const fpExt = "1818181818181818181818181818181818181818"
 	fpTarget := config.TargetConfig{
-		Name: "svc-fp", DriverCommand: "/usr/libexec/deploy-guard/drivers/fp", Resources: []string{"host:fp.example.test"},
+		Name: "svc-fp", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/fp", Resources: []string{"host:fp.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1374,7 +1374,7 @@ func TestLastSucceededRefWALOrderRefusalNoRetryAndUnreconciledRead(t *testing.T)
 		t.Fatal(err)
 	}
 	shTarget := config.TargetConfig{
-		Name: "svc-sh", DriverCommand: "/usr/libexec/deploy-guard/drivers/sh", Resources: []string{"host:sh.example.test"},
+		Name: "svc-sh", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/sh", Resources: []string{"host:sh.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1540,7 +1540,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := config.TargetConfig{
-		Name: "svc-pg", DriverCommand: "/usr/libexec/deploy-guard/drivers/pg", Resources: []string{"host:pg.example.test"},
+		Name: "svc-pg", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/pg", Resources: []string{"host:pg.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1605,7 +1605,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	linTarget := config.TargetConfig{
-		Name: "svc-lin", DriverCommand: "/usr/libexec/deploy-guard/drivers/lin", Resources: []string{"host:lin.example.test"},
+		Name: "svc-lin", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/lin", Resources: []string{"host:lin.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},
@@ -1638,7 +1638,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	nsDir := t.TempDir()
 	nsSt, _ := openTestStoreAndWAL(t, nsDir)
 	nsTarget := config.TargetConfig{
-		Name: "svc-ns", DriverCommand: "/usr/libexec/deploy-guard/drivers/ns", Resources: []string{"host:ns.example.test"},
+		Name: "svc-ns", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/ns", Resources: []string{"host:ns.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300},
@@ -1690,7 +1690,7 @@ func TestPagedSharedDeployedAncestorAcrossMultiplePages(t *testing.T) {
 	bDir := t.TempDir()
 	bSt, _ := openTestStoreAndWAL(t, bDir)
 	bTarget := config.TargetConfig{
-		Name: "svc-bnd", DriverCommand: "/usr/libexec/deploy-guard/drivers/b", Resources: []string{"host:b.example.test"},
+		Name: "svc-bnd", Mode: config.TargetModeExecute, DriverCommand: "/usr/libexec/deploy-guard/drivers/b", Resources: []string{"host:b.example.test"},
 		Trigger: &config.TriggerConfig{
 			Kind: config.TriggerKindForgePoll, Interval: "1m",
 			Forge: &config.ForgeConfig{Provider: config.ForgeProviderGitHub, Owner: "org", Repo: "app", Branch: "main", SettleSeconds: 300, MaxDelaySeconds: 600},

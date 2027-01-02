@@ -1469,6 +1469,24 @@ func (c *Coordinator) ClearSettleOrigin(ctx context.Context, targetKey string) e
 	})
 }
 
+// RecordDecision persists one trigger or shadow decision record.
+func (c *Coordinator) RecordDecision(ctx context.Context, rec store.DecisionRecord) error {
+	return c.withHealthyStore(func(s *store.Store) error {
+		return s.RecordDecision(ctx, rec)
+	})
+}
+
+// ListDecisions returns the most recent persisted decision records (newest first).
+func (c *Coordinator) ListDecisions(ctx context.Context, targetKey string, limit int) ([]store.DecisionRecord, error) {
+	var out []store.DecisionRecord
+	err := c.withHealthyStore(func(s *store.Store) error {
+		var qErr error
+		out, qErr = s.ListDecisions(ctx, targetKey, limit)
+		return qErr
+	})
+	return out, err
+}
+
 // GetByCallerKey reads a caller-keyed request from the active reconciled Store.
 func (c *Coordinator) GetByCallerKey(ctx context.Context, callerID, idempotencyKey string) (store.Request, bool, error) {
 	var (
